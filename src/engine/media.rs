@@ -1,6 +1,9 @@
 //! Fuente de vídeo: decodifica un archivo con AVAssetReader (VideoToolbox por
 //! hardware) en su propio hilo y publica cada fotograma a su hora. El audio
 //! entra en el mezclador como una entrada más, al mismo reloj que la imagen.
+//!
+//! Linux tiene una copia en `engine/linux/media.rs`: si cambias el reloj, el
+//! bucle o la reanudación aquí, cámbialos también allí.
 
 use super::audio::{AudioInput, BLOCK_FRAMES, SAMPLE_RATE};
 use super::capture::FrameSlot;

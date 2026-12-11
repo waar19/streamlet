@@ -47,7 +47,7 @@ pub(crate) fn frame_sink(output: Output, on_frame: impl Fn(PixelBuffer) + Send +
 }
 
 /// Copia un frame de GStreamer a un buffer de la app.
-fn copy_frame(sample: &gst::Sample, output: Output, pool: &Mutex<Option<BufferPool>>) -> Option<PixelBuffer> {
+pub(crate) fn copy_frame(sample: &gst::Sample, output: Output, pool: &Mutex<Option<BufferPool>>) -> Option<PixelBuffer> {
     let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
     let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info).ok()?;
     let (width, height) = (info.width(), info.height());
