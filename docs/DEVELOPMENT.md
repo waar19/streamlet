@@ -1,6 +1,6 @@
 # Development
 
-Requires macOS 14 or later and stable Rust.
+Requires macOS 14 or later and stable Rust. A Linux port is in progress: see [Linux](#linux-work-in-progress).
 
 ```sh
 cargo run --release          # run
@@ -12,6 +12,62 @@ cargo test                   # tests, including UI tests in a headless window (r
 ```
 
 `bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
+
+## Linux (work in progress)
+
+The Linux port captures, composites, encodes, streams and records. It runs on Ubuntu (Wayland or X11). Tested on Ubuntu 26.04 with an AMD Radeon 780M and an NVIDIA RTX 4060.
+
+What works:
+
+- Cameras (V4L2), screens and windows (the xdg-desktop-portal ScreenCast portal and PipeWire), the microphone and system audio (PipeWire), and images.
+- A GPU compositor with wgpu (Vulkan, or OpenGL without it), with the same layers and effects as the Metal one (except the ones listed below), and the preview.
+- H.264 and HEVC encoding with NVENC, VA-API (AMD, Intel) or x264, AAC with FFmpeg's encoder, and streaming (RTMP, Enhanced RTMP) and recording (MP4).
+
+Not yet: text, countdown and chat overlays (the compositor skips them), browser sources, background removal, video files as sources, and zero-copy encoding (frames go through system memory).
+
+```sh
+sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-plugins-bad gstreamer1.0-plugins-extra \
+  gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio
+cargo run
+```
+
+Which package each piece needs at run time:
+
+| Piece | GStreamer element | Package |
+| --- | --- | --- |
+| Camera | `v4l2src`, `jpegdec` | gstreamer1.0-plugins-good |
+| Screen, window, microphone | `pipewiresrc` | gstreamer1.0-pipewire |
+| System audio | `pulsesrc` | gstreamer1.0-pulseaudio |
+| AAC | `avenc_aac` | gstreamer1.0-libav |
+| NVENC | `nvh264enc`, `nvh265enc` | gstreamer1.0-plugins-bad |
+| VA-API | `vah264enc`, `vah265enc` | gstreamer1.0-plugins-extra (gstreamer1.0-plugins-bad on older releases) |
+| x264 | `x264enc` | gstreamer1.0-plugins-ugly |
+
+`cargo run -- --selftest --list` prints the cameras and the detected video hardware. `cargo run -- --selftest rtmp://127.0.0.1:1935/live key --secs 10` streams a test scene and records it; add `--software` for x264 or `--hevc` for HEVC. To receive the stream locally: `ffmpeg -listen 1 -i rtmp://127.0.0.1:1935/live/key -c copy out.flv`.
+
+The tests that need a camera, a microphone or a GPU are ignored by default. Run them on your machine with `cargo test -p midulive-platform -- --ignored --nocapture` and `cargo test --bin midulive -- --ignored composes_a_camera camera_reaches linux_encodes`. `captures_a_screen_and_reopens_without_asking` opens the desktop's screen picker, so someone has to choose a screen.
+
+How it is split:
+
+- `crates/platform/src/linux/` has the same API as the macOS modules the rest of the app uses (process info, CPU-memory pixel buffers, display and mouse stubs), plus the Linux-only modules:
+  - `camera`: lists V4L2 capture devices (the id is their name in `/dev/v4l/by-id`, which stays the same across reboots) and captures with GStreamer. It picks the camera mode that best fits the canvas height and frame rate, decodes MJPEG and converts to NV12.
+  - `screencast`: asks the portal for a screen or a window and receives it from PipeWire in BGRA. Wayland apps can't list screens or windows: the app offers one entry per connected monitor and one to pick a window, and the desktop shows its own picker. The portal's restore token is saved per source in `screencast-tokens.json`, next to the settings, so the next time it reopens without asking.
+  - `audio_capture`: lists microphones (their PipeWire `node.name` is the id) through one long-lived device monitor, and captures the microphone or the default output's monitor (system audio) as 48 kHz stereo float.
+  - `aac`: AAC-LC with `avenc_aac`. Blocks are pushed through a pad of its own on the caller's thread, so packets come out before `encode` returns, as with AudioToolbox.
+  - `video_encode`: H.264/HEVC with NVENC, VA-API or x264, in that order of preference. Each one is tried once with a short test encode, since an installed element doesn't mean the driver supports the codec. Output is Annex-B with no B-frames, and keyframes are forced by the app.
+  - `hw`: finds the GPUs (`/sys/class/drm/renderD*`) and asks the drivers what they encode: NVENC through a test session on CUDA, VA-API through its profiles. `libva`, `libcuda` and `libnvidia-encode` are loaded at run time, so the app also opens without them.
+- `src/engine/linux/` replaces the engine modules that need Apple frameworks with versions that keep the same API. `src/engine/mod.rs` picks them with `#[cfg_attr(not(target_os = "macos"), path = …)]`.
+  - `compositor`: a port of the Metal compositor to wgpu and WGSL. Each layer is drawn straight into the Y and CbCr planes of the NV12 output (BT.709), and into BGRA for the preview. One GPU device is shared by the whole process and never destroyed: unloading the NVIDIA driver while its threads still run corrupts memory.
+  - `video_encoder`: turns the Annex-B output into what FLV needs (length-prefixed NAL units and an `avcC`/`hvcC` record built from the SPS/PPS/VPS). It keeps a copy of the macOS keyframe clock, so change both together.
+  - `devices`: cameras, screens, windows, microphone and system audio.
+  - `media`, `browser` and `segment` are still empty.
+- The app exits with `_exit` on Linux, after flushing the log. Otherwise the GPU drivers tear down in their exit handlers while the compositor thread may still be using them. In tests, an exit hook waits for the compositor's current frame and then stops it from touching the GPU.
+- Settings live in `~/.config/Midulive/config.json` and the log in `~/.local/state/Midulive/midulive.log`.
+- Everything else (RTMP, FLV, MP4 recording, output fan-out, audio mixer, Twitch, YouTube, settings, UI) is shared.
+
+Next steps: text overlays (countdown, chat), video file sources, zero-copy encoding from the GPU, browser sources and background removal.
 
 ## Platform credentials
 
