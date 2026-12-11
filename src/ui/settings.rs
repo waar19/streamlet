@@ -203,7 +203,7 @@ impl Render for SettingsNav {
                     .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
             }))
             .child(div().flex_1())
-            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("Midulive ", env!("CARGO_PKG_VERSION"))))
+            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!(app_name!(), " ", env!("CARGO_PKG_VERSION"))))
     }
 }
 
@@ -519,9 +519,9 @@ fn choice<T: Clone + PartialEq + 'static>(
         .into_any_element()
 }
 
-/// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
+/// Título de un grupo de ajustes, sobre su tarjeta (sin mayúsculas, como en macOS).
 fn group_title(title: &'static str, cx: &App) -> Div {
-    div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title.to_uppercase())
+    div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title)
 }
 
 /// Tarjeta con una fila por ajuste, separadas por una línea.
@@ -672,10 +672,10 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
         )
         .child(hint(tr(
-            "Midulive codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
-             tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-            "Midulive encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
-             together: your viewers pick a quality without relying on Twitch transcoding.",
+            concat!(app_name!(), " codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+             tus espectadores eligen calidad sin depender de la transcodificación de Twitch."),
+            concat!(app_name!(), " encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+             together: your viewers pick a quality without relying on Twitch transcoding."),
         )))
         .when(dest.enhanced, |el| {
             el.child(
@@ -1325,8 +1325,8 @@ impl SettingsView {
                     tr("Audio del sistema", "System audio"),
                     Some(tr_os(
                         [
-                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                            "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                            concat!("Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de ", app_name!(), " se excluye."),
+                            concat!("Captures what plays on the Mac (needs the screen recording permission). ", app_name!(), "'s own audio is left out."),
                         ],
                         [
                             "Captura lo que suena por la salida de audio predeterminada.",
@@ -1602,8 +1602,8 @@ impl SettingsView {
                         el.child(
                             notice(
                                 tr(
-                                    "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema.",
-                                    "Accessibility permission missing: turn it on for Midulive in System Settings.",
+                                    concat!("Falta el permiso de Accesibilidad: actívalo para ", app_name!(), " en Ajustes del Sistema."),
+                                    concat!("Accessibility permission missing: turn it on for ", app_name!(), " in System Settings."),
                                 ),
                                 cx,
                             )

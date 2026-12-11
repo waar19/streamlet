@@ -31,7 +31,7 @@ Not yet: browser sources, background removal, and zero-copy encoding (frames go 
 sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-plugins-bad gstreamer1.0-plugins-extra \
-  gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio
+  gstreamer1.0-libav gstreamer1.0-pipewire
 cargo run
 ```
 
@@ -41,7 +41,7 @@ Which package each piece needs at run time:
 | --- | --- | --- |
 | Camera | `v4l2src`, `jpegdec` | gstreamer1.0-plugins-good |
 | Screen, window, microphone | `pipewiresrc` | gstreamer1.0-pipewire |
-| System audio | `pulsesrc` | gstreamer1.0-pulseaudio |
+| System audio | `pulsesrc` | gstreamer1.0-plugins-good |
 | AAC | `avenc_aac` | gstreamer1.0-libav |
 | NVENC | `nvh264enc`, `nvh265enc` | gstreamer1.0-plugins-bad |
 | VA-API | `vah264enc`, `vah265enc` | gstreamer1.0-plugins-extra (gstreamer1.0-plugins-bad on older releases) |
@@ -55,7 +55,7 @@ How it is split:
 
 - `crates/platform/src/linux/` has the same API as the macOS modules the rest of the app uses (process info, CPU-memory pixel buffers, display and mouse stubs), plus the Linux-only modules:
   - `camera`: lists V4L2 capture devices (the id is their name in `/dev/v4l/by-id`, which stays the same across reboots) and captures with GStreamer. It picks the camera mode that best fits the canvas height and frame rate, decodes MJPEG and converts to NV12.
-  - `screencast`: asks the portal for a screen or a window and receives it from PipeWire in BGRA. Wayland apps can't list screens or windows: the app offers one entry per connected monitor and one to pick a window, and the desktop shows its own picker. The portal's restore token is saved per source in `screencast-tokens.json`, next to the settings, so the next time it reopens without asking.
+  - `screencast`: asks the portal for a screen or a window and receives it from PipeWire in BGRA. Wayland apps can't list screens or windows: the app offers one entry per connected monitor and one to pick a window, and the desktop shows its own picker. The portal's restore token is saved per source in `screencast-tokens.json`, next to the settings, so the next time it reopens without asking. To capture another window, the window source's properties have a "Choose another window…" button: it gives the source a new id, which has no token, so the desktop asks again (on macOS the same row is a list of the open windows). Tests never open the portal.
   - `audio_capture`: lists microphones (their PipeWire `node.name` is the id) through one long-lived device monitor, and captures the microphone or the default output's monitor (system audio) as 48 kHz stereo float. Since GStreamer 1.28 the monitor starts its providers on a thread of its own, so it waits until they are started before listing: listing earlier makes the PipeWire provider run `probe` alongside `start`, which corrupts its listener on the `default` metadata and crashes the PipeWire thread on the next metadata change (turning on system audio, for one).
   - `aac`: AAC-LC with `avenc_aac`. Blocks are pushed through a pad of its own on the caller's thread, so packets come out before `encode` returns, as with AudioToolbox.
   - `video_encode`: H.264/HEVC with NVENC, VA-API or x264, in that order of preference. Each one is tried once with a short test encode, since an installed element doesn't mean the driver supports the codec. Output is Annex-B with no B-frames, and keyframes are forced by the app. Frames are lent to GStreamer without copying them: one memory per plane plus a `VideoMeta`, kept alive by the frame's reference count (frames never change once shared).
@@ -70,8 +70,26 @@ How it is split:
   - `media`: plays a video source with `platform::av`. It is a copy of the macOS module, with the same clock, loop, pause and the same rule of not decoding the picture while nobody uses it (change both together).
   - `browser` and `segment` are still empty.
 - The app exits with `_exit` on Linux, after flushing the log. Otherwise the GPU drivers tear down in their exit handlers while the compositor thread may still be using them. In tests, an exit hook waits for the compositor's current frame and then stops it from touching the GPU.
-- Settings live in `~/.config/Midulive/config.json` and the log in `~/.local/state/Midulive/midulive.log`.
+- Settings live in `~/.config/<name>/config.json` and the log in `~/.local/state/<name>/midulive.log`, where `<name>` is the app's name (see "Name and brand" below). A build with its own name copies Midulive's settings the first time it starts, if there are any.
 - Everything else (RTMP, FLV, MP4 recording, output fan-out, audio mixer, Twitch, YouTube, settings, UI) is shared.
+
+### Name and brand
+
+The name, the identifier and the source repository the app is built with come from `brand.env` (read by `build.rs`; the environment wins over it). Without that file it builds as Midulive. A modified version that is given to others needs its own name, icon and identifier, and keeps the "Based on Midulive by midudev" notice (NOTICE.md, TRADEMARKS.md). This fork builds as **Streamlet** (`io.github.waar19.streamlet`).
+
+- In code, `APP_NAME`, `APP_ID` and `APP_REPO` (`src/main.rs`). Fixed texts use `concat!("…", app_name!(), "…")` inside `tr`, and formatted ones use `{APP_NAME}`. Key binding contexts and test texts keep "Midulive".
+- When the name isn't Midulive (`is_derived()`), the About window shows the attribution notice, says it's not the official version and links to the original. Its source code links point to `APP_REPO`.
+- The name also goes into the settings and log folders, recordings, the RTMP/FLV encoder tags, the HTTP User-Agent and PipeWire's client name.
+- The macOS bundle (`Info.plist`, `bundle.sh`) isn't branded yet.
+
+### Ubuntu package
+
+`./scripts/package-deb.sh` builds the release and packs it as `dist/PACKAGE_X.Y.Z_ARCH.deb`, with its SHA-256 next to it. `PACKAGE` and the executable are the app's name in lowercase (`streamlet` in this fork). Install it with `sudo apt install ./dist/PACKAGE_X.Y.Z_ARCH.deb`, which also pulls in the GStreamer plugins, PipeWire and the portal the app needs. It needs `dpkg-dev` and `python3-pil`, and works on the Ubuntu release it was built on and later ones (it depends on that release's glibc).
+
+- The binary needs no files next to it: icons, fonts and the emoji table are built in. The package adds the launcher and the AppStream data (`packaging/linux/<APP_ID>.desktop` and `.metainfo.xml`), the icon in the hicolor sizes and the license files. The icon is `packaging/linux/<APP_ID>.png` if it exists (Streamlet's comes from `scripts/make-linux-icon.py`), otherwise Midulive's `resources/AppIcon.icns`.
+- The main window's `app_id` (`APP_ID`) has to match the launcher's file name. That is how GNOME shows the icon in the dock and groups the window with its launcher. On X11 it is also the `WM_CLASS`.
+- `Depends` is the libraries `dpkg-shlibdeps` finds plus what is loaded at run time (the plugins in the table above, `libvulkan1`, `xdg-desktop-portal`). NVENC and VA-API are `Recommends`: x264 covers a machine without them.
+- The Twitch Client ID is built in from the environment or `.env.local`, as on macOS. Without it the package still works, but can't sign in to Twitch.
 
 Next steps: zero-copy encoding from the GPU, browser sources and background removal.
 

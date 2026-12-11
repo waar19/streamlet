@@ -1677,7 +1677,7 @@ impl Shell {
         self.close_state = CloseState::Confirming;
         let answer = window.prompt(
             PromptLevel::Warning,
-            tr("¿Quieres salir de Midulive?", "Quit Midulive?"),
+            tr(concat!("¿Quieres salir de ", app_name!(), "?"), concat!("Quit ", app_name!(), "?")),
             Some(detail),
             &[
                 PromptButton::cancel(tr("Cancelar", "Cancel")),
@@ -1803,14 +1803,20 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.close_state == CloseState::Stopping {
             return v_flex().size_full().bg(cx.theme().background).items_center().justify_center()
-                .child(tr("Cerrando Midulive…", "Closing Midulive…")).into_any_element();
+                .child(tr(concat!("Cerrando ", app_name!(), "…"), concat!("Closing ", app_name!(), "…"))).into_any_element();
         }
         let main = &self.main;
         let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
         let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, window.viewport_size().height.into());
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().background)
+            // El fondo sigue las esquinas redondeadas de la ventana (Linux).
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .key_context("Midulive")
             .track_focus(&self.focus)
             // Arrastre del borde superior del panel inferior: cambia su altura.
@@ -2024,7 +2030,7 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_bold().text_sm().child("Midulive"))
+                    .child(div().font_bold().text_sm().child(crate::APP_NAME))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
@@ -2764,13 +2770,15 @@ impl StatusBar {
 }
 
 impl Render for StatusBar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
         }
+        // Toca las esquinas inferiores de la ventana: las redondea con ella.
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         // Vista cacheada: se maqueta como raíz y necesita su ancho explícito.
-        status_bar(&self.main, cx).w_full()
+        status_bar(&self.main, cx).w_full().rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right)
     }
 }
 
@@ -2908,10 +2916,11 @@ impl Dock {
     }
 }
 
-/// Divisor (entre columnas o sobre el panel inferior): una línea fina en
-/// reposo y una barra de acento al pasar por encima o arrastrar.
+/// Divisor (entre columnas o sobre el panel inferior): invisible en reposo (los
+/// paneles son tarjetas separadas por un hueco) y una barra de acento al pasar
+/// por encima o arrastrar.
 fn divider_handle() -> ResizeHandleRenderer {
-    Rc::new(|handle, _, cx| {
+    Rc::new(|handle, _, _| {
         let (length, opacity) = match handle.state() {
             ResizeHandleState::Idle => (0., 0.),
             ResizeHandleState::Hovered => (36., 0.55),
@@ -2920,7 +2929,7 @@ fn divider_handle() -> ResizeHandleRenderer {
         };
         // Vertical: el tirador cambia alturas, así que la línea es horizontal.
         let horizontal = handle.axis() == Axis::Vertical;
-        let line = div().flex_none().flex().bg(cx.theme().border.opacity(0.6));
+        let line = div().flex_none().flex();
         let line = if horizontal { line.h(px(1.)).w_full().justify_center() } else { line.w(px(1.)).h_full().items_center() };
         Some(
             line.when(length > 0., |line| {
@@ -2934,6 +2943,13 @@ fn divider_handle() -> ResizeHandleRenderer {
             .into_any_element(),
         )
     })
+}
+
+/// Tarjeta de un panel del dock: superficie algo más clara que la ventana, con
+/// esquinas redondeadas y un borde muy suave, como las barras laterales de macOS.
+fn card(content: Div, cx: &App) -> Div {
+    let theme = cx.theme();
+    content.bg(palette::panel()).rounded(theme.radius_lg).border_1().border_color(theme.border.opacity(0.7)).overflow_hidden()
 }
 
 fn column(ix: usize, width: Option<f32>, content: Div) -> ResizablePanel {
@@ -2974,7 +2990,7 @@ fn panel(
                         .text_xs()
                         .font_semibold()
                         .text_color(theme.muted_foreground)
-                        .child(tr(title, title_en).to_uppercase()),
+                        .child(tr(title, title_en)),
                 )
                 .child(actions),
         )
@@ -3056,8 +3072,8 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
     } else if audio.mic_enabled && !mic_live {
         problems.push(
             tr(
-                "El micrófono no recibe señal: revisa que esté conectado y que Midulive tenga permiso.",
-                "The microphone has no signal: check that it's connected and that Midulive has permission.",
+                concat!("El micrófono no recibe señal: revisa que esté conectado y que ", app_name!(), " tenga permiso."),
+                concat!("The microphone has no signal: check that it's connected and that ", app_name!(), " has permission."),
             )
             .into(),
         );
@@ -3597,7 +3613,7 @@ impl Dock {
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(crate::i18n::tr_os(
-                        ["Todo lo que suena en el Mac (excepto Midulive)", "Everything playing on the Mac (except Midulive)"],
+                        [concat!("Todo lo que suena en el Mac (excepto ", app_name!(), ")"), concat!("Everything playing on the Mac (except ", app_name!(), ")")],
                         ["Todo lo que suena en el ordenador", "Everything playing on the computer"],
                     ))
                     .into_any_element(),
@@ -4189,16 +4205,15 @@ impl Render for Dock {
                 .min_h_0()
                 .w_full()
                 .px(px(COLUMN_GAP / 2.))
-                .py_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
+                .pt_1()
+                .pb_2()
                 .child(
                     h_resizable("dock-columns")
                         .with_state(&self.columns)
                         .with_handle_appearance(divider_handle())
                         .children(self.panels.iter().enumerate().map(|(ix, panel)| {
                             let view = AnyView::from(panel.clone()).cached(StyleRefinement::default().size_full());
-                            column(ix, widths[ix], v_flex().size_full().child(view))
+                            column(ix, widths[ix], card(v_flex().size_full().child(view), cx))
                         })),
                 ),
         )

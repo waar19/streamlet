@@ -69,6 +69,15 @@ fn pick<T>(english: bool, es: T, en: T) -> T {
     if english { en } else { es }
 }
 
+/// Nombre de la app como literal, para `concat!` en textos fijos:
+/// `tr(concat!("Salir de ", app_name!()), …)`. Lo fija `build.rs` (`brand.env`).
+/// En textos con formato se usa `{APP_NAME}`.
+macro_rules! app_name {
+    () => {
+        env!("MIDULIVE_APP_NAME")
+    };
+}
+
 /// `format!` en el idioma actual: `trf!("{n} fuentes", "{n} sources")`. Admite
 /// los mismos argumentos que `format!` (se pasan a las dos versiones).
 #[macro_export]

@@ -252,6 +252,29 @@ fn settings_body_is_not_rebuilt_by_preview_frames(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+/// En Linux, «Elegir otra ventana…» da a la fuente un id nuevo: la captura se
+/// abre de nuevo sin permiso guardado y el sistema vuelve a preguntar qué ventana
+/// compartir. El nombre que le puso el usuario no cambia.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn a_window_source_can_pick_another_window(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let kind = SourceKind::Window { window_id: 7, title: String::new() };
+    let id = main.update(cx, |m, cx| m.add_source("Mi juego".into(), kind, cx));
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx))).unwrap();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let button = vcx.debug_bounds("window-choose").expect("botón para elegir otra ventana");
+    vcx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    vcx.run_until_parked();
+    let source = main.read_with(&vcx, |m, _| m.source(id).expect("la fuente sigue"));
+    let SourceKind::Window { window_id, .. } = source.kind else { panic!("sigue siendo una ventana") };
+    assert_ne!(window_id, 7, "id nuevo: el sistema vuelve a preguntar");
+    assert_eq!(source.name, "Mi juego");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
 /// El editor de una fuente y el panel de GPU tienen alto variable: van medidos
 /// y cacheados, así que los frames del preview no los rehacen; un cambio de la
 /// app, sí. El hueco que reservan es el alto natural de su contenido.
@@ -652,13 +675,14 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
     let width = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
         f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
     };
-    // Cada panel ocupa su columna menos 4 + 4 px de separación.
+    // Cada panel ocupa su columna menos 4 + 4 px de separación y el borde de
+    // 1 px a cada lado de su tarjeta.
     for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Controles"].into_iter().enumerate() {
         let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
-        assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
+        assert_eq!(width(&mut cx, selector), sizes[ix] - 10., "{title}: {sizes:?}");
     }
     // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
+    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 34., "{sizes:?}");
     assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
     assert_eq!(width(&mut cx, "status-bar"), window_width);

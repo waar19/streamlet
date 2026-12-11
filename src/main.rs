@@ -19,6 +19,24 @@ mod twitch;
 mod youtube;
 mod ui;
 
+/// Marca con la que se compila (`brand.env`, que lee `build.rs`; sin él,
+/// Midulive). Una versión modificada que se reparta necesita una propia
+/// (NOTICE.md, TRADEMARKS.md).
+pub const APP_NAME: &str = app_name!();
+/// En Linux, el `app_id` de la ventana: tiene que coincidir con el nombre del
+/// lanzador (`packaging/linux/<APP_ID>.desktop`) para que el escritorio le
+/// ponga su icono. En macOS el bundle id sale del Info.plist.
+pub const APP_ID: &str = env!("MIDULIVE_APP_ID");
+/// Repositorio con el código fuente de esta versión (la GPL pide ofrecerlo).
+pub const APP_REPO: &str = env!("MIDULIVE_APP_REPO");
+/// Repositorio original, el de la atribución que exige NOTICE.md.
+pub const ORIGINAL_REPO: &str = "https://github.com/midudev/midulive";
+
+/// ¿Es una versión con marca propia, basada en Midulive?
+pub fn is_derived() -> bool {
+    APP_NAME != "Midulive"
+}
+
 fn main() {
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
     // hilo de limpieza suspende periódicamente todos los hilos (también los de
@@ -37,12 +55,15 @@ fn main() {
     }
     logging::init();
     log::info!(
-        "Midulive {} · {} {} · {}",
+        "{APP_NAME} {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
         if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
+    config::adopt_original_settings();
+    #[cfg(not(target_os = "macos"))]
+    platform::audio_capture::set_client_name(APP_NAME);
     // GPUs y códecs por hardware: en segundo plano, el panel de GPU lo muestra al terminar.
     #[cfg(not(target_os = "macos"))]
     platform::hw::start();
@@ -80,7 +101,7 @@ fn main() {
 /// GPU, el controlador no se desmonta debajo (ver `platform::process::exit_now`).
 #[cfg(not(target_os = "macos"))]
 fn exit_now(code: i32) -> ! {
-    log::info!("Midulive se cierra");
+    log::info!("{APP_NAME} se cierra");
     logging::flush();
     platform::process::exit_now(code)
 }

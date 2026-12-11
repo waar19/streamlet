@@ -264,8 +264,13 @@ fn apply_theme(cx: &mut App) {
         t.danger_hover = rgb(0xFF5A6A).into();
         t.danger_active = rgb(0xE5303F).into();
         t.slider_bar = palette::accent();
-        t.radius = px(6.);
-        t.radius_lg = px(10.);
+        // Esquinas suaves, como en macOS: controles a 8 px, superficies grandes
+        // (diálogos, menús, paneles) a 12 y la ventana a 12. En Linux la app
+        // dibuja su propio marco (decoración del cliente) y lo redondea; en macOS
+        // la ventana ya lo es y `window_radius` no se usa.
+        t.radius = px(8.);
+        t.radius_lg = px(12.);
+        t.window_radius = px(12.);
         t.font_size = px(13.);
     });
 }
@@ -316,12 +321,12 @@ fn bind_keys(cx: &mut App) {
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+        Menu::new(crate::APP_NAME).items([
+            MenuItem::action(tr(concat!("Acerca de ", app_name!()), concat!("About ", app_name!())), ShowAbout),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+            MenuItem::action(tr(concat!("Salir de ", app_name!()), concat!("Quit ", app_name!())), Quit),
         ]),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),
@@ -356,6 +361,7 @@ pub fn run() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
+                    app_id: Some(crate::APP_ID.into()),
                     titlebar: Some(TitlebarOptions {
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.

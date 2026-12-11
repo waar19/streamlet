@@ -1821,6 +1821,41 @@ pub fn use_test_dir(dir: PathBuf) {
     *TEST_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
 }
 
+/// Una versión con marca propia guarda los ajustes en su carpeta
+/// (`~/.config/<APP_NAME>`). La primera vez copia los de Midulive, si los hay,
+/// para no empezar de cero.
+pub fn adopt_original_settings() {
+    if !crate::is_derived() || std::env::var_os("MIDULIVE_CONFIG_DIR").is_some() {
+        return;
+    }
+    let Some(base) = dirs::config_dir() else { return };
+    match copy_settings(&base.join("Midulive"), &base.join(crate::APP_NAME)) {
+        Ok(true) => log::info!("Ajustes copiados de {}", base.join("Midulive").display()),
+        Ok(false) => {}
+        Err(e) => log::warn!("No se pudieron copiar los ajustes de Midulive: {e:#}"),
+    }
+}
+
+/// Copia los archivos de `from` a `to` si `to` no existe. Se copian a una
+/// carpeta aparte que luego se renombra: un corte a medias no deja `to` a medio
+/// llenar (y se reintenta en el siguiente arranque).
+fn copy_settings(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<bool> {
+    if to.exists() || !from.is_dir() {
+        return Ok(false);
+    }
+    let partial = to.with_extension("partial");
+    let _ = std::fs::remove_dir_all(&partial);
+    std::fs::create_dir_all(&partial)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), partial.join(entry.file_name()))?;
+        }
+    }
+    std::fs::rename(&partial, to)?;
+    Ok(true)
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         #[cfg(test)]
@@ -1836,7 +1871,7 @@ impl Config {
             return PathBuf::from(dir).join("config.json");
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        base.join(crate::APP_NAME).join("config.json")
     }
 
     pub fn load() -> Self {
@@ -2162,6 +2197,27 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copies_the_original_settings_once() {
+        let dir = std::env::temp_dir().join(format!("midulive-adopt-{}", std::process::id()));
+        let (from, to) = (dir.join("Midulive"), dir.join("Streamlet"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::write(from.join("config.json"), "{}").unwrap();
+        std::fs::write(from.join("screencast-tokens.json"), "[]").unwrap();
+        assert!(copy_settings(&from, &to).unwrap());
+        assert_eq!(std::fs::read_to_string(to.join("config.json")).unwrap(), "{}");
+        assert!(to.join("screencast-tokens.json").is_file() && !to.join("sub").exists());
+        // Ya existe: no se vuelve a copiar (ni se pisan los ajustes nuevos).
+        std::fs::write(to.join("config.json"), "nuevo").unwrap();
+        assert!(!copy_settings(&from, &to).unwrap());
+        assert_eq!(std::fs::read_to_string(to.join("config.json")).unwrap(), "nuevo");
+        // Sin ajustes originales no se crea nada.
+        assert!(!copy_settings(&dir.join("nada"), &dir.join("otra")).unwrap());
+        assert!(!dir.join("otra").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 
     #[test]
     fn youtube_live_page_is_the_connected_channel() {

@@ -127,8 +127,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                                     "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
                                 ],
                                 [
-                                    "Midulive reproduce MP4, MOV, M4V, MKV, WebM, AVI, FLV y MPEG-TS. Convierte el archivo a uno de esos formatos.",
-                                    "Midulive plays MP4, MOV, M4V, MKV, WebM, AVI, FLV and MPEG-TS. Convert the file to one of those formats.",
+                                    concat!(app_name!(), " reproduce MP4, MOV, M4V, MKV, WebM, AVI, FLV y MPEG-TS. Convierte el archivo a uno de esos formatos."),
+                                    concat!(app_name!(), " plays MP4, MOV, M4V, MKV, WebM, AVI, FLV and MPEG-TS. Convert the file to one of those formats."),
                                 ],
                             ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
@@ -149,8 +149,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 devices::request_screen_permission();
                 window.push_notification(
                     Notification::warning(tr(
-                        "Activa Midulive en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app.",
-                        "Turn on Midulive in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.",
+                        concat!("Activa ", app_name!(), " en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app."),
+                        concat!("Turn on ", app_name!(), " in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app."),
                     ))
                     .title(tr("Falta el permiso de grabación de pantalla", "Screen recording permission missing"))
                     .autohide(false),
@@ -240,6 +240,18 @@ fn label_screens(displays: &[DisplayInfo], names: &HashMap<u32, String>, main: u
         .collect()
 }
 
+/// Nombre que recibe una fuente de ventana al añadirla.
+fn window_name(w: &devices::WindowInfo) -> String {
+    format!("{} — {}", w.app, w.title)
+}
+
+/// Id nuevo para una fuente de ventana de Linux, distinto del actual: con él la
+/// captura no tiene permiso guardado y el sistema vuelve a preguntar.
+fn fresh_window_id(current: u32) -> u32 {
+    let id = (crate::config::now_ms() % u64::from(u32::MAX)) as u32;
+    if id == current { id.wrapping_add(1) } else { id }
+}
+
 fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut Window, cx: &mut Context<MainView>) {
     let (title, empty, choices): (&'static str, &'static str, Vec<Choice>) = match kind {
         NewSource::Display => (
@@ -265,7 +277,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .map(|w| Choice {
                     title: w.title.clone(),
                     detail: format!("{} · {}×{}", w.app, w.width, w.height),
-                    name: format!("{} — {}", w.app, w.title),
+                    name: window_name(w),
                     kind: SourceKind::Window { window_id: w.id, title: w.title.clone() },
                 })
                 .collect(),
@@ -377,6 +389,10 @@ struct SourceEditor {
     /// Pantallas entre las que elegir (fuente de pantalla); `None` mientras se buscan.
     screens: Option<Vec<ScreenOption>>,
     _screens_task: Option<Task<()>>,
+    /// Ventanas entre las que elegir (fuente de ventana en macOS; en Linux la
+    /// elige el diálogo del sistema); `None` mientras se buscan.
+    windows: Option<Vec<devices::WindowInfo>>,
+    _windows_task: Option<Task<()>>,
     cameras: Option<Rc<[DeviceInfo]>>,
     cameras_task: Option<Task<()>>,
     chat: Option<ChatFields>,
@@ -694,6 +710,17 @@ impl SourceEditor {
                 .ok();
             })
         });
+        let windows_task = (cfg!(target_os = "macos") && matches!(source.kind, SourceKind::Window { .. })).then(|| {
+            let load = cx.background_spawn(async { devices::list_shareable().windows });
+            cx.spawn(async move |this, cx| {
+                let windows = load.await;
+                this.update(cx, |this, cx| {
+                    this.windows = Some(windows);
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
         Self {
             main,
             source_id: id,
@@ -710,6 +737,8 @@ impl SourceEditor {
             effects,
             screens: None,
             _screens_task: screens_task,
+            windows: None,
+            _windows_task: windows_task,
             cameras: None,
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
             chat,
@@ -1358,6 +1387,38 @@ impl SourceEditor {
         cx.notify();
     }
 
+    /// Cambia la ventana capturada. Con otro id la captura se abre de nuevo: en
+    /// Linux, sin permiso guardado para él, el sistema vuelve a preguntar qué
+    /// ventana o aplicación compartir. Si la fuente se llamaba como la ventana
+    /// anterior, pasa a llamarse como la nueva.
+    fn set_window(&mut self, new_id: u32, new_title: String, new_name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.source_id;
+        let renamed = self
+            .main
+            .update(cx, |m, cx| {
+                let source = m.source_mut(id)?;
+                let SourceKind::Window { window_id, title } = &mut source.kind else { return None };
+                if *window_id == new_id {
+                    return None;
+                }
+                let previous = self.windows.as_ref().and_then(|ws| ws.iter().find(|w| w.id == *window_id)).map(window_name);
+                *window_id = new_id;
+                *title = new_title;
+                let renamed = new_name.filter(|_| previous.as_deref() == Some(source.name.as_str()));
+                if let Some(name) = &renamed {
+                    source.name = name.clone();
+                }
+                m.scene_changed(cx);
+                renamed
+            })
+            .ok()
+            .flatten();
+        if let Some(name) = renamed {
+            self.name.update(cx, |s, cx| s.set_value(name, window, cx));
+        }
+        cx.notify();
+    }
+
     fn set_cursor(&mut self, on: bool, cx: &mut Context<Self>) {
         let id = self.source_id;
         self.main
@@ -1495,6 +1556,62 @@ impl SourceEditor {
                 .when_some(detail, |el, detail| el.child(div().text_xs().text_color(muted).child(detail))),
             app,
         )
+    }
+
+    /// Ventana capturada. En macOS, un desplegable con las ventanas abiertas. En
+    /// Linux las apps no pueden listarlas: el botón vuelve a abrir el diálogo del
+    /// sistema, que deja elegir otra ventana o aplicación.
+    fn window_row(&self, window_id: u32, title: &str, cx: &Context<Self>) -> Div {
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let editor = cx.entity().downgrade();
+        if !cfg!(target_os = "macos") {
+            let button = Button::new("window-choose")
+                .outline()
+                .small()
+                .label(tr("Elegir otra ventana…", "Choose another window…"))
+                .on_click(move |_, window, cx| {
+                    let new_id = fresh_window_id(window_id);
+                    editor.update(cx, |this, cx| this.set_window(new_id, String::new(), None, window, cx)).ok();
+                });
+            return row(
+                tr("Ventana", "Window"),
+                v_flex().gap_1().child(h_flex().child(div().debug_selector(|| "window-choose".into()).child(button))).child(div().text_xs().text_color(muted).child(tr(
+                    "Se abre el diálogo del sistema para elegir otra ventana o aplicación.",
+                    "The system dialog opens so you can pick another window or app.",
+                ))),
+                app,
+            );
+        }
+        let label: String = match &self.windows {
+            None => tr("Buscando ventanas…", "Looking for windows…").into(),
+            Some(windows) => windows
+                .iter()
+                .find(|w| w.id == window_id)
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| if title.is_empty() { tr("Ventana cerrada", "Window closed").into() } else { title.to_string() }),
+        };
+        let options = self.windows.clone().unwrap_or_default();
+        let picker = Button::new("window-picker")
+            .outline()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .disabled(options.is_empty())
+            .dropdown_menu(move |mut menu, _, _| {
+                for w in &options {
+                    let (editor, id, title, name) = (editor.clone(), w.id, w.title.clone(), window_name(w));
+                    let item = PopupMenuItem::new(format!("{} · {}", w.app, w.title)).checked(w.id == window_id).on_click(
+                        move |_, window, cx| {
+                            let (title, name) = (title.clone(), name.clone());
+                            editor.update(cx, |this, cx| this.set_window(id, title, Some(name), window, cx)).ok();
+                        },
+                    );
+                    menu = menu.item(item);
+                }
+                menu
+            });
+        row(tr("Ventana", "Window"), h_flex().child(picker), app)
     }
 
     /// Quita el recorte y refleja la nueva geometría en todos los campos.
@@ -1833,6 +1950,7 @@ impl Render for SourceEditor {
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))
             }
+            Some(SourceKind::Window { window_id, title }) => Some(self.window_row(*window_id, title, cx)),
             _ => None,
         };
         let app: &App = cx;

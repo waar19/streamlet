@@ -197,9 +197,9 @@ impl Authorization {
     }
 }
 
-const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Midulive</title>\
+const PAGE: &str = concat!("<!doctype html><meta charset=utf-8><title>", app_name!(), "</title>\
 <body style=\"font:16px -apple-system,sans-serif;background:#0e0f13;color:#e6e8ee;display:grid;place-items:center;height:90vh\">\
-<div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>";
+<div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>");
 
 /// Atiende una petición al puerto local. `Ok(Some(código))` si es la vuelta de Google.
 fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>> {
@@ -232,7 +232,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     };
     let mut parts = request_line.split_whitespace();
     if parts.next() != Some("GET") {
-        respond(&mut stream, "405 Method Not Allowed", "Midulive", "");
+        respond(&mut stream, "405 Method Not Allowed", crate::APP_NAME, "");
         return Ok(None);
     }
     let target = parts.next().unwrap_or("/");
@@ -240,7 +240,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let (code, error) = (param("code"), param("error"));
     if code.is_none() && error.is_none() {
-        respond(&mut stream, "404 Not Found", "Midulive", "");
+        respond(&mut stream, "404 Not Found", crate::APP_NAME, "");
         return Ok(None);
     }
     if param("state").as_deref() != Some(state) {
@@ -249,7 +249,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
             &mut stream,
             "400 Bad Request",
             tr("Petición no válida", "Invalid request"),
-            tr("Vuelve a Midulive e inténtalo de nuevo.", "Go back to Midulive and try again."),
+            tr(concat!("Vuelve a ", app_name!(), " e inténtalo de nuevo."), concat!("Go back to ", app_name!(), " and try again.")),
         );
         return Ok(None);
     }
@@ -269,7 +269,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
         &mut stream,
         "200 OK",
         tr("YouTube conectado", "YouTube connected"),
-        tr("Ya puedes cerrar esta pestaña y volver a Midulive.", "You can now close this tab and go back to Midulive."),
+        tr(concat!("Ya puedes cerrar esta pestaña y volver a ", app_name!(), "."), concat!("You can now close this tab and go back to ", app_name!(), ".")),
     );
     Ok(code)
 }

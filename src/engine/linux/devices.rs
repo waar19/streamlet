@@ -175,6 +175,10 @@ impl ScreenCapture {
             }
         };
         let Some(slot) = slot else { return Self { capture, cancelled, audio: None } };
+        // Los tests nunca abren el diálogo del sistema.
+        if cfg!(test) {
+            return Self { capture, cancelled, audio: None };
+        }
         let fps = video.fps;
         let (capture2, cancelled2) = (capture.clone(), cancelled.clone());
         // Abrir espera a que el usuario elija en el diálogo del sistema.

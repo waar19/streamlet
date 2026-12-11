@@ -7,6 +7,7 @@ use crate::i18n::tr;
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
+use crate::APP_NAME;
 
 /// Estado del compositor Metal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -372,8 +373,8 @@ pub fn diagnose(
             )
             .into(),
             fix: tr(
-                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                concat!("Reinicia ", app_name!(), " y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal)."),
+                concat!("Restart ", app_name!(), " and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal)."),
             )
             .into(),
             action: None,
@@ -487,8 +488,8 @@ pub fn diagnose(
                 )
             } else {
                 trf!(
-                    "La GPU con la que compone Midulive está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
-                    "The GPU Midulive composites with is busy: compositing may not make it in time for every frame.{lagged}"
+                    "La GPU con la que compone {APP_NAME} está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
+                    "The GPU {APP_NAME} composites with is busy: compositing may not make it in time for every frame.{lagged}"
                 )
             },
             fix: tr(

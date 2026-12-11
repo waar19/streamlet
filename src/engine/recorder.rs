@@ -193,10 +193,10 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
 
 fn unique_path(dir: &Path, ext: &str) -> PathBuf {
     let stamp = local_timestamp();
-    let mut path = dir.join(format!("Midulive {stamp}.{ext}"));
+    let mut path = dir.join(format!("{APP_NAME} {stamp}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("Midulive {stamp} ({n}).{ext}"));
+        path = dir.join(format!("{APP_NAME} {stamp} ({n}).{ext}"));
         n += 1;
     }
     path
@@ -309,6 +309,7 @@ const CHECKPOINT_SMALL: u64 = 256 * 1024;
 
 mod index;
 use index::{Boxes, Runs, Table};
+use crate::APP_NAME;
 
 #[derive(Default)]
 struct TrackIndex {

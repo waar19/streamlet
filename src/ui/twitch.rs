@@ -1148,8 +1148,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
                 .child(div().text_sm().child(tr(
-                    "Autoriza Midulive en la pestaña que se ha abierto en tu navegador.",
-                    "Authorize Midulive in the tab that opened in your browser.",
+                    concat!("Autoriza ", app_name!(), " en la pestaña que se ha abierto en tu navegador."),
+                    concat!("Authorize ", app_name!(), " in the tab that opened in your browser."),
                 )))
                 .child(
                     h_flex()

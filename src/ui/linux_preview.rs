@@ -17,10 +17,13 @@ thread_local! {
     static IMAGES: RefCell<[Painted; 2]> = const { RefCell::new([None, None]) };
 }
 
-/// Pinta `frame` (BGRA) en `rect`.
+/// Radio de las esquinas del lienzo en el preview.
+pub const CORNER_RADIUS: Pixels = px(10.);
+
+/// Pinta `frame` (BGRA) en `rect`, con las esquinas redondeadas.
 pub fn paint(slot: usize, frame: &PixelBuffer, rect: Bounds<Pixels>, window: &mut Window) {
     let Some(image) = image_for(slot, frame, window) else { return };
-    let _ = window.paint_image(rect, rect, Corners::default(), image, 0, false);
+    let _ = window.paint_image(rect, rect, Corners::all(CORNER_RADIUS), image, 0, false);
 }
 
 fn image_for(slot: usize, frame: &PixelBuffer, window: &mut Window) -> Option<Arc<RenderImage>> {

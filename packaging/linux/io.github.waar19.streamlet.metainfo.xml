@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.waar19.streamlet</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Streamlet</name>
+  <summary>Go live everywhere at once</summary>
+  <summary xml:lang="es">Emite en directo en varias plataformas a la vez</summary>
+  <description>
+    <p>A native alternative to OBS for Linux, written in Rust. Stream to YouTube, Twitch, Kick and other platforms at the same time, with a horizontal and a vertical canvas, cameras, screen and window capture, text, images and video files.</p>
+    <p xml:lang="es">Una alternativa nativa a OBS para Linux, escrita en Rust. Emite a la vez en YouTube, Twitch, Kick y otras plataformas, con un lienzo horizontal y otro vertical, cámaras, captura de pantalla y de ventanas, textos, imágenes y vídeos.</p>
+    <p>Based on Midulive by midudev. Streamlet is a modified version of Midulive, not the official one nor endorsed by its author.</p>
+    <p xml:lang="es">Basado en Midulive de midudev. Streamlet es una versión modificada de Midulive: no es la oficial ni la respalda su autor.</p>
+  </description>
+  <launchable type="desktop-id">io.github.waar19.streamlet.desktop</launchable>
+  <url type="homepage">https://github.com/waar19/midulive</url>
+  <url type="bugtracker">https://github.com/waar19/midulive/issues</url>
+  <developer id="io.github.waar19">
+    <name>waar19</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>streamlet</binary>
+  </provides>
+</component>

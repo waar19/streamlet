@@ -62,10 +62,10 @@ fn log_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     #[cfg(target_os = "macos")]
-    return Some(dirs::home_dir()?.join("Library/Logs/Midulive"));
+    return Some(dirs::home_dir()?.join(concat!("Library/Logs/", app_name!())));
     // Fuera de macOS, en la carpeta de estado (XDG): `~/.local/state/Midulive`.
     #[cfg(not(target_os = "macos"))]
-    return Some(dirs::state_dir().or_else(|| Some(dirs::home_dir()?.join(".local/state")))?.join("Midulive"));
+    return Some(dirs::state_dir().or_else(|| Some(dirs::home_dir()?.join(".local/state")))?.join(crate::APP_NAME));
 }
 
 /// Ruta del registro, si se pudo abrir.

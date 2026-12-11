@@ -99,12 +99,24 @@ pub struct AudioCapture {
     stop: Arc<AtomicBool>,
 }
 
+static CLIENT_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Nombre con el que la app aparece en PipeWire (y en los ajustes de sonido).
+/// La app lo fija al arrancar, con el de su marca.
+pub fn set_client_name(name: &'static str) {
+    let _ = CLIENT_NAME.set(name);
+}
+
+fn client_name() -> &'static str {
+    CLIENT_NAME.get().copied().unwrap_or("Midulive")
+}
+
 impl AudioCapture {
     /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
     /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
     pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
-        let mut src = gst::ElementFactory::make("pipewiresrc").property("client-name", "Midulive");
+        let mut src = gst::ElementFactory::make("pipewiresrc").property("client-name", client_name());
         if let Some(id) = id.filter(|id| !id.is_empty()) {
             src = src.property("target-object", id);
         }
@@ -118,9 +130,9 @@ impl AudioCapture {
         gst_util::init()?;
         let src = gst::ElementFactory::make("pulsesrc")
             .property("device", "@DEFAULT_MONITOR@")
-            .property("client-name", "Midulive")
+            .property("client-name", client_name())
             .build()
-            .map_err(|_| "falta el elemento pulsesrc: instala gstreamer1.0-pulseaudio".to_string())?;
+            .map_err(|_| "falta el elemento pulsesrc: instala gstreamer1.0-plugins-good".to_string())?;
         Self::start(src, "Audio del sistema", on_samples)
     }
 
