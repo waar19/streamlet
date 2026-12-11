@@ -21,9 +21,10 @@ What works:
 
 - Cameras (V4L2), screens and windows (the xdg-desktop-portal ScreenCast portal and PipeWire), the microphone and system audio (PipeWire), and images.
 - A GPU compositor with wgpu (Vulkan, or OpenGL without it), with the same layers and effects as the Metal one (except the ones listed below), and the preview.
+- Text, countdowns, the highlighted chat message, the chat feed and Twitch alerts, with the system fonts and color emoji.
 - H.264 and HEVC encoding with NVENC, VA-API (AMD, Intel) or x264, AAC with FFmpeg's encoder, and streaming (RTMP, Enhanced RTMP) and recording (MP4).
 
-Not yet: text, countdown and chat overlays (the compositor skips them), browser sources, background removal, video files as sources, and zero-copy encoding (frames go through system memory).
+Not yet: browser sources, background removal, video files as sources, and zero-copy encoding (frames go through system memory).
 
 ```sh
 sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev \
@@ -60,6 +61,7 @@ How it is split:
   - `hw`: finds the GPUs (`/sys/class/drm/renderD*`) and asks the drivers what they encode: NVENC through a test session on CUDA, VA-API through its profiles. `libva`, `libcuda` and `libnvidia-encode` are loaded at run time, so the app also opens without them.
 - `src/engine/linux/` replaces the engine modules that need Apple frameworks with versions that keep the same API. `src/engine/mod.rs` picks them with `#[cfg_attr(not(target_os = "macos"), path = …)]`.
   - `compositor`: a port of the Metal compositor to wgpu and WGSL. Each layer is drawn straight into the Y and CbCr planes of the NV12 output (BT.709), and into BGRA for the preview. One GPU device is shared by the whole process and never destroyed: unloading the NVIDIA driver while its threads still run corrupts memory.
+  - `cards`: draws text sources, countdowns, the highlighted chat message, Twitch alerts and the chat feed's messages, with the same sizes and layout as on macOS (change both together). Text is shaped and drawn with cosmic-text, GPUI's text library on Linux. fontdb doesn't read fontconfig's aliases, so the module picks the families itself (Noto Sans, Noto Serif, Ubuntu Sans Mono, and Ubuntu for the rounded design). It also snaps each weight to one the family has, and sends emoji to Noto Color Emoji. `chat_feed` and `twitch_alerts` are copies of the macOS modules of the same name.
   - `video_encoder`: turns the Annex-B output into what FLV needs (length-prefixed NAL units and an `avcC`/`hvcC` record built from the SPS/PPS/VPS). It keeps a copy of the macOS keyframe clock, so change both together.
   - `devices`: cameras, screens, windows, microphone and system audio.
   - `media`, `browser` and `segment` are still empty.
@@ -67,7 +69,7 @@ How it is split:
 - Settings live in `~/.config/Midulive/config.json` and the log in `~/.local/state/Midulive/midulive.log`.
 - Everything else (RTMP, FLV, MP4 recording, output fan-out, audio mixer, Twitch, YouTube, settings, UI) is shared.
 
-Next steps: text overlays (countdown, chat), video file sources, zero-copy encoding from the GPU, browser sources and background removal.
+Next steps: video file sources, zero-copy encoding from the GPU, browser sources and background removal.
 
 ## Platform credentials
 
