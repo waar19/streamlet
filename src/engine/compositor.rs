@@ -6,6 +6,9 @@
 //! - preview: NV12 rango completo BT.601 a resolución de pantalla → `gpui::surface`
 //!
 //! CoreImage sólo se usa para rasterizar texto e imágenes una vez (al cambiar).
+//!
+//! Las tarjetas de texto (textos, cuentas atrás, chat y alertas) tienen una copia
+//! en `engine/linux/cards.rs` para Linux: si cambias sus medidas, cámbialas también allí.
 
 mod chat_feed;
 mod twitch_alerts;

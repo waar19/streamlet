@@ -9,17 +9,24 @@
 //! Lanczos al reducir, máscara redondeada o circular, borde, sombra y máscara
 //! de la persona.
 //!
-//! Todavía no dibuja textos, cuentas atrás, el chat ni las alertas de Twitch (en
-//! macOS se rasterizan con AppKit): esas fuentes no se ven.
+//! Los textos, las cuentas atrás, el chat y las alertas de Twitch se rasterizan
+//! en `cards` (con cosmic-text) y se dibujan como imágenes, igual que en macOS.
 
 use super::gpu::Renderer;
 use super::sys::{BufferPool, ColorMatrix, PixelBuffer};
-use crate::config::{ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, Mask, Scene, SourceKind, TwitchAlert, contain};
+use crate::config::{ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert, contain};
 use parking_lot::Mutex;
 use platform::cv::format;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "cards.rs"]
+mod cards;
+#[path = "chat_feed.rs"]
+mod chat_feed;
+#[path = "twitch_alerts.rs"]
+mod twitch_alerts;
 
 const SHADERS: &str = r#"
 struct Uniforms {
@@ -588,14 +595,67 @@ pub fn image_size(path: &str) -> Option<(f32, f32)> {
     image::image_dimensions(path).ok().map(|(w, h)| (w as f32, h as f32))
 }
 
-/// Tamaño de la tarjeta del chat (todavía no se rasteriza texto en Linux).
-pub fn chat_size(_chat: &ChatHighlight, _style: &ChatOverlayStyle, _max_width: f32) -> Option<(f32, f32)> {
-    None
+/// Tamaño de la tarjeta de un mensaje del chat.
+pub fn chat_size(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> Option<(f32, f32)> {
+    cards::chat_size(chat, style, max_width)
 }
 
-/// Tamaño de la caja de una cuenta atrás (todavía no se rasteriza texto en Linux).
-pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
-    None
+/// Tamaño de la caja de una cuenta atrás: el de su texto más ancho (duración
+/// completa o texto final), en píxeles de lienzo.
+pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
+    cards::countdown_size(countdown)
+}
+
+// ---------- Tarjetas y animaciones del chat ----------
+
+/// Qué se rasterizó para una fuente de texto: si cambia, hay que rehacerla.
+#[derive(Clone, PartialEq)]
+enum CardDetail {
+    Static,
+    Countdown { seconds: u64, finished: bool },
+    Chat(Arc<ChatHighlight>, f32),
+    TwitchAlert(Arc<TwitchAlert>, f32),
+}
+
+struct CachedCard {
+    kind: SourceKind,
+    detail: CardDetail,
+    buffer: Option<PixelBuffer>,
+}
+
+/// Lo que tarda en entrar el mensaje del chat.
+const CHAT_ENTRANCE: std::time::Duration = std::time::Duration::from_millis(700);
+/// Lo que tarda en irse.
+const CHAT_EXIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Dónde está el mensaje del chat mientras entra o sale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChatPose {
+    /// Cuánto le falta por subir: de 1 (abajo del todo) a 0 (en su sitio).
+    drop: f32,
+    opacity: f32,
+}
+
+impl ChatPose {
+    const RESTED: Self = Self { drop: 0.0, opacity: 1.0 };
+
+    /// Sube como un muelle sin rebote (arranca y frena poco a poco) y aparece del
+    /// todo en el primer tercio, para que se vea subir.
+    fn entering(elapsed: std::time::Duration) -> Self {
+        const STIFFNESS: f32 = 8.0;
+        let t = elapsed.as_secs_f32() / CHAT_ENTRANCE.as_secs_f32();
+        if t >= 1.0 {
+            return Self::RESTED;
+        }
+        let spring = |t: f32| (1.0 + STIFFNESS * t) * (-STIFFNESS * t).exp();
+        Self { drop: (spring(t) - spring(1.0)) / (1.0 - spring(1.0)), opacity: super::core::ease(t * 3.0) }
+    }
+
+    /// Baja y se desvanece desde donde estuviera; `None` cuando ya se ha ido.
+    fn leaving(self, elapsed: std::time::Duration) -> Option<Self> {
+        let t = elapsed.as_secs_f32() / CHAT_EXIT.as_secs_f32();
+        (t < 1.0).then(|| Self { drop: self.drop + (1.0 - self.drop) * t * t, opacity: self.opacity * (1.0 - super::core::ease(t)) })
+    }
 }
 
 // ---------- Texturas ----------
@@ -694,10 +754,33 @@ pub struct Compositor {
     program_pool: Option<BufferPool>,
     preview_pool: Option<BufferPool>,
     renders: u64,
+    /// Textos, cuentas atrás, mensajes y alertas ya rasterizados, por fuente.
+    cards: HashMap<u64, Vec<CachedCard>>,
+    /// Mensaje del chat que pintan las fuentes «Chat individual»; sin él no se ven.
+    chat: Option<Arc<ChatHighlight>>,
+    /// Cuándo empieza a entrar ese mensaje (al acabar de irse el anterior).
+    chat_since: Option<std::time::Instant>,
+    /// Mensaje que se está yendo, desde cuándo y dónde estaba.
+    chat_leaving: Option<(Arc<ChatHighlight>, std::time::Instant, ChatPose)>,
+    /// Instante del fotograma que se compone: con él avanzan las animaciones.
+    clock: std::time::Instant,
+    /// Queda por renderizar al menos el fotograma final reposado (ya dentro o ya fuera).
+    chat_settling: bool,
+    /// Fuentes «Chat» que se ven en este lienzo y los mensajes que muestran.
+    feeds: HashMap<u64, chat_feed::Feed>,
+    feed_messages: Arc<Vec<ChatMessage>>,
+    /// En directo no se enseñan los mensajes de ejemplo.
+    feed_live: bool,
+    /// Alerta que pintan las fuentes «Alertas de Twitch».
+    alert: twitch_alerts::Shown,
+    /// Capas de esas fuentes del último `compose`: no entran en la salida común.
+    twitch_layers: Vec<Layer>,
+    twitch_preview_only: bool,
 }
 
 impl Compositor {
     pub fn new(resources: MetalResources) -> Self {
+        cards::preload();
         Self {
             gpu: resources.0,
             canvas: (1920, 1080),
@@ -712,6 +795,18 @@ impl Compositor {
             program_pool: None,
             preview_pool: None,
             renders: 0,
+            cards: HashMap::new(),
+            chat: None,
+            chat_since: None,
+            chat_leaving: None,
+            clock: std::time::Instant::now(),
+            chat_settling: false,
+            feeds: HashMap::new(),
+            feed_messages: Arc::default(),
+            feed_live: false,
+            alert: twitch_alerts::Shown::default(),
+            twitch_layers: Vec::new(),
+            twitch_preview_only: false,
         }
     }
 
@@ -745,8 +840,32 @@ impl Compositor {
         self.images.entries.lock().clear();
     }
 
-    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {
+    /// Conserva lo de las fuentes de ambas escenas. Sólo los ids con valor true
+    /// siguen mostrando una imagen en algún lienzo.
+    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<Arc<ChatHighlight>>) {
         self.images.entries.lock().retain(|id, _| keep.contains_key(id));
+        self.feeds.retain(|id, _| keep.get(id) == Some(&true));
+        let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
+        if self.chat != chat && !same_message {
+            let pose = self.chat_entrance();
+            if let Some(old) = self.chat.take().filter(|_| pose.opacity > 0.0) {
+                self.chat_leaving = Some((old, self.clock, pose));
+            }
+            let free = self.chat_leaving.as_ref().map_or(self.clock, |(_, since, _)| self.clock.max(*since + CHAT_EXIT));
+            self.chat_since = chat.is_some().then_some(free);
+            self.chat_settling = true;
+        }
+        self.chat = chat;
+        // Las cuentas atrás y el chat cambian solos: de lo que no se ve sólo se guardan los textos.
+        self.cards.retain(|id, entries| {
+            if keep.get(id) != Some(&true) {
+                entries.retain(|e| e.detail == CardDetail::Static && e.buffer.is_some());
+            }
+            !entries.is_empty()
+        });
+        let previous = self.native_sizes.len();
+        self.native_sizes.retain(|id, _| keep.contains_key(id));
+        self.sizes_changed |= self.native_sizes.len() != previous;
     }
 
     pub fn take_sizes_changed(&mut self) -> bool {
@@ -759,10 +878,16 @@ impl Compositor {
         }
     }
 
+    /// Resuelve la escena en una lista de capas (no renderiza aún).
+    #[cfg(test)]
+    pub fn compose(&mut self, scene: &Scene, frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
+        self.compose_at(scene, crate::config::now_ms(), frame_for)
+    }
+
     pub fn compose_at(
         &mut self,
         scene: &Scene,
-        _now_ms: u64,
+        now_ms: u64,
         mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
     ) -> Vec<Layer> {
         self.seen_loaded_seq = self.images.loaded_seq.load(Ordering::Relaxed);
@@ -770,9 +895,38 @@ impl Compositor {
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+                // Puede seguir viéndose en el otro lienzo: aquí ya no hay que prepararla.
+                self.feeds.remove(&source.id);
                 continue;
             }
             let frame = match &source.kind {
+                SourceKind::TwitchAlerts(style) => {
+                    self.compose_twitch_alerts(source, style);
+                    continue;
+                }
+                SourceKind::ChatFeed(style) => {
+                    self.note_size(source.id, (source.w, source.h));
+                    let feed = self.feeds.entry(source.id).or_insert_with(|| chat_feed::Feed::new(style));
+                    feed.draw(source, style, self.feed_live, &mut layers);
+                    continue;
+                }
+                SourceKind::Text { text, size, rgb } => self
+                    .cached(source, CardDetail::Static, || cards::rasterize(cards::text_card(text, *size, *rgb)?))
+                    .map(|card| (card, None)),
+                SourceKind::Countdown(countdown) => {
+                    let detail = CardDetail::Countdown {
+                        seconds: countdown.remaining_secs(now_ms),
+                        finished: countdown.is_finished(now_ms),
+                    };
+                    self.cached(source, detail, || {
+                        cards::rasterize(cards::countdown_card(&countdown.display_text(now_ms), &countdown.style)?)
+                    })
+                    .map(|card| (card, None))
+                }
+                SourceKind::Chat(style) => {
+                    self.compose_chat(source, style, &mut layers);
+                    continue;
+                }
                 SourceKind::Color { rgb } => {
                     self.note_size(source.id, (source.w, source.h));
                     layers.push(Layer {
@@ -793,8 +947,6 @@ impl Compositor {
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_) => frame_for(index).map(|s| (s.frame, s.person)),
-                // Textos, cuentas atrás, chat y alertas: todavía sin rasterizar en Linux.
-                _ => continue,
             };
             let Some((frame, person)) = frame else { continue };
             let (iw, ih) = (frame.width() as f32, frame.height() as f32);
@@ -848,7 +1000,102 @@ impl Compositor {
                 fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None },
             });
         }
+        // Con la animación acabada, esto ya es su estado final.
+        self.chat_settling &= self.chat_animating();
+        self.alert.settling &= self.alert.animating(self.clock);
         layers
+    }
+
+    /// El mensaje destacado: una tarjeta con su sombra, que entra subiendo.
+    fn compose_chat(&mut self, source: &Source, style: &ChatOverlayStyle, layers: &mut Vec<Layer>) {
+        let Some((chat, pose)) = self.shown_chat() else {
+            // Ya se ha ido (o no había): sobra su tarjeta.
+            self.cards.remove(&source.id);
+            return;
+        };
+        let wrap = source.w.max(120.0);
+        let drawing = std::time::Instant::now();
+        let mut drawn = false;
+        let image = self.cached(source, CardDetail::Chat(chat.clone(), wrap), || {
+            drawn = true;
+            cards::rasterize(cards::chat_card(&chat, style, wrap)?)
+        });
+        // Lo que tarda en dibujarse no se descuenta de su entrada: no la empieza a saltos.
+        if drawn && let Some(since) = &mut self.chat_since {
+            *since += drawing.elapsed();
+        }
+        let Some(frame) = image else { return };
+        let (iw, ih) = (frame.width() as f32, frame.height() as f32);
+        if iw < 1.0 || ih < 1.0 {
+            return;
+        }
+        self.note_size(source.id, (iw, ih));
+        // Si no cabe en su rectángulo, se reduce. Sólo se desplaza: cambiar el
+        // tamaño del texto en cada fotograma lo hace temblar.
+        let fit = (source.w / iw).min(source.h / ih).min(1.0);
+        let opacity = source.opacity * pose.opacity;
+        let (w, h) = (iw * fit, ih * fit);
+        // En horizontal va pegado al borde inferior izquierdo del rectángulo (crece
+        // hacia arriba); en vertical, centrado en él.
+        let (x, y) = if self.canvas.1 > self.canvas.0 {
+            (source.x + (source.w - w) / 2.0, source.y + (source.h - h) / 2.0)
+        } else {
+            (source.x, source.y + source.h - h)
+        };
+        if self.chat.is_some() {
+            self.chat_rect = Some((x, y, w, h));
+        }
+        let y = y + pose.drop * (h * 0.4).clamp(16.0, 64.0);
+        // Sombra suave con la forma de la tarjeta, para que se lea sobre lo que tape.
+        let size = style.size.clamp(8.0, 400.0) * fit;
+        let radius = (size as f64 * cards::CHAT_RADIUS) as f32;
+        let blur = (size * 0.6).clamp(6.0, 48.0);
+        layers.push(Layer {
+            content: LayerContent::Color(0),
+            x: x - blur * 1.5,
+            y: y - blur * 1.5 + blur * 0.45,
+            w: w + blur * 3.0,
+            h: h + blur * 3.0,
+            opacity,
+            region: FULL_REGION,
+            fx: LayerFx {
+                shape: Some(Shape { w, h, radius, border: 0.0, border_rgb: 0 }),
+                shadow: Some((blur, 0.45)),
+                ..LayerFx::default()
+            },
+        });
+        layers.push(Layer {
+            content: LayerContent::Frame(frame),
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            region: FULL_REGION,
+            fx: LayerFx::default(),
+        });
+    }
+
+    /// La tarjeta de `source` para `detail`: la ya rasterizada o una nueva.
+    fn cached(&mut self, source: &Source, detail: CardDetail, make: impl FnOnce() -> Option<PixelBuffer>) -> Option<PixelBuffer> {
+        let entries = self.cards.entry(source.id).or_default();
+        if let Some(hit) = entries.iter().find(|e| e.kind == source.kind && e.detail == detail) {
+            return hit.buffer.clone();
+        }
+        // Sólo el chat y las alertas tienen dos variantes simultáneas (ancho por
+        // lienzo). Suelta el mensaje o el segundo de la cuenta atrás anterior.
+        entries.retain(|e| match (&e.detail, &detail) {
+            (CardDetail::Chat(old, _), CardDetail::Chat(new, _)) => old == new && e.kind == source.kind,
+            (CardDetail::TwitchAlert(old, _), CardDetail::TwitchAlert(new, _)) => old == new && e.kind == source.kind,
+            _ => false,
+        });
+        if entries.len() == 2 {
+            entries.remove(0);
+        }
+        let buffer = make();
+        let entries = self.cards.entry(source.id).or_default();
+        entries.push(CachedCard { kind: source.kind.clone(), detail, buffer: buffer.clone() });
+        buffer
     }
 
     /// Imagen de archivo: se decodifica en otro hilo y, mientras tanto, no se dibuja.
@@ -888,18 +1135,58 @@ impl Compositor {
         self.images.loaded_seq.load(Ordering::Relaxed) != self.seen_loaded_seq
     }
 
-    pub fn set_clock(&mut self, _tick: std::time::Instant) {}
+    /// Pone en hora las animaciones del mensaje del chat: `tick` es el instante del fotograma.
+    pub fn set_clock(&mut self, tick: std::time::Instant) {
+        self.clock = tick;
+    }
 
+    /// Por dónde va la entrada del mensaje del chat.
+    fn chat_entrance(&self) -> ChatPose {
+        self.chat_since.map_or(ChatPose::RESTED, |since| ChatPose::entering(self.clock.saturating_duration_since(since)))
+    }
+
+    /// El mensaje del chat que toca pintar y dónde: el que se está yendo o, en
+    /// cuanto deja el sitio, el actual.
+    fn shown_chat(&self) -> Option<(Arc<ChatHighlight>, ChatPose)> {
+        if let Some((chat, since, from)) = &self.chat_leaving
+            && let Some(pose) = from.leaving(self.clock.saturating_duration_since(*since))
+        {
+            return Some((chat.clone(), pose));
+        }
+        self.chat.as_ref().map(|chat| (chat.clone(), self.chat_entrance()))
+    }
+
+    /// El mensaje del chat o la alerta de Twitch siguen entrando o saliendo: hay
+    /// que componer cada frame aunque no cambie nada más.
     pub fn animating(&self) -> bool {
-        false
+        self.chat_animating() || self.alert.animating(self.clock)
     }
 
-    pub fn update_feeds(&mut self, _messages: &Arc<Vec<ChatMessage>>, _live: bool) -> bool {
-        false
+    fn chat_animating(&self) -> bool {
+        match &self.chat {
+            Some(_) => self.chat_since.is_some_and(|since| self.clock < since + CHAT_ENTRANCE),
+            None => self.chat_leaving.as_ref().is_some_and(|(_, since, _)| self.clock < *since + CHAT_EXIT),
+        }
     }
 
+    /// Pone al día las fuentes «Chat» con los últimos mensajes. Devuelve si hay
+    /// que volver a componer. Se llama en cada tick: sin novedades no hace nada.
+    pub fn update_feeds(&mut self, messages: &Arc<Vec<ChatMessage>>, live: bool) -> bool {
+        let changed = live != self.feed_live || !Arc::ptr_eq(messages, &self.feed_messages);
+        if changed {
+            self.feed_messages = messages.clone();
+            self.feed_live = live;
+        }
+        let mut render = false;
+        for feed in self.feeds.values_mut() {
+            render |= feed.update(messages, live, changed);
+        }
+        render
+    }
+
+    /// Sigue pendiente de componer el estado final reposado (dentro o fuera del todo).
     pub fn needs_chat_settle(&self) -> bool {
-        false
+        self.chat_settling || self.alert.settling
     }
 
     // ---------- Render ----------
@@ -1343,15 +1630,6 @@ impl Compositor {
         self.render(&[layer], Target::Preview(pw, ph))
     }
 
-    pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}
-
-    pub fn take_twitch_layers(&mut self) -> Option<TwitchLayers> {
-        None
-    }
-
-    pub fn shows_twitch_alert(&self) -> bool {
-        false
-    }
 }
 
 fn even_size(w: u32, h: u32) -> (u32, u32) {
@@ -1458,5 +1736,171 @@ mod tests {
         let program = compositor.render(&layers, Target::Program).unwrap();
         assert!((pixel(&program, 0, 4, 4)[0] as i32 - 16).abs() <= 1);
         assert!((pixel(&program, 0, 320, 360)[0] as i32 - 63).abs() <= 2);
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+    use crate::config::{ChatFeed, Countdown, TwitchAlertStyle};
+
+    fn compositor() -> Compositor {
+        let mut comp = Compositor::new(MetalResources::prepare().expect("sin GPU"));
+        comp.set_canvas(1920, 1080);
+        comp
+    }
+
+    /// Capas de la tarjeta del chat: (sombra, tarjeta).
+    fn chat_layers(comp: &mut Compositor, scene: &Scene) -> (Layer, Layer) {
+        let mut layers = comp.compose(scene, |_| None).into_iter();
+        (layers.next().expect("sombra"), layers.next().expect("tarjeta"))
+    }
+
+    /// Copia de la prueba de macOS: entra animado, no se repite y se va.
+    #[test]
+    #[ignore = "necesita una GPU"]
+    fn chat_enters_animated_and_centers_on_vertical() {
+        let mut comp = compositor();
+        let mut scene = Scene::new("Chat");
+        scene.sources.push(Source::new("Chat", SourceKind::Chat(Default::default()), (1920, 1080)));
+        let keep = HashMap::from([(scene.sources[0].id, true)]);
+        let chat = ChatHighlight { name: "midu".into(), color: 0xFFD600, text: "Hola".into(), ..Default::default() };
+        comp.retain_sources(&keep, Some(Arc::new(chat.clone())));
+        assert!(comp.animating());
+        let (_, entering) = chat_layers(&mut comp, &scene);
+        assert!(entering.opacity < 0.5, "empieza casi transparente: {}", entering.opacity);
+        // Ya ha entrado: en su sitio, pegada abajo a la izquierda.
+        comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
+        assert!(!comp.animating());
+        let (shadow, card) = chat_layers(&mut comp, &scene);
+        let source = &scene.sources[0];
+        assert_eq!((card.opacity, shadow.opacity), (1.0, 1.0));
+        assert_eq!((card.x, card.y + card.h), (source.x, source.y + source.h));
+        assert!(entering.y > card.y && entering.w == card.w, "sólo sube al entrar");
+        // El mismo mensaje no vuelve a animarse (ni cuando llega su avatar); otro sí.
+        comp.retain_sources(&keep, Some(Arc::new(chat.clone())));
+        assert!(!comp.animating());
+        let with_avatar = ChatHighlight { avatar: Some([0u8; 4].into()), ..chat.clone() };
+        comp.retain_sources(&keep, Some(Arc::new(with_avatar)));
+        assert!(!comp.animating());
+        let other = ChatHighlight { key: 1, text: "Otro".into(), ..chat };
+        comp.retain_sources(&keep, Some(Arc::new(other)));
+        assert!(comp.animating());
+        // Antes de que entre, el anterior se va desde donde estaba.
+        let (_, replaced) = chat_layers(&mut comp, &scene);
+        assert_eq!((replaced.y, replaced.opacity), (card.y, 1.0));
+        comp.clock += CHAT_EXIT;
+        assert_eq!(chat_layers(&mut comp, &scene).1.opacity, 0.0);
+        comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
+        let (_, card) = chat_layers(&mut comp, &scene);
+        assert!(card.opacity == 1.0 && !comp.animating() && !comp.needs_chat_settle());
+        // Al quitarlo, se va con la animación al revés y deja de pintarse.
+        comp.retain_sources(&keep, None);
+        chat_layers(&mut comp, &scene);
+        assert!(comp.animating() && comp.needs_chat_settle());
+        comp.clock += CHAT_EXIT / 2;
+        let (_, leaving) = chat_layers(&mut comp, &scene);
+        assert!(leaving.opacity > 0.3 && leaving.opacity < 0.8 && leaving.y > card.y, "a medio salir: {}", leaving.opacity);
+        comp.clock += CHAT_EXIT;
+        assert!(!comp.animating() && comp.needs_chat_settle(), "falta componer el fotograma sin él");
+        assert!(comp.compose(&scene, |_| None).is_empty() && !comp.needs_chat_settle());
+        comp.retain_sources(&keep, Some(Arc::new(ChatHighlight { text: "Otro".into(), ..Default::default() })));
+        // En vertical va centrada en su caja.
+        comp.set_canvas(1080, 1920);
+        comp.chat_since = None;
+        scene.sources[0] = Source { id: scene.sources[0].id, ..Source::new("Chat", SourceKind::Chat(Default::default()), (1080, 1920)) };
+        let (_, card) = chat_layers(&mut comp, &scene);
+        let source = &scene.sources[0];
+        assert!(((card.x + card.w / 2.0) - (source.x + source.w / 2.0)).abs() < 0.5);
+        assert!(((card.y + card.h / 2.0) - (source.y + source.h / 2.0)).abs() < 0.5);
+    }
+
+    /// A 30 fps ningún fotograma da un salto, ni al arrancar ni al frenar.
+    #[test]
+    fn chat_moves_in_small_steps() {
+        let frame = std::time::Duration::from_secs(1) / 30;
+        let poses: Vec<_> = (0..=22).map(|i| ChatPose::entering(frame * i)).collect();
+        assert_eq!((poses[0], poses[22]), (ChatPose { drop: 1.0, opacity: 0.0 }, ChatPose::RESTED));
+        let steps: Vec<_> = poses.windows(2).map(|p| p[0].drop - p[1].drop).collect();
+        assert!(steps.iter().all(|step| (0.0..0.15).contains(step)), "{steps:?}");
+        assert!(steps.windows(2).all(|s| (s[0] - s[1]).abs() < 0.07), "{steps:?}");
+    }
+
+    /// Texto, cuenta atrás, mensaje destacado, columna de chat y alerta en una
+    /// escena, compuestos en la GPU. Guarda el preview en `MIDULIVE_CARDS_DIR`.
+    #[test]
+    #[ignore = "necesita una GPU"]
+    fn draws_every_text_source_on_the_gpu() {
+        let mut comp = compositor();
+        let mut scene = Scene::new("Textos");
+        let mut add = |kind: SourceKind, rect: (f32, f32, f32, f32)| {
+            let mut source = Source::new("x", kind, (1920, 1080));
+            (source.x, source.y, source.w, source.h) = rect;
+            scene.sources.push(source);
+        };
+        add(SourceKind::Color { rgb: 0x203040 }, (0.0, 0.0, 1920.0, 1080.0));
+        add(SourceKind::Text { text: "Midulive en Linux 🐧".into(), size: 96.0, rgb: 0xFFFFFF }, (80.0, 60.0, 1100.0, 140.0));
+        add(SourceKind::Countdown(Countdown::default()), (1400.0, 60.0, 440.0, 200.0));
+        add(SourceKind::Chat(Default::default()), (80.0, 400.0, 800.0, 600.0));
+        add(SourceKind::ChatFeed(ChatFeed::default()), (1300.0, 340.0, 560.0, 700.0));
+        add(SourceKind::TwitchAlerts(TwitchAlertStyle::default()), (560.0, 220.0, 800.0, 300.0));
+        let keep: HashMap<u64, bool> = scene.sources.iter().map(|s| (s.id, true)).collect();
+        let chat = ChatHighlight {
+            name: "midudev".into(),
+            color: 0xFFD600,
+            text: "¡Hola desde Linux! El texto ya se dibuja en el directo ✨".into(),
+            ..Default::default()
+        };
+        comp.retain_sources(&keep, Some(Arc::new(chat)));
+        let alert = TwitchAlert {
+            name: "ana_dev".into(),
+            title: "Se ha suscrito".into(),
+            text: "¡Gracias por el directo!".into(),
+            color: 0x9146FF,
+            test: true,
+            ..Default::default()
+        };
+        comp.set_twitch_alert(Some(Arc::new(alert)));
+        // La columna del chat se prepara en otro hilo (con los mensajes de ejemplo).
+        let messages = Arc::new(Vec::new());
+        let started = std::time::Instant::now();
+        let (mut layers, mut twitch) = (Vec::new(), None);
+        while started.elapsed() < std::time::Duration::from_secs(5) {
+            comp.set_clock(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            comp.update_feeds(&messages, false);
+            layers = comp.compose_at(&scene, crate::config::now_ms(), |_| None);
+            twitch = comp.take_twitch_layers();
+            // Fondo, texto, cuenta atrás, chat (sombra y tarjeta) y la columna.
+            if layers.len() >= 6 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!("capas listas en {:?}", started.elapsed());
+        let twitch = twitch.expect("capas de la alerta");
+        assert_eq!(twitch.layers.len(), 2, "sombra y tarjeta de la alerta");
+        assert!(twitch.preview_only, "una alerta de prueba sólo va al preview");
+        layers.extend(twitch.layers);
+        assert!(layers.len() >= 8, "faltan capas: {}", layers.len());
+        let (_, preview) = comp.render_frame(&layers, Target::Program, Some((1920, 1080))).expect("render");
+        let preview = preview.expect("preview");
+        let lock = preview.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        let px = |x: usize, y: usize| plane.data[y * plane.stride + x * 4..][..4].to_vec();
+        // El fondo azul oscuro, y tinta blanca donde va el texto.
+        let background = px(40, 1060);
+        assert!(background[..3].iter().zip([0x40, 0x30, 0x20]).all(|(&a, b)| (a as i32 - b).abs() <= 2), "{background:?}");
+        let white = (60..200).flat_map(|y| (80..1100).map(move |x| (x, y))).filter(|&(x, y)| px(x, y)[..3] == [255, 255, 255]).count();
+        assert!(white > 2000, "el texto no se ve: {white}");
+        if let Ok(dir) = std::env::var("MIDULIVE_CARDS_DIR") {
+            let mut rgba = Vec::with_capacity(1920 * 1080 * 4);
+            for y in 0..1080 {
+                for x in 0..1920 {
+                    let p = px(x, y);
+                    rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
+                }
+            }
+            image::RgbaImage::from_raw(1920, 1080, rgba).unwrap().save(format!("{dir}/escena.png")).unwrap();
+        }
     }
 }

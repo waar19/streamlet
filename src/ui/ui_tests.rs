@@ -509,7 +509,6 @@ mod countdown {
     use gpui_kit::{AppContext as _, TestAppContext};
 
     #[gpui_kit::test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "el compositor de Linux todavía no dibuja texto")]
     fn add_control_and_restyle_a_countdown(cx: &mut TestAppContext) {
         let (handle, main) = open(cx);
         // Añadirla abre el editor; se pinta un frame completo con el diálogo.

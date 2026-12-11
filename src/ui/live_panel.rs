@@ -1224,7 +1224,6 @@ mod tests {
 
     #[gpui_kit::test]
     #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
-    #[cfg_attr(not(target_os = "macos"), ignore = "el compositor de Linux todavía no dibuja texto")]
     fn zooms_the_chat_and_hides_the_message_from_the_preview(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);

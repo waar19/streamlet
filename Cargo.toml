@@ -30,6 +30,7 @@ webpki-roots = "1.0.12"
 # imágenes con `image` (la que usa GPUI para pintarlas).
 [target.'cfg(target_os = "linux")'.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = "0.19"
 image = "0.25"
 pollster = "0.4"
 smallvec = "1"

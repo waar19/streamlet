@@ -3,6 +3,9 @@
 //! Sus capas no entran en la salida común del lienzo: `compose_at` las aparta y
 //! el bucle de render las pone encima de una copia del frame que sólo reciben
 //! los codificadores de Twitch (y el preview, donde la interfaz las marca).
+//!
+//! Linux tiene una copia en `engine/linux/twitch_alerts.rs` y las tarjetas en
+//! `engine/linux/cards.rs`: si cambias algo aquí, cámbialo también allí.
 
 use super::*;
 use crate::config::{TwitchAlert, TwitchAlertEvent, TwitchAlertStyle};
