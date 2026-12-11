@@ -563,11 +563,20 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
     match AacEncoder::new(SAMPLE_RATE, rate, CHANNELS as u32, BLOCK_FRAMES as u32, bitrate) {
         Ok(encoder) => Ok(encoder),
+        #[cfg(target_os = "macos")]
         Err(status) => bail!(
             "{}",
             trf!(
                 "No se pudo crear el codificador AAC (AudioToolbox {status})",
                 "Could not create the AAC encoder (AudioToolbox {status})"
+            )
+        ),
+        #[cfg(not(target_os = "macos"))]
+        Err(_) => bail!(
+            "{}",
+            crate::i18n::tr(
+                "No se pudo crear el codificador AAC: instala gstreamer1.0-libav",
+                "Could not create the AAC encoder: install gstreamer1.0-libav"
             )
         ),
     }

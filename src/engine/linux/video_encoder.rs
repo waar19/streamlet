@@ -1,0 +1,551 @@
+//! Codificador de vídeo en Linux: NVENC, VA-API o x264 a través de GStreamer
+//! (ver `platform::video_encode`). Aquí se pasa lo que sale (Annex-B) a lo que
+//! espera FLV: NALUs con prefijo de longitud y la cabecera de secuencia
+//! (`avcC` / `hvcC`) armada a partir de los SPS/PPS/VPS.
+//!
+//! Los tipos públicos y el reloj de keyframes son los de `engine/video_encoder.rs`
+//! (macOS); al cambiar uno, cambiar el otro.
+
+use super::flv::{self, MediaPacket};
+use super::sys::PixelBuffer;
+use crate::config::{EncoderKind, H264Profile, RateControl};
+use anyhow::{Result, anyhow};
+use parking_lot::Mutex;
+use platform::video_encode::{self, Codec, Packet, Settings};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct VideoEncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub keyframe_sec: u32,
+    pub kind: EncoderKind,
+    pub profile: H264Profile,
+    pub rate_control: RateControl,
+    /// `true` en directo (baja latencia); `false` en grabación local.
+    pub real_time: bool,
+    /// Calidad constante (0.0..=1.0). En Linux no se usa: va por bitrate.
+    pub quality: Option<f32>,
+}
+
+pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
+
+/// Para qué hace falta un keyframe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyframeNeed {
+    /// Un destino o una grabación empieza (o se resincroniza): en el siguiente frame.
+    Now,
+    /// Un destino descartó frames por congestión: basta el siguiente GOP.
+    Recovery,
+}
+
+/// Pide un keyframe en la pista indicada (`None`: todas).
+pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
+
+/// Momento del lienzo de un frame (ver la versión de macOS).
+#[derive(Clone, Copy, Debug)]
+pub struct FrameTick {
+    pub index: u64,
+    pub fps: u32,
+    pub align: u64,
+}
+
+const RECOVERY_MAX_WAIT_SEC: u64 = 3;
+const NO_GOP: u64 = u64::MAX;
+
+/// Cuándo va cada keyframe; las calidades de una conexión lo comparten.
+pub struct KeyframeClock(Mutex<ClockState>);
+
+struct ClockState {
+    now: bool,
+    recovery: bool,
+    last_gop: u64,
+    last_key_tick: u64,
+    decided: Option<(u64, bool)>,
+}
+
+impl KeyframeClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(ClockState {
+            now: true,
+            recovery: false,
+            last_gop: NO_GOP,
+            last_key_tick: NO_GOP,
+            decided: None,
+        })))
+    }
+
+    fn request(&self, need: KeyframeNeed) {
+        let mut state = self.0.lock();
+        match need {
+            KeyframeNeed::Now => state.now = true,
+            KeyframeNeed::Recovery => state.recovery = true,
+        }
+    }
+
+    fn decide(&self, tick: FrameTick, keyframe_sec: u32) -> bool {
+        let mut state = self.0.lock();
+        if let Some((index, keyframe)) = state.decided
+            && index == tick.index
+        {
+            return keyframe;
+        }
+        if !tick.index.is_multiple_of(tick.align.max(1)) {
+            return false;
+        }
+        let fps = u64::from(tick.fps.max(1));
+        let gop_ticks = (fps * u64::from(keyframe_sec.clamp(1, 10))).max(1);
+        let gop = tick.index / gop_ticks;
+        let scheduled = std::mem::replace(&mut state.last_gop, gop) != gop;
+        let now = std::mem::take(&mut state.now);
+        let recovery = state.recovery && {
+            let max_wait = RECOVERY_MAX_WAIT_SEC * fps;
+            let until_next = gop_ticks - tick.index % gop_ticks;
+            let last = state.last_key_tick;
+            until_next > max_wait && (last == NO_GOP || tick.index.saturating_sub(last) >= max_wait)
+        };
+        let keyframe = scheduled || now || recovery;
+        if keyframe {
+            state.recovery = false;
+            state.last_key_tick = tick.index;
+        }
+        state.decided = Some((tick.index, keyframe));
+        keyframe
+    }
+}
+
+/// Entre dos intentos de recrear el codificador.
+const REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Lo que comparte la salida del codificador con `VideoEncoder`.
+struct Output {
+    sink: PacketSink,
+    hevc: bool,
+    track: u8,
+    params: Mutex<ParamSets>,
+    last_config: Mutex<Vec<u8>>,
+    encoded: AtomicU64,
+}
+
+pub struct VideoEncoder {
+    encoder: Mutex<video_encode::VideoEncoder>,
+    settings: Mutex<Settings>,
+    out: Arc<Output>,
+    cfg: VideoEncoderConfig,
+    keyframes: Arc<KeyframeClock>,
+    bitrate_kbps: AtomicU32,
+    failed: AtomicU64,
+    last_rebuild: Mutex<Option<Instant>>,
+}
+
+impl VideoEncoder {
+    pub fn new(cfg: &VideoEncoderConfig, sink: PacketSink) -> Result<Self> {
+        Self::new_track(cfg, 0, (cfg.width, cfg.height), sink)
+    }
+
+    pub fn new_track(cfg: &VideoEncoderConfig, track: u8, input_size: (u32, u32), sink: PacketSink) -> Result<Self> {
+        Self::new_in_group(cfg, track, input_size, sink, KeyframeClock::new())
+    }
+
+    /// Acepta frames de cualquier tamaño: se escalan al de `cfg`.
+    pub fn new_in_group(
+        cfg: &VideoEncoderConfig,
+        track: u8,
+        _input_size: (u32, u32),
+        sink: PacketSink,
+        keyframes: Arc<KeyframeClock>,
+    ) -> Result<Self> {
+        let kbps = cfg.bitrate_kbps.max(100);
+        let settings = Settings {
+            codec: if cfg.kind.is_hevc() { Codec::Hevc } else { Codec::H264 },
+            width: even(cfg.width),
+            height: even(cfg.height),
+            fps: cfg.fps.max(1),
+            bitrate_kbps: kbps,
+            keyframe_interval: cfg.fps.max(1) * cfg.keyframe_sec.clamp(1, 10),
+            profile: match cfg.profile {
+                H264Profile::Baseline => "baseline",
+                H264Profile::Main => "main",
+                H264Profile::High => "high",
+            },
+            cbr: cfg.rate_control == RateControl::Cbr,
+            real_time: cfg.real_time,
+            prefer_hardware: cfg.kind != EncoderKind::H264Software,
+        };
+        let out = Arc::new(Output {
+            sink,
+            hevc: cfg.kind.is_hevc(),
+            track,
+            params: Mutex::default(),
+            last_config: Mutex::default(),
+            encoded: AtomicU64::new(0),
+        });
+        let encoder = open(&settings, &out)?;
+        Ok(Self {
+            encoder: Mutex::new(encoder),
+            settings: Mutex::new(settings),
+            out,
+            cfg: cfg.clone(),
+            keyframes,
+            bitrate_kbps: AtomicU32::new(kbps),
+            failed: AtomicU64::new(0),
+            last_rebuild: Mutex::new(None),
+        })
+    }
+
+    /// ¿Codifica la GPU?
+    pub fn hardware(&self) -> Option<bool> {
+        Some(self.encoder.lock().backend().is_hardware())
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    /// Cambia el bitrate sin reiniciar el codificador (bitrate dinámico).
+    pub fn set_bitrate(&self, kbps: u32) -> bool {
+        let kbps = kbps.clamp(100, 500_000);
+        let ok = self.encoder.lock().set_bitrate(kbps);
+        if ok {
+            self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            self.settings.lock().bitrate_kbps = kbps;
+        }
+        ok
+    }
+
+    /// Pide un keyframe (a todo su grupo, si comparte reloj).
+    pub fn request(&self, need: KeyframeNeed) {
+        self.keyframes.request(need);
+    }
+
+    #[cfg(test)]
+    pub fn encode(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64) -> bool {
+        let fps = self.cfg.fps.max(1);
+        let tick = FrameTick { index: pts_ms * u64::from(fps) / 1000, fps, align: 1 };
+        self.encode_at(frame, pts_ms, duration_ms, tick)
+    }
+
+    pub fn encode_at(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64, tick: FrameTick) -> bool {
+        let keyframe = self.keyframes.decide(tick, self.cfg.keyframe_sec);
+        let ok = {
+            let encoder = self.encoder.lock();
+            !encoder.failed() && encoder.push(frame, pts_ms, duration_ms, keyframe)
+        };
+        if !ok {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            if keyframe {
+                self.keyframes.request(KeyframeNeed::Now);
+            }
+            self.rebuild();
+        }
+        ok
+    }
+
+    /// El codificador falló (la GPU se reinició, se acabó la memoria…): uno nuevo.
+    fn rebuild(&self) {
+        {
+            let mut last = self.last_rebuild.lock();
+            if last.is_some_and(|at| at.elapsed() < REBUILD_COOLDOWN) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let settings = self.settings.lock().clone();
+        match open(&settings, &self.out) {
+            Ok(fresh) => {
+                *self.encoder.lock() = fresh;
+                self.keyframes.request(KeyframeNeed::Now);
+                log::info!("Codificador de vídeo recreado");
+            }
+            Err(e) => log::error!("No se pudo recrear el codificador de vídeo: {e:#}"),
+        }
+    }
+
+    pub fn frames_encoded(&self) -> u64 {
+        self.out.encoded.load(Ordering::Relaxed)
+    }
+
+    pub fn frames_failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
+
+fn even(v: u32) -> u32 {
+    (v.max(2) + 1) & !1
+}
+
+fn open(settings: &Settings, out: &Arc<Output>) -> Result<video_encode::VideoEncoder> {
+    let out = out.clone();
+    // Un codificador nuevo vuelve a mandar la cabecera.
+    out.last_config.lock().clear();
+    video_encode::VideoEncoder::new(settings, Box::new(move |packet| on_packet(&out, packet))).map_err(|e| {
+        anyhow!(crate::trf!(
+            "No se pudo abrir el codificador de vídeo: {e}",
+            "Could not open the video encoder: {e}"
+        ))
+    })
+}
+
+fn on_packet(out: &Output, packet: Packet<'_>) {
+    let ts_ms = packet.pts_ms.min(u64::from(u32::MAX)) as u32;
+    let mut body = Vec::with_capacity(packet.data.len() + 16);
+    let mut keyframe = packet.keyframe;
+    {
+        let mut params = out.params.lock();
+        for nal in nal_units(packet.data) {
+            let kind = nal_type(nal, out.hevc);
+            if params.take(nal, kind, out.hevc) {
+                continue;
+            }
+            if is_aud(kind, out.hevc) {
+                continue;
+            }
+            keyframe |= is_idr(kind, out.hevc);
+            body.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            body.extend_from_slice(nal);
+        }
+        if keyframe && let Some(config) = params.config(out.hevc) {
+            let mut last = out.last_config.lock();
+            if *last != config {
+                let mut header = flv::video_sequence_header_track(&config, out.hevc, out.track);
+                header.ts_ms = ts_ms;
+                (out.sink)(header);
+                *last = config;
+            }
+        }
+    }
+    if body.is_empty() {
+        return;
+    }
+    // Sin frames B: el desfase de composición es 0.
+    let len = body.len();
+    let packet = flv::video_frame_track(len, keyframe, ts_ms, 0, out.hevc, out.track, |dst| {
+        dst.extend_from_slice(&body);
+        true
+    });
+    if let Some(packet) = packet {
+        out.encoded.fetch_add(1, Ordering::Relaxed);
+        (out.sink)(packet);
+    }
+}
+
+// ---------- Annex-B ----------
+
+/// Las NAL de un flujo Annex-B (separadas por 00 00 01 / 00 00 00 01).
+fn nal_units(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (n, &start) in starts.iter().enumerate() {
+        let mut end = starts.get(n + 1).map_or(data.len(), |next| next - 3);
+        // Los ceros del siguiente código de inicio de 4 bytes no son de esta NAL.
+        while end > start && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > start {
+            out.push(&data[start..end]);
+        }
+    }
+    out
+}
+
+fn nal_type(nal: &[u8], hevc: bool) -> u8 {
+    match nal.first() {
+        Some(b) if hevc => (b >> 1) & 0x3F,
+        Some(b) => b & 0x1F,
+        None => 0,
+    }
+}
+
+fn is_idr(kind: u8, hevc: bool) -> bool {
+    if hevc { (16..=21).contains(&kind) } else { kind == 5 }
+}
+
+fn is_aud(kind: u8, hevc: bool) -> bool {
+    if hevc { kind == 35 } else { kind == 9 }
+}
+
+/// Los últimos conjuntos de parámetros vistos.
+#[derive(Default)]
+struct ParamSets {
+    vps: Option<Vec<u8>>,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl ParamSets {
+    /// Guarda la NAL si es un conjunto de parámetros (y entonces no va en el frame).
+    fn take(&mut self, nal: &[u8], kind: u8, hevc: bool) -> bool {
+        let slot = match (hevc, kind) {
+            (true, 32) => &mut self.vps,
+            (true, 33) | (false, 7) => &mut self.sps,
+            (true, 34) | (false, 8) => &mut self.pps,
+            _ => return false,
+        };
+        *slot = Some(nal.to_vec());
+        true
+    }
+
+    fn config(&self, hevc: bool) -> Option<Vec<u8>> {
+        if hevc {
+            hvcc(self.vps.as_deref()?, self.sps.as_deref()?, self.pps.as_deref()?)
+        } else {
+            avcc(self.sps.as_deref()?, self.pps.as_deref()?)
+        }
+    }
+}
+
+/// AVCDecoderConfigurationRecord (ISO 14496-15 §5.2.4.1).
+fn avcc(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    if sps.len() < 4 {
+        return None;
+    }
+    let mut out = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
+    out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    out.extend_from_slice(sps);
+    out.push(1);
+    out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    out.extend_from_slice(pps);
+    Some(out)
+}
+
+/// HEVCDecoderConfigurationRecord (ISO 14496-15 §8.3.3.1). El perfil, el
+/// nivel y sus banderas se copian del `profile_tier_level` del SPS.
+fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    let rbsp = unescape(sps);
+    // 2 bytes de cabecera NAL + 1 (vps_id, max_sub_layers, nesting) + 12 de perfil general.
+    let ptl = rbsp.get(3..15)?;
+    let mut out = vec![1];
+    out.extend_from_slice(ptl);
+    out.extend_from_slice(&[
+        0xF0, 0x00, // min_spatial_segmentation_idc = 0
+        0xFC,       // parallelismType = 0
+        0xFD,       // chroma_format_idc = 1 (4:2:0)
+        0xF8,       // bit_depth_luma_minus8 = 0
+        0xF8,       // bit_depth_chroma_minus8 = 0
+        0x00, 0x00, // avgFrameRate
+        0x0F,       // constantFrameRate 0, numTemporalLayers 1, temporalIdNested 1, lengthSizeMinusOne 3
+        3,          // numOfArrays
+    ]);
+    for (kind, nal) in [(32u8, vps), (33, sps), (34, pps)] {
+        out.push(0x80 | kind);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    Some(out)
+}
+
+/// Quita los bytes de prevención de emulación (00 00 03 → 00 00).
+fn unescape(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &b in nal {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::sys::{BufferPool, ColorMatrix};
+    use platform::cv::format;
+
+    #[test]
+    fn splits_annex_b_into_nal_units() {
+        let data = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9];
+        let nals = nal_units(&data);
+        assert_eq!(nals, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 9, 9][..]]);
+        assert_eq!(nals.iter().map(|n| nal_type(n, false)).collect::<Vec<_>>(), vec![7, 8, 5]);
+    }
+
+    #[test]
+    fn builds_an_avcc_record() {
+        let sps = [0x67, 0x64, 0x00, 0x28, 0xAC];
+        let pps = [0x68, 0xEE, 0x3C];
+        let rec = avcc(&sps, &pps).unwrap();
+        assert_eq!(&rec[..6], &[1, 0x64, 0x00, 0x28, 0xFF, 0xE1]);
+        assert_eq!(&rec[6..8], &[0, 5]);
+        assert_eq!(rec[13], 1);
+        assert_eq!(&rec[rec.len() - 3..], &pps);
+    }
+
+    #[test]
+    fn removes_emulation_prevention_bytes() {
+        assert_eq!(unescape(&[1, 0, 0, 3, 1, 0, 0, 3, 0]), vec![1, 0, 0, 1, 0, 0, 0]);
+    }
+
+    fn test_frame(shade: u8) -> PixelBuffer {
+        let pool = BufferPool::new(640, 360, format::NV12_VIDEO, ColorMatrix::Bt709).unwrap();
+        let mut f = pool.next_mut().unwrap();
+        {
+            let mut lock = f.lock().unwrap();
+            for (i, px) in lock.plane_mut(0).unwrap().data.iter_mut().enumerate() {
+                *px = shade.wrapping_add((i % 61) as u8);
+            }
+            lock.plane_mut(1).unwrap().data.fill(128);
+        }
+        f.into_shared()
+    }
+
+    /// De punta a punta con el codificador que haya: cabecera de secuencia
+    /// primero, keyframe, y frames AVCC (`cargo test linux_encodes -- --ignored`).
+    #[test]
+    #[ignore = "necesita GStreamer con un codificador de vídeo"]
+    fn linux_encodes_flv_packets() {
+        for kind in [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware] {
+            let packets: Arc<Mutex<Vec<MediaPacket>>> = Arc::default();
+            let sink = packets.clone();
+            let cfg = VideoEncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 30,
+                bitrate_kbps: 1500,
+                keyframe_sec: 1,
+                kind,
+                profile: H264Profile::High,
+                rate_control: RateControl::Cbr,
+                real_time: true,
+                quality: None,
+            };
+            let enc = VideoEncoder::new(&cfg, Box::new(move |p| sink.lock().push(p))).unwrap();
+            for i in 0..45u64 {
+                assert!(enc.encode(&test_frame(i as u8 * 5), (i * 1000).div_ceil(30), 33));
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            while enc.frames_encoded() < 45 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let packets = packets.lock();
+            let headers = packets.iter().filter(|p| p.header).count();
+            let keys: Vec<u32> = packets.iter().filter(|p| p.keyframe && !p.header).map(|p| p.ts_ms).collect();
+            println!("{kind:?} (hardware {:?}): {} paquetes, {headers} cabecera(s), keyframes en {keys:?}", enc.hardware(), packets.len());
+            assert!(packets[0].header, "la cabecera va primero");
+            assert_eq!(enc.frames_encoded(), 45);
+            assert_eq!(keys, vec![0, 1000]);
+            // El primer frame: prefijo de longitud que cubre su NAL.
+            let frame = &packets[1];
+            let at = if kind.is_hevc() { 8 } else { 5 };
+            let len = u32::from_be_bytes(frame.data[at..at + 4].try_into().unwrap()) as usize;
+            assert!(at + 4 + len <= frame.data.len());
+        }
+    }
+}

@@ -77,6 +77,19 @@ macro_rules! trf {
 
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
+#[cfg(not(target_os = "macos"))]
+fn system_prefers_english() -> bool {
+    // Como gettext: LANGUAGE (lista separada por «:»), después LC_ALL, LC_MESSAGES y LANG.
+    let mut codes = Vec::new();
+    for var in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            codes.extend(value.split(':').filter(|c| !c.is_empty() && *c != "C" && *c != "POSIX").map(str::to_string));
+        }
+    }
+    prefers_english(codes.iter().map(String::as_str))
+}
+
+#[cfg(target_os = "macos")]
 fn system_prefers_english() -> bool {
     objc2::rc::autoreleasepool(|_| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();

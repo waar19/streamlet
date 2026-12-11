@@ -1,6 +1,9 @@
 //! Utilidades comunes sobre CoreFoundation / CoreVideo.
 
+#[cfg(target_os = "macos")]
 pub use platform::cf::{as_cfdict, dict, set_bool};
+// Fuera de macOS todavía no los usa nadie (no hay compositor ni codificador).
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
@@ -27,7 +30,10 @@ pub fn now_ns() -> u64 {
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {
+    #[cfg(target_os = "macos")]
     use objc2_core_video::kCVPixelFormatType_32BGRA;
+    #[cfg(not(target_os = "macos"))]
+    use platform::cv::format::BGRA as kCVPixelFormatType_32BGRA;
     let (w, h) = (frame.width(), frame.height());
     if w == 0 || h == 0 {
         return false;

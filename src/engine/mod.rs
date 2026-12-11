@@ -1,18 +1,24 @@
 pub mod audio;
+#[cfg_attr(not(target_os = "macos"), path = "linux/browser.rs")]
 pub mod browser;
 pub mod capture;
+#[cfg_attr(not(target_os = "macos"), path = "linux/compositor.rs")]
 pub mod compositor;
 pub mod core;
+#[cfg_attr(not(target_os = "macos"), path = "linux/devices.rs")]
 pub mod devices;
 pub mod enhanced;
 pub mod flv;
 pub mod gpu;
+#[cfg_attr(not(target_os = "macos"), path = "linux/media.rs")]
 pub mod media;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;
+#[cfg_attr(not(target_os = "macos"), path = "linux/segment.rs")]
 pub mod segment;
 pub mod sys;
+#[cfg_attr(not(target_os = "macos"), path = "linux/video_encoder.rs")]
 pub mod video_encoder;
 pub mod voice;
 

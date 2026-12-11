@@ -305,6 +305,9 @@ struct RenderSession {
 }
 
 struct Inner {
+    /// Se desconecta cuando el hilo de composición termina (y ha soltado la GPU).
+    #[cfg(not(target_os = "macos"))]
+    compositor_done: crossbeam_channel::Receiver<()>,
     scene: Mutex<Arc<Scene>>,
     scene_version: AtomicU64,
     video: Mutex<VideoSettings>,
@@ -529,7 +532,12 @@ impl Engine {
         super::devices::set_hide_notifications(config.hide_notifications);
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
+        let (compositor_alive, compositor_done) = crossbeam_channel::bounded::<()>(0);
+        #[cfg(target_os = "macos")]
+        drop(compositor_done);
         let inner = Arc::new(Inner {
+            #[cfg(not(target_os = "macos"))]
+            compositor_done,
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             scene_version: AtomicU64::new(1),
             video: Mutex::new(config.video.clone()),
@@ -590,7 +598,11 @@ impl Engine {
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("midulive-compositor".into())
-            .spawn(move || compositor_loop(weak, adapt_tx))
+            .spawn(move || {
+                // Se suelta al final, después de los compositores (ver `Inner::drop`).
+                let _alive = compositor_alive;
+                compositor_loop(weak, adapt_tx)
+            })
             .expect("spawn compositor thread");
         let engine = Self { inner };
         engine.inner.sync_captures();
@@ -1733,6 +1745,13 @@ struct LiveActivity {
 }
 
 impl LiveActivity {
+    #[cfg(not(target_os = "macos"))]
+    fn start(keep_display: bool) -> Self {
+        let activity = platform::process::Activity::begin(keep_display, "Grabación o transmisión en curso");
+        Self { _activity: activity, keeps_display: keep_display }
+    }
+
+    #[cfg(target_os = "macos")]
     fn start(keep_display: bool) -> Self {
         use objc2_foundation::{NSActivityOptions, ns_string};
         let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
@@ -1741,6 +1760,20 @@ impl LiveActivity {
         }
         let activity = platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"));
         Self { _activity: activity, keeps_display: keep_display }
+    }
+}
+
+/// En Linux, soltar el motor espera a que el hilo de composición suelte la GPU:
+/// si el proceso termina con el hilo aún liberando texturas, el controlador
+/// (NVIDIA) se desmonta debajo y el proceso se cae al salir.
+#[cfg(not(target_os = "macos"))]
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Si el último que lo suelta es el propio hilo de composición, no esperarse a sí mismo.
+        if std::thread::current().name() == Some("midulive-compositor") {
+            return;
+        }
+        let _ = self.compositor_done.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -1755,7 +1788,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = objc2::rc::autoreleasepool(|_| MetalResources::prepare()) {
+        if let Some(metal) = platform::autoreleasepool(|| MetalResources::prepare()) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;
@@ -1793,6 +1826,14 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 
     loop {
         let Some(inner) = weak.upgrade() else { break };
+        // Cada vuelta usa la GPU dentro del cerrojo de salida: con el proceso
+        // terminando, el hilo se para sin tocarla (el controlador se desmonta).
+        #[cfg(not(target_os = "macos"))]
+        let Some(_gpu) = super::compositor::gpu_section() else {
+            loop {
+                std::thread::park();
+            }
+        };
         if !inner.running.load(Ordering::Relaxed) {
             break;
         }
@@ -1809,7 +1850,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             || live_activity.as_ref().is_some_and(|a: &LiveActivity| a.keeps_display != keep_display)
         {
             // La nueva antes de soltar la anterior: el sistema no ve un hueco.
-            let next = objc2::rc::autoreleasepool(|_| any_live.then(|| LiveActivity::start(keep_display)));
+            let next = platform::autoreleasepool(|| any_live.then(|| LiveActivity::start(keep_display)));
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();
@@ -1931,7 +1972,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 
         // Sin este pool, los objetos autoliberados de CoreImage (y con ellos los
         // frames que referencian) se acumularían para siempre en este hilo.
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let wall_ms = crate::config::now_ms();
             enum Submitted {
                 None,
@@ -2184,6 +2225,18 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             );
         }
     }
+    // Suelta la GPU con el cerrojo de salida (ver `compositor::gpu_section`):
+    // si el proceso ya está terminando, no se toca y el hilo se queda parado.
+    #[cfg(not(target_os = "macos"))]
+    match super::compositor::gpu_section() {
+        Some(_gpu) => drop((outgoing, scenes, comps)),
+        None => {
+            std::mem::forget((outgoing, scenes, comps));
+            loop {
+                std::thread::park();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2284,7 +2337,10 @@ fn repeated_publications_release_native_sessions() {
 #[test]
 fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     use super::sys::{BufferPool, ColorMatrix};
+    #[cfg(target_os = "macos")]
     use objc2_core_video::kCVPixelFormatType_32BGRA;
+    #[cfg(not(target_os = "macos"))]
+    use platform::cv::format::BGRA as kCVPixelFormatType_32BGRA;
 
     let size = (1280, 720);
     let mut scene = Scene::new("Captura compartida");
@@ -2319,7 +2375,10 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
 #[test]
 fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     use super::sys::{BufferPool, ColorMatrix};
+    #[cfg(target_os = "macos")]
     use objc2_core_video::kCVPixelFormatType_32BGRA;
+    #[cfg(not(target_os = "macos"))]
+    use platform::cv::format::BGRA as kCVPixelFormatType_32BGRA;
 
     let size = (128, 72);
     let mut scene = Scene::new("Cartela sobre vídeo");

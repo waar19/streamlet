@@ -100,6 +100,13 @@ pub fn run(args: &[String]) -> i32 {
         println!("contenido: {:#?}", devices::list_shareable());
         println!("cámaras: {:?}", devices::list_cameras());
         println!("micrófonos: {:?}", devices::list_microphones());
+        #[cfg(not(target_os = "macos"))]
+        {
+            println!("hardware de vídeo:");
+            for line in platform::hw::report_blocking().summary() {
+                println!("  {line}");
+            }
+        }
         return 0;
     }
     if args.iter().any(|a| a == "--display") {
@@ -365,7 +372,7 @@ fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
         eprintln!("sin frame para {path}");
         return;
     };
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         match platform::ci::write_png(&frame, path) {
             Ok(()) => println!("PNG {path}"),
             Err(e) => eprintln!("no se pudo guardar {path}: {e}"),

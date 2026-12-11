@@ -61,7 +61,11 @@ fn log_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
         return Some(PathBuf::from(dir));
     }
-    Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
+    #[cfg(target_os = "macos")]
+    return Some(dirs::home_dir()?.join("Library/Logs/Midulive"));
+    // Fuera de macOS, en la carpeta de estado (XDG): `~/.local/state/Midulive`.
+    #[cfg(not(target_os = "macos"))]
+    return Some(dirs::state_dir().or_else(|| Some(dirs::home_dir()?.join(".local/state")))?.join("Midulive"));
 }
 
 /// Ruta del registro, si se pudo abrir.
@@ -106,6 +110,19 @@ fn writer(rx: Receiver<String>, mut file: File) {
             }
         }
     }
+}
+
+/// Espera (como mucho medio segundo) a que se escriba lo que queda en cola.
+/// Antes de terminar el proceso sin destructores (ver `process::exit_now`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn flush() {
+    let Some(pending) = PENDING.get() else { return };
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while !pending.is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // La última tanda puede estar escribiéndose.
+    std::thread::sleep(std::time::Duration::from_millis(20));
 }
 
 /// Instala el registro y el aviso de pánicos. Se llama una vez, al arrancar.

@@ -4,6 +4,7 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,9 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            objc2::rc::autoreleasepool(|_| {
+            // Fuera de macOS todavía no se leen la temperatura ni el modo de bajo consumo.
+            #[cfg(target_os = "macos")]
+            platform::autoreleasepool(|| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
                     NSProcessInfoThermalState::Fair => Thermal::Fair,
@@ -99,11 +102,120 @@ impl GpuSampler {
 
 /// «Device Utilization %» de las estadísticas del acelerador (IOAccelerator).
 /// Con varias GPU se queda con la del compositor; si no la encuentra, la más usada.
+#[cfg(target_os = "macos")]
 fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
     platform::iokit::accelerator_utilization(registry_id)
 }
 
+/// Fuera de macOS todavía no se lee el uso de la GPU.
+#[cfg(not(target_os = "macos"))]
+fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
+    None
+}
+
 // ---------- Diagnóstico ----------
+
+/// El códec que pide cada opción de codificador por hardware (`None`: software).
+#[cfg(not(target_os = "macos"))]
+pub fn hardware_codec(kind: EncoderKind) -> Option<platform::hw::Codec> {
+    match kind {
+        EncoderKind::H264Hardware => Some(platform::hw::Codec::H264),
+        EncoderKind::HevcHardware => Some(platform::hw::Codec::Hevc),
+        EncoderKind::H264Software => None,
+    }
+}
+
+/// Avisos de Linux: sin GPU para el compositor, o el codificador elegido no
+/// lo ofrece ninguna GPU (o falta el plugin de GStreamer que lo usa).
+#[cfg(not(target_os = "macos"))]
+fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding>) {
+    if gpu.renderer == Renderer::Failed {
+        out.push(Finding {
+            level: Level::Bad,
+            title: tr("No hay GPU para componer", "No GPU to composite with").into(),
+            why: tr(
+                "El compositor necesita Vulkan (u OpenGL) y no encontró ninguna GPU que lo ofrezca: el preview, la emisión y la grabación se quedan sin imagen.",
+                "The compositor needs Vulkan (or OpenGL) and found no GPU offering it: the preview, stream and recording get no picture.",
+            )
+            .into(),
+            fix: tr(
+                "Instala el driver Vulkan de tu GPU (AMD e Intel: mesa-vulkan-drivers; NVIDIA: el driver propietario) y vuelve a abrir la app.",
+                "Install your GPU's Vulkan driver (AMD and Intel: mesa-vulkan-drivers; NVIDIA: the proprietary driver) and reopen the app.",
+            )
+            .into(),
+            action: None,
+        });
+    }
+    let (Some(report), Some(codec)) = (platform::hw::report(), hardware_codec(configured)) else { return };
+    let Some((gpu, encoder)) = report.best_encoder(codec) else {
+        let notes: Vec<&str> = report.gpus.iter().flat_map(|g| g.notes.iter().map(String::as_str)).collect();
+        out.push(Finding {
+            level: Level::Warn,
+            title: trf!("Ninguna GPU codifica {} por hardware", "No GPU encodes {} in hardware", codec.label()),
+            why: if notes.is_empty() {
+                trf!(
+                    "Ni NVENC ni VA-API ofrecen {} en este equipo: se codificaría en la CPU.",
+                    "Neither NVENC nor VA-API offer {} on this computer: it would be encoded on the CPU.",
+                    codec.label()
+                )
+            } else {
+                notes.join(". ")
+            },
+            fix: tr(
+                "Instala el driver de tu GPU (NVIDIA: el driver propietario con libnvidia-encode; AMD e Intel: su driver VA-API) o elige otro codificador.",
+                "Install your GPU's driver (NVIDIA: the proprietary driver with libnvidia-encode; AMD and Intel: their VA-API driver) or choose another encoder.",
+            )
+            .into(),
+            action: None,
+        });
+        return;
+    };
+    // La GPU lo ofrece, pero la app codifica a través de GStreamer.
+    use platform::video_encode::{self as ve, Backend};
+    let ve_codec = match codec {
+        platform::hw::Codec::Hevc => ve::Codec::Hevc,
+        _ => ve::Codec::H264,
+    };
+    let backend = match encoder.api {
+        platform::hw::Api::Nvenc => Backend::Nvenc,
+        platform::hw::Api::VaApi => Backend::VaApi,
+    };
+    if ve::installed(backend, ve_codec) {
+        return;
+    }
+    let package = if backend == Backend::Nvenc { "gstreamer1.0-plugins-bad" } else { "gstreamer1.0-plugins-extra" };
+    let fallback = [Backend::Nvenc, Backend::VaApi].into_iter().find(|b| *b != backend && ve::installed(*b, ve_codec));
+    out.push(Finding {
+        level: Level::Warn,
+        title: trf!(
+            "Falta el plugin de GStreamer para {}",
+            "The GStreamer plugin for {} is missing",
+            backend.label()
+        ),
+        why: match fallback {
+            Some(other) => trf!(
+                "{} puede codificar {} con {}, pero la app lo usa a través de GStreamer y falta su plugin: se usa {} mientras tanto.",
+                "{} can encode {} with {}, but the app drives it through GStreamer and its plugin is missing: {} is used meanwhile.",
+                gpu.name,
+                codec.label(),
+                backend.label(),
+                other.label()
+            ),
+            None => trf!(
+                "{} puede codificar {} con {}, pero la app lo usa a través de GStreamer y falta su plugin: se codificaría en la CPU.",
+                "{} can encode {} with {}, but the app drives it through GStreamer and its plugin is missing: it would be encoded on the CPU.",
+                gpu.name,
+                codec.label(),
+                backend.label()
+            ),
+        },
+        fix: trf!(
+            "Instálalo con «sudo apt install {package}» y vuelve a abrir la app.",
+            "Install it with “sudo apt install {package}” and reopen the app."
+        ),
+        action: None,
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -143,6 +255,9 @@ pub fn diagnose(
     frames_lagged: u64,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
+    #[cfg(not(target_os = "macos"))]
+    linux_findings(gpu, configured, &mut out);
+    #[cfg(target_os = "macos")]
     if gpu.renderer == Renderer::Failed {
         out.push(Finding {
             level: Level::Bad,
@@ -318,6 +433,7 @@ mod tests {
         assert_eq!(level(&f), Level::Warn);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sin_metal_y_gpu_saturada() {
         let mut gpu = metal();
@@ -330,6 +446,20 @@ mod tests {
         assert!(f.iter().any(|f| f.why.contains("12 frames")));
     }
 
+    /// Linux: sin compositor (fase 1 del port) es un aviso, no un fallo.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_sin_gpu_para_componer_es_grave() {
+        let mut gpu = metal();
+        gpu.renderer = Renderer::Failed;
+        let f = diagnose(&gpu, &[], EncoderKind::H264Hardware, 0);
+        assert_eq!(f[0].level, Level::Bad);
+        assert!(f[0].title.contains("GPU"));
+        assert_eq!(hardware_codec(EncoderKind::HevcHardware), Some(platform::hw::Codec::Hevc));
+        assert_eq!(hardware_codec(EncoderKind::H264Software), None);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn lee_el_uso_de_gpu() {
         // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.
