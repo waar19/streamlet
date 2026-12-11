@@ -13,8 +13,8 @@
     <p xml:lang="es">Basado en Midulive de midudev. Streamlet es una versión modificada de Midulive: no es la oficial ni la respalda su autor.</p>
   </description>
   <launchable type="desktop-id">io.github.waar19.streamlet.desktop</launchable>
-  <url type="homepage">https://github.com/waar19/midulive</url>
-  <url type="bugtracker">https://github.com/waar19/midulive/issues</url>
+  <url type="homepage">https://github.com/waar19/streamlet</url>
+  <url type="bugtracker">https://github.com/waar19/streamlet/issues</url>
   <developer id="io.github.waar19">
     <name>waar19</name>
   </developer>
