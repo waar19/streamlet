@@ -12,6 +12,8 @@
 <p align="center">
   <a href="https://github.com/waar19/streamlet/releases/latest"><b>Download for Ubuntu</b></a>
   &nbsp;·&nbsp;
+  <a href="#windows-preview">Windows preview</a>
+  &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
   <a href="docs/DEVELOPMENT.md#linux-work-in-progress">Build from source</a>
@@ -37,6 +39,8 @@ Not on Linux yet: web page sources and camera background removal.
 
 ## Install
 
+### Ubuntu
+
 Download `streamlet_…_amd64.deb` from [Releases](https://github.com/waar19/streamlet/releases/latest) and install it:
 
 ```sh
@@ -50,6 +54,22 @@ git clone https://github.com/waar19/streamlet && cd streamlet
 ./scripts/package-deb.sh
 sudo apt install ./dist/streamlet_*.deb
 ```
+
+To update, install the new `.deb` the same way: your scenes and settings stay.
+
+### Windows (preview)
+
+The Windows build is an early preview that hasn't been tried on a real PC yet, so expect problems. It needs Windows 10 version 2004 or later, or Windows 11, on x86-64. There's no installer: GStreamer comes inside the folder.
+
+1. Download `Streamlet-…-windows-x86_64.zip` from [Releases](https://github.com/waar19/streamlet/releases/latest).
+2. Right-click the ZIP, choose **Extract All…**, and extract it to a folder you'll keep, such as `C:\Streamlet` or your Documents folder. Don't run it from inside the ZIP.
+3. Open the `Streamlet\bin` folder and double-click `streamlet.exe`. To find it again, right-click it and choose **Send to → Desktop (create shortcut)** (on Windows 11 it's under **Show more options**), or pin it to Start.
+4. The app isn't signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. It only asks the first time.
+5. If your camera or microphone doesn't show up, open Windows **Settings → Privacy & security → Camera** (and **Microphone**) and turn on **Let desktop apps access your camera** (or microphone).
+
+To update, close Streamlet, delete the old `Streamlet` folder and extract the new ZIP in its place. Your scenes and settings are kept in `%APPDATA%\Streamlet`. To uninstall, delete the folder, and that one too if you don't want to keep your settings.
+
+### Without installing
 
 To run it without installing, see [Development](docs/DEVELOPMENT.md#linux-work-in-progress). Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Platform credentials](docs/DEVELOPMENT.md#platform-credentials).
 

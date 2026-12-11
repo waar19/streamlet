@@ -448,10 +448,12 @@ pub fn write_test_video(path: &str, frames: u32, rotate: bool) -> Result<(), Str
     // Bloques de AAC de 1024 muestras a 48 kHz que cubren la imagen.
     let audio_buffers = (frames as u64 * 48_000).div_ceil(30 * 1024);
     let launch = format!(
-        "videotestsrc num-buffers={frames} ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! x264enc {tag}! h264parse ! queue ! mp4mux name=mux ! filesink location=\"{path}\" \
+        "videotestsrc num-buffers={frames} ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! x264enc {tag}! h264parse ! queue ! mp4mux name=mux ! filesink name=out \
          audiotestsrc num-buffers={audio_buffers} samplesperbuffer=1024 freq=440 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! queue ! mux."
     );
     let pipeline = Owned(gst::parse::launch(&launch).map_err(|e| e.to_string())?.downcast::<gst::Pipeline>().map_err(|_| "No es un pipeline")?);
+    // La ruta como propiedad: en el texto del pipeline, las `\` de Windows serían escapes.
+    pipeline.by_name("out").ok_or("Sin filesink")?.set_property("location", path);
     pipeline.set_state(gst::State::Playing).map_err(|_| "No se pudo escribir el vídeo")?;
     let bus = pipeline.bus().ok_or("Sin bus")?;
     let message = bus.timed_pop_filtered(gst::ClockTime::from_seconds(60), &[gst::MessageType::Eos, gst::MessageType::Error]);
