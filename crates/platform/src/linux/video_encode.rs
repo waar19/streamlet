@@ -292,7 +292,10 @@ impl VideoEncoder {
             *info = Some(new);
         }
         let Some(info) = info.as_ref() else { return false };
-        let Some(buffer) = copy_nv12(frame, info, pts_ms, duration_ms) else { return false };
+        let Some(buffer) = wrap_nv12(frame, info, pts_ms, duration_ms).or_else(|| copy_nv12(frame, info, pts_ms, duration_ms))
+        else {
+            return false;
+        };
         if keyframe {
             self.src.push_event(gst_video::DownstreamForceKeyUnitEvent::builder().all_headers(true).build());
         }
@@ -388,6 +391,57 @@ fn configure(e: &gst::Element, backend: Backend, s: &Settings) {
     }
 }
 
+/// Un plano de un frame compartido, prestado a GStreamer: el frame vive
+/// mientras GStreamer lo use y nadie lo modifica (ver `PixelBuffer::plane_bytes`).
+struct SharedPlane {
+    frame: PixelBuffer,
+    index: usize,
+}
+
+impl AsRef<[u8]> for SharedPlane {
+    fn as_ref(&self) -> &[u8] {
+        self.frame.plane_bytes(self.index).map_or(&[], |(data, _)| data)
+    }
+}
+
+/// El frame NV12 tal cual, sin copiarlo: un trozo de memoria por plano y una
+/// `VideoMeta` que dice dónde empieza cada uno, para que los elementos lean
+/// cada plano por separado en vez de juntarlos. `None` si su disposición no es
+/// la que espera GStreamer (se copia con `copy_nv12`).
+fn wrap_nv12(frame: &PixelBuffer, info: &gst_video::VideoInfo, pts_ms: u64, duration_ms: u64) -> Option<gst::Buffer> {
+    let (luma, luma_stride) = frame.plane_bytes(0)?;
+    let (chroma, chroma_stride) = frame.plane_bytes(1)?;
+    let (w, h) = (info.width() as usize, info.height() as usize);
+    let fits = luma_stride >= w
+        && chroma_stride >= w.div_ceil(2) * 2
+        && luma.len() >= luma_stride * h
+        && chroma.len() >= chroma_stride * h.div_ceil(2);
+    if !fits {
+        return None;
+    }
+    let offsets = [0, luma.len()];
+    let strides = [luma_stride as i32, chroma_stride as i32];
+    let mut buffer = gst::Buffer::new();
+    {
+        let b = buffer.get_mut()?;
+        b.append_memory(gst::Memory::from_slice(SharedPlane { frame: frame.clone(), index: 0 }));
+        b.append_memory(gst::Memory::from_slice(SharedPlane { frame: frame.clone(), index: 1 }));
+        b.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+        b.set_duration(gst::ClockTime::from_mseconds(duration_ms));
+        gst_video::VideoMeta::add_full(
+            b,
+            gst_video::VideoFrameFlags::empty(),
+            gst_video::VideoFormat::Nv12,
+            info.width(),
+            info.height(),
+            &offsets,
+            &strides,
+        )
+        .ok()?;
+    }
+    Some(buffer)
+}
+
 fn copy_nv12(frame: &PixelBuffer, info: &gst_video::VideoInfo, pts_ms: u64, duration_ms: u64) -> Option<gst::Buffer> {
     let read = frame.lock_read()?;
     let mut buffer = gst::Buffer::with_size(info.size()).ok()?;
@@ -432,6 +486,37 @@ mod tests {
             lock.plane_mut(1).unwrap().data.fill(128);
         }
         f.into_shared()
+    }
+
+    /// El frame prestado se lee igual que el copiado, plano por plano.
+    #[test]
+    fn wrapped_frames_read_like_copied_ones() {
+        gst_util::init().unwrap();
+        let (w, h) = (64u32, 36u32);
+        let source = frame(w, h, 7);
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, w, h).build().unwrap();
+        let wrapped = wrap_nv12(&source, &info, 40, 33).expect("se presta sin copiar");
+        assert_eq!(wrapped.n_memory(), 2, "un trozo por plano");
+        assert_eq!(wrapped.pts(), Some(gst::ClockTime::from_mseconds(40)));
+        let copied = copy_nv12(&source, &info, 40, 33).unwrap();
+        let read = |b: &gst::Buffer| {
+            use gst_video::video_frame::VideoFrameExt as _;
+            let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(b.as_ref(), &info).unwrap();
+            (0..2u32)
+                .map(|p| {
+                    let stride = frame.plane_stride()[p as usize] as usize;
+                    let rows = if p == 0 { h as usize } else { h as usize / 2 };
+                    let data = frame.plane_data(p).unwrap();
+                    (0..rows).flat_map(|y| data[y * stride..y * stride + w as usize].to_vec()).collect::<Vec<u8>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(&wrapped), read(&copied));
+        // Mientras GStreamer lo tiene, el frame sigue vivo aunque la app lo suelte.
+        let id = source.id();
+        drop(source);
+        drop(copied);
+        assert!(read(&wrapped)[0].iter().any(|v| *v != 0), "frame {id:x}");
     }
 
     /// Cada backend disponible: 60 frames, keyframe al principio y cuando se pide.

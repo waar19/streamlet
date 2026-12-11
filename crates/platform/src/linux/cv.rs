@@ -101,6 +101,12 @@ impl PixelBuffer {
     pub fn lock_read(&self) -> Option<ReadLock<'_>> {
         Some(ReadLock { frame: &self.0 })
     }
+
+    /// Bytes y stride de un plano. Un buffer compartido ya no cambia, así que
+    /// se pueden prestar sin copiarlos (p. ej. a GStreamer) mientras viva.
+    pub fn plane_bytes(&self, index: usize) -> Option<(&[u8], usize)> {
+        self.0.planes.get(index).map(|p| (p.data.as_slice(), p.stride))
+    }
 }
 
 /// Plano de un buffer: `data` cubre `stride * height` bytes.
