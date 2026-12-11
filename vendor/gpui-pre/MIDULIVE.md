@@ -1,8 +1,9 @@
 # gpui-pre 0.3.12 parcheado
 
-Copia de `gpui-pre` 0.3.12 (crates.io) con dos cambios de rendimiento. Sólo incluye lo
-necesario para compilar la librería (sin ejemplos, tests ni benchmarks). Archivos tocados:
-`src/tab_stop.rs`, `src/view.rs`, `src/window.rs` y `src/text_system/line_layout.rs`.
+Copia de `gpui-pre` 0.3.12 (crates.io) con dos cambios de rendimiento y un zoom de la
+interfaz. Sólo incluye lo necesario para compilar la librería (sin ejemplos, tests ni
+benchmarks). Archivos tocados: `src/tab_stop.rs`, `src/view.rs`, `src/window.rs`,
+`src/text_system/line_layout.rs`, `src/interactive.rs` y `src/platform.rs`.
 
 ## 1. Registro de elementos enfocables (`tab_stop.rs`)
 
@@ -47,9 +48,32 @@ Lo comprueban los tests `live_tick_only_rebuilds_the_live_stats` (sólo se rehac
 columnas que cambian) y `a_reused_dock_column_keeps_its_clicks` (una columna reutilizada
 mientras se rehace el panel sigue recibiendo clics y abre su menú).
 
+## 3. Zoom de la interfaz (`window.rs`, `interactive.rs`, `platform.rs`)
+
+Ajustes → General → Tamaño de la interfaz agranda toda la ventana a la vez, como el zoom
+de un navegador. GPUI sólo escala lo que se mide en `rem`, y Midulive mide muchas cosas en
+píxeles, así que el zoom va en la ventana: `Window::set_ui_zoom(z)` multiplica el factor de
+escala de la pantalla por `z` y divide por `z` el tamaño de la ventana y la posición del
+ratón. Todo se dibuja `z` veces más grande y nítido, y el tamaño de la ventana no cambia.
+
+Lo que viene del sistema o va a él pasa por la conversión, y nada más:
+
+- Los eventos del sistema (`on_input`): `PlatformInput::zoomed_out` divide sus posiciones y
+  los desplazamientos en píxeles. Los que GPUI se reenvía a sí mismo ya están en puntos de
+  la interfaz y no se tocan.
+- El tamaño, la escala y el ratón al cambiar la ventana (`read_platform_metrics`).
+- La posición del texto para el método de entrada (IME) y `character_index_for_point`.
+- `show_window_menu`, `set_client_inset` y `set_client_corner_radii` (decoraciones propias).
+
+`Window::bounds()` sigue en puntos de la pantalla. Algunos menús de gpui-component lo usan
+como tamaño disponible: con zoom alto, un menú muy abajo puede no darse la vuelta.
+
+Lo comprueba el test `interface_size_zooms_the_whole_window`.
+
 ## Al actualizar gpui-kit
 
 Si gpui-kit pasa a otra versión de `gpui-pre`, el parche deja de aplicarse (cargo avisa de
 que no se usa). Borra `vendor/gpui-pre` y la sección `[patch.crates-io]` de `Cargo.toml`, o
 vuelve a copiar la nueva versión y aplica de nuevo los cambios (buscan «Midulive» en los
-comentarios de `view.rs`, `window.rs` y `line_layout.rs`, y `tab_stop.rs` entero).
+comentarios de `view.rs`, `window.rs` y `line_layout.rs`, y `tab_stop.rs` entero; el zoom,
+`ui_zoom` en `window.rs` y `platform.rs`, y `zoomed_out` en `interactive.rs`).

@@ -933,6 +933,13 @@ impl MainView {
         cx.refresh_windows();
     }
 
+    /// Ajustes → General: tamaño de toda la interfaz (ver `UiSettings::zoom`).
+    pub fn set_zoom(&mut self, zoom: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ui.zoom = zoom;
+        window.set_ui_zoom(self.config.ui.zoom(), cx);
+        self.settings_changed(cx);
+    }
+
     /// Ajustes → General: los avisos de macOS no salen en las capturas.
     pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.hide_notifications = on;
@@ -1549,6 +1556,7 @@ fn chat_panel_visible(main: &Entity<MainView>, cx: &App) -> bool {
 
 impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_ui_zoom(config.ui.zoom(), cx);
         let (engine, preview_rx) = Engine::new(&config);
         let main = cx.new(|cx| MainView::new(config, engine.clone(), cx));
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
@@ -2111,7 +2119,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("undo-2"))
-                                    .tooltip(tr("Deshacer (⌘Z)", "Undo (⌘Z)"))
+                                    .tooltip(crate::i18n::tr_os(["Deshacer (⌘Z)", "Undo (⌘Z)"], ["Deshacer (Ctrl+Z)", "Undo (Ctrl+Z)"]))
                                     .disabled(!m.can_undo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
                             )
@@ -2120,7 +2128,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("redo-2"))
-                                    .tooltip(tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                                    .tooltip(crate::i18n::tr_os(["Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"], ["Rehacer (Ctrl+Mayús+Z)", "Redo (Ctrl+Shift+Z)"]))
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
@@ -2130,7 +2138,7 @@ impl Render for TopBar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip(tr("Ajustes (⌘,)", "Settings (⌘,)"))
+                            .tooltip(crate::i18n::tr_os(["Ajustes (⌘,)", "Settings (⌘,)"], ["Ajustes (Ctrl+,)", "Settings (Ctrl+,)"]))
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
                     )),
             )
@@ -3206,7 +3214,7 @@ impl Dock {
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
                 .when(self.scene_hints && ix < 9, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("⌘{}", ix + 1)))
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{}{}", if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }, ix + 1)))
                 })
                 .context_menu({
                     let weak = main.downgrade();
@@ -3583,14 +3591,14 @@ impl Dock {
             .child(channel(
                 "mute-system",
                 tr("Audio del sistema", "System audio"),
-                // No hay dispositivo que elegir: se captura la mezcla de todo el Mac.
+                // No hay dispositivo que elegir: se captura la mezcla de todo el equipo.
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
+                    .child(crate::i18n::tr_os(
+                        ["Todo lo que suena en el Mac (excepto Midulive)", "Everything playing on the Mac (except Midulive)"],
+                        ["Todo lo que suena en el ordenador", "Everything playing on the computer"],
                     ))
                     .into_any_element(),
                 audio.system_enabled,

@@ -3,7 +3,7 @@
 use super::main_view::{MainView, on};
 use super::twitch::lucide;
 use super::{AppIcon, palette};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_os};
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl,
@@ -14,6 +14,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -39,6 +40,9 @@ pub struct SettingsView {
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
+    /// Tamaño de la interfaz: se aplica al soltar el slider (si cambiara mientras
+    /// se arrastra, el slider cambiaría de tamaño bajo el ratón).
+    zoom: Entity<SliderState>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -78,7 +82,9 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     window.open_dialog(cx, move |dialog, window, _| {
         // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
         let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
-        dialog.w(px(DIALOG_WIDTH)).p_0().child(
+        // Con la interfaz agrandada, la ventana tiene menos sitio: no se sale de ella.
+        let width = px(DIALOG_WIDTH).min(window.viewport_size().width - px(32.));
+        dialog.w(width).p_0().child(
             h_flex()
                 .h(height)
                 .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
@@ -111,9 +117,15 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
-        3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
+        3 => tr_os(["Micrófono y sonido del Mac.", "Microphone and Mac sound."], [
+            "Micrófono y sonido del ordenador.",
+            "Microphone and computer sound.",
+        ]),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
-        _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
+        _ => tr_os(
+            ["Idioma, tamaño, notificaciones y botones del ratón.", "Language, size, notifications and mouse buttons."],
+            ["Idioma y tamaño de la interfaz.", "Language and interface size."],
+        ),
     }
 }
 
@@ -257,6 +269,17 @@ impl SettingsView {
                 });
             }
         }));
+        let range = crate::config::UiSettings::ZOOM_RANGE;
+        let zoom = cx.new(|_| {
+            SliderState::new().min(*range.start()).max(*range.end()).step(0.05).default_value(config.ui.zoom())
+        });
+        subs.push(cx.subscribe_in(&zoom, window, |this: &mut Self, _, ev: &SliderEvent, window, cx| match ev {
+            SliderEvent::Change(_) => cx.notify(),
+            SliderEvent::Release(value) => {
+                let value = value.start();
+                this.main.update(cx, |m, cx| m.set_zoom(value, window, cx));
+            }
+        }));
         let record_dir = cx.new(|cx| InputState::new(window, cx).default_value(config.output.record_dir.clone()));
         subs.push(cx.subscribe(&record_dir, |this: &mut Self, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -300,6 +323,7 @@ impl SettingsView {
             vertical_bitrate,
             record_dir,
             youtube_client,
+            zoom,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -797,9 +821,15 @@ impl SettingsView {
                     cx,
                 )
                 .child(footnote(
-                    tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
+                    tr_os(
+                        [
+                            "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
+                            "Keys are stored only on this Mac (file with 600 permissions).",
+                        ],
+                        [
+                            "Las claves se guardan sólo en este ordenador (archivo con permisos 600).",
+                            "Keys are stored only on this computer (file with 600 permissions).",
+                        ],
                     ),
                     cx,
                 )),
@@ -1290,12 +1320,18 @@ impl SettingsView {
                 cx,
             ))
             .child(group(
-                tr("Sonido del Mac", "Mac sound"),
+                tr_os(["Sonido del Mac", "Mac sound"], ["Sonido del ordenador", "Computer sound"]),
                 [row(
                     tr("Audio del sistema", "System audio"),
-                    Some(tr(
-                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                        "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                    Some(tr_os(
+                        [
+                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
+                            "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                        ],
+                        [
+                            "Captura lo que suena por la salida de audio predeterminada.",
+                            "Captures what plays through the default audio output.",
+                        ],
                     )),
                     Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.audio.system_enabled = *on;
@@ -1338,7 +1374,7 @@ impl SettingsView {
                 .detach();
             },
         ));
-        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(tr("Abrir en Finder", "Open in Finder")).on_click(
+        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(tr_os(["Abrir en Finder", "Open in Finder"], ["Abrir la carpeta", "Open the folder"])).on_click(
             on(&main, |m, _: &ClickEvent, _, cx| cx.open_with_system(std::path::Path::new(&m.config.output.record_dir))),
         );
         let app: &App = cx;
@@ -1519,6 +1555,30 @@ impl SettingsView {
                         cx,
                     ),
                     row(
+                        tr("Tamaño de la interfaz", "Interface size"),
+                        Some(tr(
+                            "Agranda o reduce botones, iconos y textos. Se aplica al soltar.",
+                            "Makes buttons, icons and text bigger or smaller. Applies when you let go.",
+                        )),
+                        h_flex()
+                            .gap_3()
+                            .w(px(240.))
+                            .child(div().flex_1().debug_selector(|| "settings-zoom".into()).child(Slider::new(&self.zoom)))
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .text_sm()
+                                    .text_right()
+                                    .child(format!("{:.0} %", self.zoom.read(cx).value().start() * 100.)),
+                            ),
+                        cx,
+                    ),
+                ]
+                .into_iter()
+                // Ocultar los avisos y los botones extra del ratón son cosas de
+                // macOS: en Linux no hacen nada, así que no se ofrecen.
+                .chain(cfg!(target_os = "macos").then(|| {
+                    row(
                         tr("Ocultar las notificaciones", "Hide notifications"),
                         Some(tr(
                             "Los avisos de macOS no salen en el directo ni en las grabaciones al capturar la pantalla. Tú los sigues viendo.",
@@ -1528,11 +1588,11 @@ impl SettingsView {
                             .checked(hide_notifications)
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
                         cx,
-                    ),
-                ],
+                    )
+                })),
                 cx,
             ))
-            .child(
+            .when(cfg!(target_os = "macos"), |el| el.child(
                 v_flex()
                     .gap_2()
                     .child(group_title(tr("Botones del ratón", "Mouse buttons"), cx))
@@ -1581,7 +1641,7 @@ impl SettingsView {
                             ),
                         )
                     }),
-            )
+            ))
     }
 }
 

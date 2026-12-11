@@ -1752,6 +1752,24 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// Tamaño de toda la interfaz (botones, iconos, textos): 1 es el normal y
+    /// 1,25 la agranda un 25 % (Ajustes → General). 0: el normal.
+    pub zoom: f32,
+}
+
+impl UiSettings {
+    /// Zoom mínimo y máximo del ajuste. Por encima de 1,5 la interfaz ya no
+    /// cabe en una ventana maximizada de 1920×1080 (su mínimo es 1040×640).
+    pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=1.5;
+
+    /// El zoom de la interfaz que se aplica (ver `zoom`).
+    pub fn zoom(&self) -> f32 {
+        if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom.clamp(*Self::ZOOM_RANGE.start(), *Self::ZOOM_RANGE.end())
+        } else {
+            1.0
+        }
+    }
 }
 
 impl Default for Config {

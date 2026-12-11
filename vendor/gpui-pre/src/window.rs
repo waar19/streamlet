@@ -1367,6 +1367,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// Zoom de toda la interfaz (MIDULIVE.md, cambio 3): 1 es el tamaño normal.
+    ui_zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2347,7 +2349,12 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        // Del sistema llegan en puntos de la ventana: se pasan a los de
+                        // la interfaz con zoom. Los que GPUI se reenvía ya lo están.
+                        let event = event.zoomed_out(window.ui_zoom);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2495,6 +2502,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            ui_zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3108,15 +3116,40 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
-        self.mouse_position = self.platform_window.mouse_position();
-
+        self.read_platform_metrics();
         self.refresh();
 
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    /// Escala, tamaño y ratón del sistema, con el zoom de la interfaz aplicado:
+    /// con zoom 1,25 cada punto de la interfaz ocupa 1,25 puntos de la ventana.
+    fn read_platform_metrics(&mut self) {
+        let zoom = self.ui_zoom;
+        self.scale_factor = self.platform_window.scale_factor() * zoom;
+        let content = self.platform_window.content_size();
+        self.viewport_size = size(content.width * (1.0 / zoom), content.height * (1.0 / zoom));
+        let mouse = self.platform_window.mouse_position();
+        self.mouse_position = point(mouse.x * (1.0 / zoom), mouse.y * (1.0 / zoom));
+    }
+
+    /// Zoom de toda la interfaz: 1 es el tamaño normal y 1,5 la agranda a la vez
+    /// (textos, iconos, márgenes y bordes), como el zoom de un navegador. El
+    /// tamaño de la ventana no cambia: cabe menos.
+    pub fn ui_zoom(&self) -> f32 {
+        self.ui_zoom
+    }
+
+    /// Cambia el zoom de la interfaz (ver [`Self::ui_zoom`]); de 0,5 a 3.
+    pub fn set_ui_zoom(&mut self, zoom: f32, cx: &mut App) {
+        let zoom = if zoom.is_finite() { zoom.clamp(0.5, 3.0) } else { 1.0 };
+        if zoom == self.ui_zoom {
+            return;
+        }
+        self.ui_zoom = zoom;
+        self.bounds_changed(cx);
     }
 
     fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
@@ -3334,7 +3367,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        let zoom = self.ui_zoom;
+        self.platform_window.show_window_menu(point(position.x * zoom, position.y * zoom))
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3348,12 +3382,13 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(inset * self.ui_zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
-        self.platform_window.set_client_corner_radii(radii);
+        let zoom = self.ui_zoom;
+        self.platform_window.set_client_corner_radii(radii.map(|radius| *radius * zoom));
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].

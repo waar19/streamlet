@@ -121,9 +121,15 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 this.update_in(cx, |m, window, cx| {
                     if !is_supported_video(&path) {
                         window.push_notification(
-                            Notification::warning(tr(
-                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                            Notification::warning(crate::i18n::tr_os(
+                                [
+                                    "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
+                                    "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                                ],
+                                [
+                                    "Midulive reproduce MP4, MOV, M4V, MKV, WebM, AVI, FLV y MPEG-TS. Convierte el archivo a uno de esos formatos.",
+                                    "Midulive plays MP4, MOV, M4V, MKV, WebM, AVI, FLV and MPEG-TS. Convert the file to one of those formats.",
+                                ],
                             ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,
@@ -174,7 +180,9 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
 /// Contenedores que AVFoundation sabe abrir.
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    // AVFoundation sólo abre contenedores QuickTime/MP4; GStreamer, también estos.
     matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+        || (!cfg!(target_os = "macos") && matches!(ext.as_str(), "mkv" | "webm" | "avi" | "flv" | "ts" | "m2ts" | "mts" | "mpg" | "mpeg"))
 }
 
 /// Una pantalla tal y como se ofrece para elegirla.

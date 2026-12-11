@@ -58,6 +58,13 @@ pub fn tr(es: &'static str, en: &'static str) -> &'static str {
     pick(is_english(), es, en)
 }
 
+/// Como [`tr`], con un texto para macOS y otro para los demás sistemas: lo que
+/// habla del Mac, de Finder o de Ajustes del Sistema no vale en Linux.
+pub fn tr_os(mac: [&'static str; 2], other: [&'static str; 2]) -> &'static str {
+    let [es, en] = if cfg!(target_os = "macos") { mac } else { other };
+    tr(es, en)
+}
+
 fn pick<T>(english: bool, es: T, en: T) -> T {
     if english { en } else { es }
 }

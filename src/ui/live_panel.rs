@@ -1247,9 +1247,11 @@ mod tests {
         let mut cx = VisualTestContext::from_window(handle, cx);
         let height = |cx: &mut VisualTestContext| cx.debug_bounds("chat-line-on-stream").unwrap().size.height;
         let normal = height(&mut cx);
-        cx.simulate_keystrokes("cmd-+ cmd-= cmd-+");
+        // Los atajos van con ⌘ en macOS y con Ctrl en Linux («secondary»).
+        let m = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        cx.simulate_keystrokes(&format!("{m}-+ {m}-= {m}-+"));
         assert!(height(&mut cx) > normal, "⌘+ agranda la letra");
-        cx.simulate_keystrokes("cmd-- cmd-- cmd--");
+        cx.simulate_keystrokes(&format!("{m}-- {m}-- {m}--"));
         assert_eq!(height(&mut cx), normal, "⌘- la reduce");
 
         // La X de la tarjeta, cuando el motor ya la ha colocado en el lienzo.

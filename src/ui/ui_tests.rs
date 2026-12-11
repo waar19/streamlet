@@ -889,6 +889,54 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// Ajustes → General → Tamaño de la interfaz: el slider agranda toda la ventana
+/// al soltarlo, y los clics del sistema caen donde se ven.
+#[gpui_kit::test]
+fn interface_size_zooms_the_whole_window(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let (viewport, scale) = cx.update_window(handle, |_, window, _| (window.viewport_size(), window.scale_factor())).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.ui_zoom(), 1.0);
+        main.update(cx, |m, cx| settings::open_tab(m, 5, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let slider = vcx.debug_bounds("settings-zoom").expect("slider del tamaño");
+    // Al pulsar el extremo derecho todavía no cambia nada: se aplica al soltar.
+    let end = gpui_kit::point(slider.right() - gpui_kit::px(1.), slider.center().y);
+    vcx.simulate_mouse_down(end, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    vcx.update(|window, _| assert_eq!(window.ui_zoom(), 1.0, "aún pulsado"));
+    vcx.simulate_mouse_up(end, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    let max = *crate::config::UiSettings::ZOOM_RANGE.end();
+    vcx.update(|window, cx| {
+        assert_eq!(window.ui_zoom(), max);
+        assert_eq!(window.scale_factor(), scale * max);
+        let size = window.viewport_size();
+        assert!((f32::from(size.width) * max - f32::from(viewport.width)).abs() < 0.5, "{size:?} de {viewport:?}");
+        assert!((f32::from(size.height) * max - f32::from(viewport.height)).abs() < 0.5);
+        frame(window, cx);
+    });
+    main.read_with(&vcx, |m, _| assert_eq!(m.config.ui.zoom, max));
+    // Un movimiento del ratón que llega del sistema, en puntos de la ventana,
+    // queda en los de la interfaz agrandada.
+    let at = gpui_kit::point(gpui_kit::px(300.), gpui_kit::px(150.));
+    let event = gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: gpui_kit::Modifiers::default() };
+    vcx.simulate_event(event);
+    let mouse = vcx.update(|window, _| window.mouse_position());
+    assert!((f32::from(mouse.x) - 300. / max).abs() < 0.01 && (f32::from(mouse.y) - 150. / max).abs() < 0.01, "{mouse:?}");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+
+    // Al abrir la app se aplica el guardado; uno fuera de rango se acota.
+    for (saved, applied) in [(1.2, 1.2), (0.0, 1.0), (9.0, max)] {
+        let mut config = test_config();
+        config.ui.zoom = saved;
+        let (handle, shell) = open_shell(cx, config);
+        cx.update_window(handle, |_, window, _| assert_eq!(window.ui_zoom(), applied, "guardado {saved}")).unwrap();
+        shell.read_with(cx, |shell, _| shell.main().clone()).update(cx, |m, _| m.engine.shutdown());
+    }
+}
+
 /// En Ajustes → Emisión cada destino es una fila: al pulsarla se despliega, su
 /// interruptor no la despliega y, sin clave, en vez de activarse se despliega.
 #[gpui_kit::test]
