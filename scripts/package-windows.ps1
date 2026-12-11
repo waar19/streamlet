@@ -1,9 +1,13 @@
-# Empaqueta la app para Windows como carpeta portable y ZIP:
+# Empaqueta la app para Windows como carpeta portable, ZIP e instalador:
 #   dist\<Nombre>\bin\<nombre>.exe   la app, junto a las DLL de GStreamer
 #   dist\<Nombre>\lib\gstreamer-1.0  los plugins
 #   dist\<Nombre>\libexec\...        gst-plugin-scanner
 # GStreamer es reubicable en Windows: busca sus plugins relativos a su DLL, así
 # que la carpeta funciona en cualquier sitio sin instalar GStreamer.
+#
+# El instalador (dist\<Nombre>-<versión>-windows-x86_64-setup.exe) sale de
+# packaging\windows\installer.iss con Inno Setup 6 (ISCC), si está instalado
+# (`choco install innosetup`). Con REQUIRE_INSTALLER=1, que no esté es un error.
 #
 # Necesita el runtime y el devel de GStreamer (MSVC, x86_64) y su ruta en
 # GST_ROOT (la carpeta con bin\, lib\ y libexec\). Uso:
@@ -21,6 +25,8 @@ function Brand($key, $default) {
 }
 
 $appName = Brand "MIDULIVE_APP_NAME" "Midulive"
+$appId = Brand "MIDULIVE_APP_ID" "dev.midu.midulive"
+$appRepo = Brand "MIDULIVE_APP_REPO" "https://github.com/midudev/midulive"
 $exeName = $appName.ToLower()
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $env:GST_ROOT -or -not (Test-Path "$env:GST_ROOT\bin")) { throw "Falta GST_ROOT con el runtime de GStreamer" }
@@ -53,5 +59,29 @@ foreach ($doc in "LICENSE", "NOTICE.md", "TRADEMARKS.md", "THIRD_PARTY_LICENSES.
 $zip = "dist\$appName-$version-windows-x86_64.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $out -DestinationPath $zip
-(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $zip -Leaf) | Out-File -Encoding ascii "$zip.sha256"
+function Write-Sha256($file) {
+    (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $file -Leaf) | Out-File -Encoding ascii "$file.sha256"
+}
+Write-Sha256 $zip
 Write-Output $zip
+
+# Instalador.
+$iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+if (-not $iscc) {
+    $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+$icon = "packaging\windows\$appId.ico"
+if (-not $iscc -or -not (Test-Path $icon)) {
+    $why = if (-not $iscc) { "no está Inno Setup 6 (ISCC)" } else { "falta $icon" }
+    if ($env:REQUIRE_INSTALLER) { throw "Sin instalador: $why" }
+    Write-Warning "Sin instalador: $why"
+    return
+}
+& $iscc /Qp "/DAppName=$appName" "/DAppId=$appId" "/DAppVersion=$version" "/DAppRepo=$appRepo" "/DExeName=$exeName.exe" `
+    "/DSourceDir=$((Resolve-Path $out).Path)" "/DIconFile=$((Resolve-Path $icon).Path)" "/DOutputDir=$((Resolve-Path dist).Path)" `
+    packaging\windows\installer.iss
+if ($LASTEXITCODE -ne 0) { throw "ISCC falló ($LASTEXITCODE)" }
+$setup = "dist\$appName-$version-windows-x86_64-setup.exe"
+Write-Sha256 $setup
+Write-Output $setup

@@ -59,15 +59,30 @@ To update, install the new `.deb` the same way: your scenes and settings stay.
 
 ### Windows (preview)
 
-The Windows build is an early preview that hasn't been tried on a real PC yet, so expect problems. It needs Windows 10 version 2004 or later, or Windows 11, on x86-64. There's no installer: GStreamer comes inside the folder.
+The Windows build is an early preview that hasn't been tried on a real PC yet, so expect problems. It needs Windows 10 version 2004 or later, or Windows 11, on x86-64. There are two downloads; both bring GStreamer inside, so there's nothing else to install.
+
+#### Installer (recommended)
+
+1. Download `Streamlet-…-windows-x86_64-setup.exe` from [Releases](https://github.com/waar19/streamlet/releases/latest).
+2. Open it. The app isn't signed, so Windows may show "Windows protected your PC": click **More info**, then **Run anyway**.
+3. Follow the steps. It installs for your user only, without administrator rights, and adds Streamlet to the Start menu (and to the desktop if you tick the box).
+
+To update, run the new installer: it replaces the old version and keeps your scenes and settings. To uninstall, open Windows **Settings → Apps → Installed apps**, find Streamlet and choose **Uninstall**.
+
+#### Portable
+
+For running it without installing, from any folder or a USB drive.
 
 1. Download `Streamlet-…-windows-x86_64.zip` from [Releases](https://github.com/waar19/streamlet/releases/latest).
-2. Right-click the ZIP, choose **Extract All…**, and extract it to a folder you'll keep, such as `C:\Streamlet` or your Documents folder. Don't run it from inside the ZIP.
-3. Open the `Streamlet\bin` folder and double-click `streamlet.exe`. To find it again, right-click it and choose **Send to → Desktop (create shortcut)** (on Windows 11 it's under **Show more options**), or pin it to Start.
-4. The app isn't signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. It only asks the first time.
-5. If your camera or microphone doesn't show up, open Windows **Settings → Privacy & security → Camera** (and **Microphone**) and turn on **Let desktop apps access your camera** (or microphone).
+2. Right-click the ZIP, choose **Extract All…**, and extract it to a folder you'll keep. Don't run it from inside the ZIP.
+3. Open the `Streamlet\bin` folder and double-click `streamlet.exe`. If Windows shows "Windows protected your PC", click **More info**, then **Run anyway**.
 
-To update, close Streamlet, delete the old `Streamlet` folder and extract the new ZIP in its place. Your scenes and settings are kept in `%APPDATA%\Streamlet`. To uninstall, delete the folder, and that one too if you don't want to keep your settings.
+To update, close Streamlet, delete the old `Streamlet` folder and extract the new ZIP in its place. To remove it, delete the folder.
+
+#### If something's missing
+
+- If your camera or microphone doesn't show up, open Windows **Settings → Privacy & security → Camera** (and **Microphone**) and turn on **Let desktop apps access your camera** (or microphone).
+- Both versions keep your scenes and settings in `%APPDATA%\Streamlet`. Uninstalling leaves them there; delete that folder too if you don't want to keep them.
 
 ### Without installing
 

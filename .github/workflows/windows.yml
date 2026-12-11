@@ -1,5 +1,6 @@
-# Compila la app para Windows y la empaqueta como ZIP portable (scripts/package-windows.ps1).
-# Con una etiqueta `streamlet-v*`, además, sube el ZIP a su release.
+# Compila la app para Windows y la empaqueta como ZIP portable e instalador
+# (scripts/package-windows.ps1). Con una etiqueta `streamlet-v*`, además, los
+# sube a su release.
 name: Windows
 
 on:
@@ -17,8 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: GStreamer (runtime y devel, MSVC)
-        run: choco install gstreamer gstreamer-devel pkgconfiglite --no-progress -y
+      - name: GStreamer (runtime y devel, MSVC) e Inno Setup
+        run: choco install gstreamer gstreamer-devel pkgconfiglite innosetup --no-progress -y
 
       - name: Localizar GStreamer
         shell: pwsh
@@ -49,6 +50,7 @@ jobs:
         shell: pwsh
         env:
           MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          REQUIRE_INSTALLER: "1"
         run: ./scripts/package-windows.ps1
 
       # Es una app de ventana (sin consola): se espera a que termine y se lee su registro.
@@ -62,16 +64,40 @@ jobs:
           Get-ChildItem selftest-logs -Recurse -File | ForEach-Object { Get-Content $_.FullName }
           if ($p.ExitCode -ne 0) { throw "--selftest --list falló ($($p.ExitCode))" }
 
+      # Se instala sin preguntar, arranca desde donde quedó y se desinstala.
+      - name: Probar el instalador
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*-setup.exe | Select-Object -First 1
+          $name = $setup.Name -replace '-\d.*$', ''
+          $dir = "$env:LOCALAPPDATA\Programs\$name"
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$PWD\setup.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content setup.log; throw "El instalador falló ($($p.ExitCode))" }
+          $exe = Get-ChildItem "$dir\bin\*.exe" | Select-Object -First 1
+          if (-not $exe) { Get-Content setup.log; throw "No quedó el ejecutable en $dir\bin" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\$name.lnk")) { throw "Falta el acceso en el menú Inicio" }
+          $env:MIDULIVE_LOG_DIR = "$PWD\installed-logs"
+          $env:MIDULIVE_CONFIG_DIR = "$PWD\installed-config"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--selftest", "--list" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-ChildItem installed-logs -Recurse -File | ForEach-Object { Get-Content $_.FullName }; throw "La app instalada no arranca ($($p.ExitCode))" }
+          Start-Process -FilePath "$dir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          # El desinstalador se copia a TEMP y termina allí: se espera a que borre la carpeta.
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dir\bin"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$dir\bin") { throw "La desinstalación dejó $dir\bin" }
+          Write-Output "Instalado, arrancado y desinstalado: $($setup.Name)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
           path: |
             dist/*.zip
             dist/*.zip.sha256
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256
 
       - name: Subir a la release
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.ref_name }}" (Get-ChildItem dist\*.zip, dist\*.zip.sha256).FullName --clobber
+        run: gh release upload "${{ github.ref_name }}" (Get-ChildItem dist\*.zip, dist\*.zip.sha256, dist\*-setup.exe, dist\*-setup.exe.sha256).FullName --clobber
