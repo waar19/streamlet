@@ -1,0 +1,180 @@
+//! Micrófono y audio del sistema en Linux con GStreamer sobre PipeWire.
+//!
+//! - Micrófonos: los nodos `Audio/Source` de PipeWire; el id es su `node.name`,
+//!   que no cambia entre reinicios. Sin id se usa el predeterminado del
+//!   sistema, y PipeWire mueve la captura si cambia.
+//! - Audio del sistema: el monitor de la salida predeterminada (lo que suena).
+//!
+//! Las muestras llegan en f32 estéreo intercalado a 48 kHz, lo que usa el mezclador.
+
+use super::gst_util;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const SAMPLE_RATE: i32 = 48_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Microphone {
+    /// `node.name` de PipeWire.
+    pub id: String,
+    pub name: String,
+    /// El predeterminado del sistema.
+    pub default: bool,
+}
+
+/// Un único monitor de dispositivos para toda la app: arranca una vez y sigue
+/// las conexiones solo. Crear y parar monitores a la vez desde varios hilos
+/// tira el hilo interno del monitor de GStreamer.
+fn device_monitor() -> Option<&'static Mutex<gst::DeviceMonitor>> {
+    static MONITOR: OnceLock<Option<Mutex<gst::DeviceMonitor>>> = OnceLock::new();
+    MONITOR
+        .get_or_init(|| {
+            gst_util::init().ok()?;
+            let monitor = gst::DeviceMonitor::new();
+            monitor.add_filter(Some("Audio/Source"), None);
+            monitor.start().ok()?;
+            Some(Mutex::new(monitor))
+        })
+        .as_ref()
+}
+
+/// Los micrófonos conectados.
+pub fn microphones() -> Vec<Microphone> {
+    let Some(monitor) = device_monitor() else { return Vec::new() };
+    let Ok(monitor) = monitor.lock() else { return Vec::new() };
+    let devices = monitor.devices();
+    drop(monitor);
+    devices
+        .iter()
+        .filter_map(|device| {
+            let props = device.properties()?;
+            let id = props.get::<String>("node.name").ok()?;
+            // Sólo entradas: los monitores de las salidas (que también aparecen
+            // como fuentes) son el audio del sistema. Tampoco el falso de PipeWire.
+            let input = props.get::<String>("media.class").is_ok_and(|c| c == "Audio/Source");
+            if !input || id.starts_with("dummy_source") || id.ends_with(".monitor") {
+                return None;
+            }
+            let default = props.get::<bool>("is-default").unwrap_or(false);
+            Some(Microphone { id, name: device.display_name().to_string(), default })
+        })
+        .fold(Vec::<Microphone>::new(), |mut out, mic| {
+            // PipeWire y PulseAudio anuncian el mismo dispositivo: uno por id.
+            match out.iter_mut().find(|m| m.id == mic.id) {
+                Some(seen) => seen.default |= mic.default,
+                None => out.push(mic),
+            }
+            out
+        })
+}
+
+/// Captura de audio en marcha; se para al soltarla.
+pub struct AudioCapture {
+    pipeline: gst::Pipeline,
+    failed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl AudioCapture {
+    /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
+    /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
+    pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        gst_util::init()?;
+        let mut src = gst::ElementFactory::make("pipewiresrc").property("client-name", "Midulive");
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            src = src.property("target-object", id);
+        }
+        let src = src.build().map_err(|_| "falta el elemento pipewiresrc: instala gstreamer1.0-pipewire".to_string())?;
+        // Sin `stream.capture.sink` es una captura normal; que PipeWire la trate como micro.
+        Self::start(src, "Micrófono", on_samples)
+    }
+
+    /// Lo que suena en la salida predeterminada.
+    pub fn system(on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        gst_util::init()?;
+        let src = gst::ElementFactory::make("pulsesrc")
+            .property("device", "@DEFAULT_MONITOR@")
+            .property("client-name", "Midulive")
+            .build()
+            .map_err(|_| "falta el elemento pulsesrc: instala gstreamer1.0-pulseaudio".to_string())?;
+        Self::start(src, "Audio del sistema", on_samples)
+    }
+
+    fn start(src: gst::Element, what: &str, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("falta el elemento {name} de GStreamer"));
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "F32LE")
+            .field("rate", SAMPLE_RATE)
+            .field("channels", 2)
+            .field("layout", "interleaved")
+            .build();
+        let sink = gst_app::AppSink::builder().caps(&caps).max_buffers(16).drop(false).sync(false).build();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let Some(buffer) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
+                    let Ok(map) = buffer.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
+                    let samples: Vec<f32> = map.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                    on_samples(&samples);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        let chain = [src, make("audioconvert")?, make("audioresample")?, sink.upcast()];
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many(&chain).map_err(|e| e.to_string())?;
+        gst::Element::link_many(&chain).map_err(|e| format!("no se pudo montar la captura de audio: {e}"))?;
+        pipeline.set_state(gst::State::Playing).map_err(|_| format!("{what}: no se pudo abrir"))?;
+        let failed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        gst_util::watch_bus(&pipeline, what.to_string(), failed.clone(), stop.clone());
+        log::info!("{what} abierto");
+        Ok(Self { pipeline, failed, stop })
+    }
+
+    /// Se cortó (el dispositivo desapareció…).
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Graba un segundo del micrófono predeterminado y del audio del sistema
+    /// (`cargo test -p midulive-platform audio_capture -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "necesita PipeWire y un micrófono"]
+    fn captures_microphone_and_system_audio() {
+        println!("micrófonos: {:#?}", microphones());
+        for system in [false, true] {
+            let got = Arc::new(Mutex::new((0usize, 0f32)));
+            let sink = got.clone();
+            let push = move |s: &[f32]| {
+                let mut g = sink.lock().unwrap();
+                g.0 += s.len() / 2;
+                g.1 = s.iter().fold(g.1, |m, v| m.max(v.abs()));
+            };
+            let capture = if system { AudioCapture::system(push) } else { AudioCapture::microphone(None, push) }.unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(capture);
+            let (frames, peak) = *got.lock().unwrap();
+            println!("{}: {frames} muestras en 1 s, pico {peak:.3}", if system { "sistema" } else { "micrófono" });
+            assert!(frames > 30_000, "llegaron {frames} muestras");
+        }
+    }
+}
