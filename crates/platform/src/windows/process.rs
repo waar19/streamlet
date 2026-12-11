@@ -62,7 +62,8 @@ pub fn phys_footprint() -> Option<u64> {
 /// Equivalente de los `sysctl` de macOS que consulta la app.
 pub fn sysctl_string(name: &str) -> Option<String> {
     match name {
-        "kern.osproductversion" => Some(os_version().0),
+        // Sin «Windows» delante: la app ya pone el nombre del sistema.
+        "kern.osproductversion" => Some(os_version().0.trim_start_matches("Windows").trim().to_string()).filter(|v| !v.is_empty()),
         "machdep.cpu.brand_string" => std::env::var("PROCESSOR_IDENTIFIER").ok(),
         _ => None,
     }
@@ -97,9 +98,42 @@ impl Activity {
     }
 }
 
-/// Versión del sistema para informes y su nombre corto.
+/// Versión del sistema para informes («Windows 11 24H2 (build 26100)») y su nombre corto.
 pub fn os_version() -> (String, &'static str) {
-    ("Windows".into(), "windows")
+    let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let build: Option<u32> = registry_string(key, "CurrentBuild").and_then(|b| b.parse().ok());
+    // `ProductName` dice «Windows 10» también en Windows 11: lo que cuenta es la build.
+    let name = match build {
+        Some(b) if b >= 22000 => "Windows 11",
+        Some(_) => "Windows 10",
+        None => "Windows",
+    };
+    let mut text = name.to_string();
+    if let Some(release) = registry_string(key, "DisplayVersion") {
+        text = format!("{text} {release}");
+    }
+    if let Some(build) = build {
+        text = format!("{text} (build {build})");
+    }
+    (text, "windows")
+}
+
+/// Un valor de texto de `HKEY_LOCAL_MACHINE\{key}`.
+fn registry_string(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (key, value) = (wide(key), wide(value));
+    let mut buf = [0u16; 256];
+    let mut size = size_of_val(&buf) as u32;
+    // SAFETY: clave y valor en UTF-16 terminados en nulo; el búfer y su tamaño en bytes.
+    let status = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = (size as usize / 2).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len])).filter(|s| !s.is_empty())
 }
 
 /// Termina el proceso ya, sin los destructores de salida de las DLL (como

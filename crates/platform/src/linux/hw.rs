@@ -138,7 +138,11 @@ impl Report {
     pub fn summary(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.gpus.iter().map(describe).collect();
         if self.gpus.is_empty() {
-            lines.push("ninguna GPU con nodo de render (/dev/dri/renderD*)".into());
+            lines.push(if cfg!(windows) {
+                "las GPUs todavía no se detectan en Windows".into()
+            } else {
+                "ninguna GPU con nodo de render (/dev/dri/renderD*)".into()
+            });
         }
         lines.push(format!("x264 (software): {}", if self.x264 { "sí" } else { "no" }));
         lines

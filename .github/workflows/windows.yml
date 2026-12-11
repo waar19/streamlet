@@ -23,7 +23,9 @@ jobs:
       - name: Localizar GStreamer
         shell: pwsh
         run: |
-          $pc = Get-ChildItem -Path C:\gstreamer, "C:\Program Files\gstreamer" -Recurse -Filter gstreamer-1.0.pc -ErrorAction SilentlyContinue | Select-Object -First 1
+          # Rutas conocidas primero (buscar en todo el disco tarda minutos).
+          $pc = Get-Item -ErrorAction SilentlyContinue "C:\Program Files\gstreamer\1.0\msvc_x86_64\lib\pkgconfig\gstreamer-1.0.pc", "C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig\gstreamer-1.0.pc" | Select-Object -First 1
+          if (-not $pc) { $pc = Get-ChildItem -Path C:\gstreamer, "C:\Program Files\gstreamer" -Recurse -Filter gstreamer-1.0.pc -ErrorAction SilentlyContinue | Select-Object -First 1 }
           if (-not $pc) { throw "No se encontró gstreamer-1.0.pc" }
           $root = $pc.Directory.Parent.Parent.FullName
           Write-Output "GStreamer en $root"

@@ -37,6 +37,11 @@ Copy-Item "$env:GST_ROOT\bin\*.dll" "$out\bin\"
 Copy-Item -Recurse "$env:GST_ROOT\lib\gstreamer-1.0" "$out\lib\gstreamer-1.0"
 # Sólo los plugins (DLL): fuera los .lib/.pdb/.pc del devel.
 Get-ChildItem "$out\lib\gstreamer-1.0" -Recurse -Exclude *.dll | Where-Object { -not $_.PSIsContainer } | Remove-Item
+# Plugins que necesitan un runtime propietario que la app no usa: NDI tarda
+# segundos en arrancar su proveedor de dispositivos y retrasa la lista de micros.
+foreach ($plugin in "gstndi.dll") {
+    Remove-Item -ErrorAction SilentlyContinue "$out\lib\gstreamer-1.0\$plugin"
+}
 if (Test-Path "$env:GST_ROOT\libexec\gstreamer-1.0") {
     New-Item -ItemType Directory -Force "$out\libexec" | Out-Null
     Copy-Item -Recurse "$env:GST_ROOT\libexec\gstreamer-1.0" "$out\libexec\gstreamer-1.0"
