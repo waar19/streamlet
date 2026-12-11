@@ -1,9 +1,12 @@
-//! Micrófono y audio del sistema en Linux con GStreamer sobre PipeWire.
+//! Micrófono y audio del sistema con GStreamer: sobre PipeWire en Linux y sobre
+//! WASAPI en Windows.
 //!
-//! - Micrófonos: los nodos `Audio/Source` de PipeWire; el id es su `node.name`,
-//!   que no cambia entre reinicios. Sin id se usa el predeterminado del
-//!   sistema, y PipeWire mueve la captura si cambia.
-//! - Audio del sistema: el monitor de la salida predeterminada (lo que suena).
+//! - Micrófonos: en Linux, los nodos `Audio/Source` de PipeWire, con su
+//!   `node.name` de id; en Windows, las entradas de WASAPI, con el id del
+//!   dispositivo. Ninguno cambia entre reinicios. Sin id se usa el
+//!   predeterminado del sistema, y la captura lo sigue si cambia.
+//! - Audio del sistema: lo que suena en la salida predeterminada (su monitor en
+//!   PipeWire, la captura en *loopback* en WASAPI).
 //!
 //! Las muestras llegan en f32 estéreo intercalado a 48 kHz, lo que usa el mezclador.
 
@@ -18,7 +21,7 @@ pub const SAMPLE_RATE: i32 = 48_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Microphone {
-    /// `node.name` de PipeWire.
+    /// `node.name` de PipeWire; en Windows, el id del dispositivo de WASAPI.
     pub id: String,
     pub name: String,
     /// El predeterminado del sistema.
@@ -63,6 +66,7 @@ fn wait_until_started(monitor: &gst::DeviceMonitor) {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn microphones() -> Vec<Microphone> {
     let Some(monitor) = device_monitor() else { return Vec::new() };
     let Ok(monitor) = monitor.lock() else { return Vec::new() };
@@ -92,6 +96,29 @@ pub fn microphones() -> Vec<Microphone> {
         })
 }
 
+/// Las entradas de WASAPI (sin las capturas en *loopback* de las salidas).
+#[cfg(windows)]
+pub fn microphones() -> Vec<Microphone> {
+    let Some(monitor) = device_monitor() else { return Vec::new() };
+    let Ok(monitor) = monitor.lock() else { return Vec::new() };
+    let devices = monitor.devices();
+    drop(monitor);
+    devices
+        .iter()
+        .filter_map(|device| {
+            let props = device.properties()?;
+            if props.get::<String>("device.api").ok().as_deref() != Some("wasapi2")
+                || props.get::<bool>("wasapi2.device.loopback").unwrap_or(false)
+            {
+                return None;
+            }
+            let id = props.get::<String>("device.id").ok()?;
+            let default = props.get::<bool>("device.default").unwrap_or(false);
+            Some(Microphone { id, name: device.display_name().to_string(), default })
+        })
+        .collect()
+}
+
 /// Captura de audio en marcha; se para al soltarla.
 pub struct AudioCapture {
     pipeline: gst::Pipeline,
@@ -107,6 +134,7 @@ pub fn set_client_name(name: &'static str) {
     let _ = CLIENT_NAME.set(name);
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn client_name() -> &'static str {
     CLIENT_NAME.get().copied().unwrap_or("Midulive")
 }
@@ -114,6 +142,7 @@ fn client_name() -> &'static str {
 impl AudioCapture {
     /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
     /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
+    #[cfg(target_os = "linux")]
     pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let mut src = gst::ElementFactory::make("pipewiresrc").property("client-name", client_name());
@@ -126,6 +155,7 @@ impl AudioCapture {
     }
 
     /// Lo que suena en la salida predeterminada.
+    #[cfg(target_os = "linux")]
     pub fn system(on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let src = gst::ElementFactory::make("pulsesrc")
@@ -133,6 +163,31 @@ impl AudioCapture {
             .property("client-name", client_name())
             .build()
             .map_err(|_| "falta el elemento pulsesrc: instala gstreamer1.0-plugins-good".to_string())?;
+        Self::start(src, "Audio del sistema", on_samples)
+    }
+
+    /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
+    /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
+    #[cfg(windows)]
+    pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        gst_util::init()?;
+        let mut src = gst::ElementFactory::make("wasapi2src").property("low-latency", true);
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            src = src.property("device", id);
+        }
+        let src = src.build().map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
+        Self::start(src, "Micrófono", on_samples)
+    }
+
+    /// Lo que suena en la salida predeterminada (captura en *loopback*).
+    #[cfg(windows)]
+    pub fn system(on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        gst_util::init()?;
+        let src = gst::ElementFactory::make("wasapi2src")
+            .property("loopback", true)
+            .property("low-latency", true)
+            .build()
+            .map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
         Self::start(src, "Audio del sistema", on_samples)
     }
 

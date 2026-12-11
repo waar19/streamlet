@@ -10,10 +10,16 @@
 //! Se consulta al driver de verdad, sin suponer nada por el modelo: lo que sale
 //! aquí es lo que el sistema acepta ahora mismo. Tarda unos cientos de ms (crear
 //! el contexto CUDA): `start` lo hace en segundo plano al abrir la app.
+//!
+//! En Windows (fase 0 del port) todavía no se detectan GPUs: sólo x264.
 
+#[cfg(target_os = "linux")]
 use super::dl::Library;
+#[cfg(target_os = "linux")]
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,6 +66,7 @@ pub enum Vendor {
 }
 
 impl Vendor {
+    #[cfg(target_os = "linux")]
     fn from_pci(id: u16) -> Self {
         match id {
             0x10de => Vendor::Nvidia,
@@ -198,7 +205,15 @@ pub fn report_blocking() -> &'static Report {
     })
 }
 
+/// Detecta todo ahora. En Windows, de momento, sólo si está x264.
+#[cfg(windows)]
+pub fn probe() -> Report {
+    let x264 = super::gst_util::init().is_ok() && gstreamer::ElementFactory::find("x264enc").is_some();
+    Report { gpus: Vec::new(), nvidia_driver: None, x264 }
+}
+
 /// Detecta todo ahora (bloquea unos cientos de ms).
+#[cfg(target_os = "linux")]
 pub fn probe() -> Report {
     let mut gpus = list_gpus();
     for gpu in &mut gpus {
@@ -223,14 +238,17 @@ pub fn probe() -> Report {
 
 // ---------- GPUs (sysfs) ----------
 
+#[cfg(target_os = "linux")]
 fn read_trim(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn read_hex(path: &Path) -> Option<u16> {
     u16::from_str_radix(read_trim(path)?.trim_start_matches("0x"), 16).ok()
 }
 
+#[cfg(target_os = "linux")]
 fn list_gpus() -> Vec<Gpu> {
     let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return Vec::new() };
     let mut nodes: Vec<String> = entries
@@ -264,6 +282,7 @@ fn list_gpus() -> Vec<Gpu> {
 }
 
 /// Nombre del modelo según la base de datos PCI del sistema (hwdata).
+#[cfg(target_os = "linux")]
 fn pci_name(pci: &str) -> Option<String> {
     let device = Path::new("/sys/bus/pci/devices").join(pci);
     let vendor = read_hex(&device.join("vendor"))?;
@@ -272,6 +291,7 @@ fn pci_name(pci: &str) -> Option<String> {
     pci_name_in(&db, vendor, product)
 }
 
+#[cfg(target_os = "linux")]
 fn pci_name_in(db: &str, vendor: u16, product: u16) -> Option<String> {
     let (vendor_hex, product_hex) = (format!("{vendor:04x}"), format!("{product:04x}"));
     let mut vendor_name = None;
@@ -298,6 +318,7 @@ fn pci_name_in(db: &str, vendor: u16, product: u16) -> Option<String> {
 }
 
 /// libx264 en las carpetas de bibliotecas del sistema.
+#[cfg(target_os = "linux")]
 fn has_x264() -> bool {
     ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib"].iter().any(|dir| {
         std::fs::read_dir(dir).is_ok_and(|entries| {
@@ -308,6 +329,7 @@ fn has_x264() -> bool {
 
 // ---------- VA-API ----------
 
+#[cfg(target_os = "linux")]
 mod va {
     use super::*;
 
@@ -482,6 +504,7 @@ mod va {
 
 // ---------- NVENC ----------
 
+#[cfg(target_os = "linux")]
 mod nvenc {
     use super::*;
 
@@ -745,7 +768,7 @@ mod nvenc {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

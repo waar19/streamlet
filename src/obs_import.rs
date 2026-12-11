@@ -1161,6 +1161,7 @@ pub fn cli(args: &[String]) -> i32 {
 
 /// ¿Hay otra instancia de la app (no esta orden) en marcha? Se busca por el
 /// nombre de este ejecutable, que en un paquete puede no ser `midulive`.
+#[cfg(unix)]
 fn app_running() -> bool {
     let own = std::process::id().to_string();
     let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -1168,6 +1169,23 @@ fn app_running() -> bool {
         .args(["-x", exe.as_deref().unwrap_or("midulive")])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))
+        .unwrap_or(false)
+}
+
+/// En Windows, con `tasklist` (está en todas las versiones): otra fila con el
+/// nombre de este ejecutable y un PID distinto.
+#[cfg(windows)]
+fn app_running() -> bool {
+    let own = std::process::id().to_string();
+    let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let exe = exe.as_deref().unwrap_or("midulive.exe");
+    std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("IMAGENAME eq {exe}")])
+        .output()
+        .map(|out| {
+            // «"midulive.exe","1234",…»
+            String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split(',').nth(1)).any(|pid| pid.trim_matches('"') != own)
+        })
         .unwrap_or(false)
 }
 

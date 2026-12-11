@@ -1,0 +1,144 @@
+//! Información y ajustes del proceso en Windows: CPU, memoria y datos del sistema.
+//! La misma API que en Linux (que imita los `sysctl` de macOS que usa la app).
+
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, TerminateProcess,
+};
+
+/// Ejecuta `work` en un hilo propio llamado `name`, con captura de pánicos.
+pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
+    let clean: String = name.chars().filter(|&c| c != '\0').collect();
+    let spawned = std::thread::Builder::new().name(clean).spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    });
+    if let Err(e) = spawned {
+        log::error!("No se pudo crear el hilo {name}: {e}");
+    }
+}
+
+/// Segundos de CPU (usuario + sistema) que lleva consumidos el proceso.
+pub fn cpu_time_secs() -> f64 {
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: el pseudo-handle del proceso actual y cuatro FILETIME que el sistema rellena.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return 0.0;
+    }
+    // Unidades de 100 ns.
+    let secs = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7;
+    secs(kernel) + secs(user)
+}
+
+/// Clase de calidad de servicio de un hilo (en macOS, la QoS del sistema).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadQos {
+    UserInteractive,
+    UserInitiated,
+    Utility,
+}
+
+/// Prioridad del hilo actual según su clase: las tareas de fondo, por debajo de la normal.
+pub fn set_thread_qos(qos: ThreadQos) -> bool {
+    match qos {
+        ThreadQos::UserInteractive | ThreadQos::UserInitiated => true,
+        // SAFETY: el pseudo-handle del hilo actual.
+        ThreadQos::Utility => unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 },
+    }
+}
+
+/// Memoria residente del proceso (el *working set*), en bytes.
+pub fn phys_footprint() -> Option<u64> {
+    // SAFETY: estructura de enteros; se inicializa a cero y el sistema la rellena.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    counters.cb = size;
+    // SAFETY: el pseudo-handle del proceso actual y una estructura del tamaño indicado.
+    (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0).then_some(counters.WorkingSetSize as u64)
+}
+
+/// Equivalente de los `sysctl` de macOS que consulta la app.
+pub fn sysctl_string(name: &str) -> Option<String> {
+    match name {
+        "kern.osproductversion" => Some(os_version().0),
+        "machdep.cpu.brand_string" => std::env::var("PROCESSOR_IDENTIFIER").ok(),
+        _ => None,
+    }
+}
+
+/// Equivalente de los `sysctl` numéricos de macOS que consulta la app.
+pub fn sysctl_u64(name: &str) -> Option<u64> {
+    match name {
+        "hw.memsize" => memory().map(|m| m.ullTotalPhys),
+        // Junto a `hw.pagesize` da la memoria libre; aquí la página es de 1 KiB.
+        "vm.page_free_count" => memory().map(|m| m.ullAvailPhys / 1024),
+        "hw.pagesize" => Some(1024),
+        "hw.logicalcpu" | "hw.physicalcpu" => std::thread::available_parallelism().ok().map(|n| n.get() as u64),
+        _ => None,
+    }
+}
+
+fn memory() -> Option<MEMORYSTATUSEX> {
+    // SAFETY: estructura de enteros; se inicializa a cero y el sistema la rellena.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: estructura con su tamaño en `dwLength`, como pide la función.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+/// Mientras dura, el sistema no debería suspenderse. Todavía no hace nada en Windows.
+pub struct Activity;
+
+impl Activity {
+    pub fn begin(_keep_display: bool, _reason: &str) -> Self {
+        Self
+    }
+}
+
+/// Versión del sistema para informes y su nombre corto.
+pub fn os_version() -> (String, &'static str) {
+    ("Windows".into(), "windows")
+}
+
+/// Termina el proceso ya, sin los destructores de salida de las DLL (como
+/// `_exit` en Linux: los drivers de la GPU se desmontan en ellos).
+pub fn exit_now(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: termina el proceso actual; no vuelve.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::abort()
+}
+
+/// Ejecuta `hook` al terminar el proceso con `exit`.
+pub fn at_exit(hook: fn()) {
+    use std::sync::Mutex;
+    static HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+    extern "C" fn run() {
+        let hooks = HOOKS.lock().map(|mut h| std::mem::take(&mut *h)).unwrap_or_default();
+        for hook in hooks.into_iter().rev() {
+            hook();
+        }
+    }
+    let Ok(mut hooks) = HOOKS.lock() else { return };
+    let first = hooks.is_empty();
+    hooks.push(hook);
+    if first {
+        // SAFETY: `run` es una función `extern "C"` sin argumentos, como pide `atexit`.
+        let _ = unsafe { libc::atexit(run) };
+    }
+}
+
+/// Espacio libre para este usuario en el disco de `dir`, en bytes.
+pub fn free_disk_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: ruta en UTF-16 terminada en nulo; los dos totales que no se piden van nulos.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}

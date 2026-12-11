@@ -179,8 +179,12 @@ const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
+    #[cfg(unix)]
     let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    #[cfg(windows)]
+    let Some(free) = platform::process::free_disk_space(dir) else { return Ok(()) };
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(

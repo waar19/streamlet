@@ -4,6 +4,9 @@
 //! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// En Windows, sin ventana de consola detrás de la app (la versión de depuración
+// la conserva para ver el registro).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 // Fuera de macOS el motor todavía no captura, compone ni codifica (fase 0 del
 // port a Linux): el código que sólo usaban esas partes queda sin usar.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -57,7 +60,13 @@ fn main() {
     log::info!(
         "{APP_NAME} {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
+        if cfg!(target_os = "macos") {
+            "macOS"
+        } else if cfg!(windows) {
+            "Windows"
+        } else {
+            "Linux"
+        },
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );

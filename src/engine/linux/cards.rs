@@ -94,11 +94,12 @@ pub fn preload() {
 }
 
 /// Familias preferidas de cada tipo, en orden: las de Ubuntu y GNOME primero.
-const SANS: &[&str] = &["Noto Sans", "Ubuntu Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
-const SERIF: &[&str] = &["Noto Serif", "DejaVu Serif", "Liberation Serif"];
-const MONO: &[&str] = &["Ubuntu Sans Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"];
-const ROUNDED: &[&str] = &["Ubuntu", "Nunito", "Varela Round"];
-const EMOJI: &[&str] = &["Noto Color Emoji", "Twemoji", "JoyPixels"];
+// Las de Linux primero y, al final, las que trae Windows.
+const SANS: &[&str] = &["Noto Sans", "Ubuntu Sans", "Cantarell", "DejaVu Sans", "Liberation Sans", "Segoe UI", "Arial"];
+const SERIF: &[&str] = &["Noto Serif", "DejaVu Serif", "Liberation Serif", "Cambria", "Georgia", "Times New Roman"];
+const MONO: &[&str] = &["Ubuntu Sans Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Cascadia Mono", "Consolas"];
+const ROUNDED: &[&str] = &["Ubuntu", "Nunito", "Varela Round", "Segoe UI"];
+const EMOJI: &[&str] = &["Noto Color Emoji", "Twemoji", "JoyPixels", "Segoe UI Emoji"];
 
 fn load_fonts() -> Fonts {
     let mut system = FontSystem::new();

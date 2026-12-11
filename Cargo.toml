@@ -18,7 +18,6 @@ gpui-kit = "0.10.0"
 log = "0.4.35"
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
-rustix = { version = "1", features = ["event", "fs"] }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -26,15 +25,19 @@ sha2 = "0.11"
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 
-# Linux: compositor en la GPU con wgpu (la misma versión que usa GPUI) e
+# Linux y Windows: compositor en la GPU con wgpu (la misma versión que usa GPUI) e
 # imágenes con `image` (la que usa GPUI para pintarlas).
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 image = "0.25"
 pollster = "0.4"
 smallvec = "1"
 wgpu = "30"
+
+# Unix: espacio libre del disco y espera del chat de Twitch en su socket.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "fs"] }
 
 # Frameworks de macOS: el resto de sistemas usa la capa de `crates/platform`.
 [target.'cfg(target_os = "macos")'.dependencies]

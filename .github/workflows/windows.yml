@@ -1,0 +1,67 @@
+# Compila la app para Windows y la empaqueta como ZIP portable (scripts/package-windows.ps1).
+# Con una etiqueta `streamlet-v*`, además, sube el ZIP a su release.
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [linux-port-phase0]
+    tags: ["streamlet-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: GStreamer (runtime y devel, MSVC)
+        run: choco install gstreamer gstreamer-devel pkgconfiglite --no-progress -y
+
+      - name: Localizar GStreamer
+        shell: pwsh
+        run: |
+          $pc = Get-ChildItem -Path C:\gstreamer, "C:\Program Files\gstreamer" -Recurse -Filter gstreamer-1.0.pc -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pc) { throw "No se encontró gstreamer-1.0.pc" }
+          $root = $pc.Directory.Parent.Parent.FullName
+          Write-Output "GStreamer en $root"
+          "GST_ROOT=$root" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$($pc.Directory.FullName)" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilar y empaquetar
+        shell: pwsh
+        env:
+          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+        run: ./scripts/package-windows.ps1
+
+      # Es una app de ventana (sin consola): se espera a que termine y se lee su registro.
+      - name: Comprobar que arranca
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist\*\bin\*.exe | Select-Object -First 1
+          $env:MIDULIVE_LOG_DIR = "$PWD\selftest-logs"
+          $env:MIDULIVE_CONFIG_DIR = "$PWD\selftest-config"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--selftest", "--list" -Wait -PassThru
+          Get-ChildItem selftest-logs -Recurse -File | ForEach-Object { Get-Content $_.FullName }
+          if ($p.ExitCode -ne 0) { throw "--selftest --list falló ($($p.ExitCode))" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+
+      - name: Subir a la release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" (Get-ChildItem dist\*.zip, dist\*.zip.sha256).FullName --clobber

@@ -94,7 +94,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
     #[cfg(not(target_os = "macos"))]
-    let (os_name, (os_version_string, release)) = ("Linux", platform::process::os_version());
+    let (os_name, (os_version_string, release)) = (if cfg!(windows) { "Windows" } else { "Linux" }, platform::process::os_version());
     #[cfg(target_os = "macos")]
     let os_name = "macOS";
     #[cfg(target_os = "macos")]

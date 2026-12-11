@@ -1,35 +1,40 @@
-//! Cámaras en Linux: se listan con V4L2 y se capturan con GStreamer.
+//! Cámaras en Linux y Windows: se capturan con GStreamer.
 //!
-//! - Lista: los nodos `/dev/videoN` que capturan vídeo (cada webcam UVC crea
-//!   además un nodo de metadatos, que no cuenta). El id es su nombre en
+//! - Lista en Linux: los nodos `/dev/videoN` que capturan vídeo (cada webcam
+//!   UVC crea además un nodo de metadatos, que no cuenta). El id es su nombre en
 //!   `/dev/v4l/by-id`, que no cambia al reiniciar ni al conectar otra cámara
 //!   (`/dev/videoN` sí).
-//! - Captura: `v4l2src` en el modo de la cámara que mejor encaja con el lienzo
-//!   (alto y fps), decodificado si es MJPEG y convertido a NV12 (BT.709, rango
-//!   de vídeo), el formato que usa el resto de la app.
+//! - Lista en Windows: las cámaras de Media Foundation (`mfvideosrc`), con su
+//!   ruta de dispositivo como id, que tampoco cambia.
+//! - Captura: `v4l2src` o `mfvideosrc` en el modo de la cámara que mejor encaja
+//!   con el lienzo (alto y fps), decodificado si es MJPEG y convertido a NV12
+//!   (BT.709, rango de vídeo), el formato que usa el resto de la app.
 
 use super::cv::PixelBuffer;
 use super::gst_util;
 use gstreamer as gst;
 use gstreamer::glib;
 use gstreamer::prelude::*;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Camera {
-    /// Estable: el nombre en `/dev/v4l/by-id` («usb-…-video-index0»), o «videoN» si no hay.
+    /// Estable: en Linux, el nombre en `/dev/v4l/by-id` («usb-…-video-index0»),
+    /// o «videoN» si no hay; en Windows, la ruta del dispositivo.
     pub id: String,
     /// «Webcam», «Integrated Camera»…
     pub name: String,
-    /// `/dev/video0`…
+    /// `/dev/video0`… (en Windows, la ruta del dispositivo, `\\?\usb#…`).
     pub path: PathBuf,
 }
 
 /// Las cámaras conectadas, por orden de nodo.
+#[cfg(target_os = "linux")]
 pub fn list() -> Vec<Camera> {
     let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") else { return Vec::new() };
     let mut nodes: Vec<(u32, String)> = entries
@@ -49,14 +54,43 @@ pub fn list() -> Vec<Camera> {
             Some(Camera { id, name: clean_name(&card), path })
         })
         .collect();
-    // Dos cámaras del mismo modelo: que se distingan en la lista.
+    number_duplicates(&mut cameras);
+    cameras
+}
+
+/// Las cámaras de Media Foundation, en el orden en que las da el sistema.
+#[cfg(windows)]
+pub fn list() -> Vec<Camera> {
+    if gst_util::init().is_err() {
+        return Vec::new();
+    }
+    let monitor = gst::DeviceMonitor::new();
+    let _ = monitor.add_filter(Some("Video/Source"), None);
+    let mut cameras: Vec<Camera> = monitor
+        .devices()
+        .into_iter()
+        .filter_map(|device| {
+            let props = device.properties()?;
+            // Sólo las de Media Foundation: las de DirectShow o KS repiten las mismas.
+            if props.get::<String>("device.api").ok().as_deref() != Some("mediafoundation") {
+                return None;
+            }
+            let path = props.get::<String>("device.path").ok()?;
+            Some(Camera { id: path.clone(), name: device.display_name().to_string(), path: PathBuf::from(path) })
+        })
+        .collect();
+    number_duplicates(&mut cameras);
+    cameras
+}
+
+/// Dos cámaras del mismo modelo: que se distingan en la lista.
+fn number_duplicates(cameras: &mut [Camera]) {
     for i in 1..cameras.len() {
         let same = cameras[..i].iter().filter(|c| c.name == cameras[i].name || c.name.starts_with(&format!("{} (", cameras[i].name))).count();
         if same > 0 {
             cameras[i].name = format!("{} ({})", cameras[i].name, same + 1);
         }
     }
-    cameras
 }
 
 /// La cámara con ese id (o, sin id, la primera).
@@ -69,6 +103,7 @@ pub fn find(id: &str) -> Option<Camera> {
 }
 
 /// `/dev/v4l/by-id/<id>` → `/dev/videoN`.
+#[cfg(target_os = "linux")]
 fn stable_ids() -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/dev/v4l/by-id") else { return Vec::new() };
     entries
@@ -80,12 +115,14 @@ fn stable_ids() -> Vec<(String, PathBuf)> {
 }
 
 /// «Integrated Camera: Integrated C» → «Integrated Camera» (V4L2 corta el nombre a 31 bytes).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn clean_name(card: &str) -> String {
     let name = card.split_once(": ").map_or(card, |(head, _)| head).trim();
     if name.is_empty() { "Cámara".into() } else { name.to_string() }
 }
 
 /// `struct v4l2_capability` (linux/videodev2.h).
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct Capability {
     driver: [u8; 16],
@@ -98,13 +135,18 @@ struct Capability {
 }
 
 /// `_IOR('V', 0, struct v4l2_capability)`.
+#[cfg(target_os = "linux")]
 const VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
+#[cfg(target_os = "linux")]
 const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+#[cfg(target_os = "linux")]
 const CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 
 /// El nombre del dispositivo, si captura vídeo.
+#[cfg(target_os = "linux")]
 fn query_card(path: &Path) -> Option<String> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     // Sin bloquear: una cámara ocupada por otra app no debe colgar la lista.
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -148,14 +190,11 @@ impl Mode {
 /// Los modos de la cámara (abre el dispositivo un momento).
 pub fn modes(camera: &Camera) -> Result<Vec<Mode>, String> {
     gst_util::init()?;
-    let src = gst::ElementFactory::make("v4l2src")
-        .property("device", camera.path.to_string_lossy().as_ref())
-        .build()
-        .map_err(|_| "falta el elemento v4l2src: instala gstreamer1.0-plugins-good".to_string())?;
-    src.set_state(gst::State::Ready).map_err(|_| format!("no se pudo abrir {} (¿la usa otra app?)", camera.path.display()))?;
+    let src = source(camera)?;
+    src.set_state(gst::State::Ready).map_err(|_| format!("no se pudo abrir {} (¿la usa otra app?)", camera.name))?;
     let caps = src.static_pad("src").map(|pad| pad.query_caps(None));
     let _ = src.set_state(gst::State::Null);
-    let caps = caps.ok_or("v4l2src sin salida")?;
+    let caps = caps.ok_or("la cámara no tiene salida de vídeo")?;
     let mut out = Vec::new();
     for s in caps.iter() {
         let mjpeg = match s.name().as_str() {
@@ -171,6 +210,21 @@ pub fn modes(camera: &Camera) -> Result<Vec<Mode>, String> {
         }
     }
     Ok(out)
+}
+
+/// El elemento de GStreamer que abre la cámara.
+fn source(camera: &Camera) -> Result<gst::Element, String> {
+    #[cfg(target_os = "linux")]
+    let src = gst::ElementFactory::make("v4l2src")
+        .property("device", camera.path.to_string_lossy().as_ref())
+        .build()
+        .map_err(|_| "falta el elemento v4l2src: instala gstreamer1.0-plugins-good".to_string());
+    #[cfg(windows)]
+    let src = gst::ElementFactory::make("mfvideosrc")
+        .property("device-path", camera.path.to_string_lossy().as_ref())
+        .build()
+        .map_err(|_| "falta el elemento mfvideosrc de GStreamer (plugins-bad)".to_string());
+    src
 }
 
 fn max_fraction(value: &glib::SendValue) -> Option<(i32, i32)> {
@@ -231,10 +285,7 @@ impl CameraCapture {
         let rate = if mode.fps_f64() > fps as f64 + 0.5 { gst::Fraction::new(fps as i32, 1) } else { gst::Fraction::new(mode.fps.0, mode.fps.1) };
         let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("falta el elemento {name} de GStreamer"));
 
-        let src = gst::ElementFactory::make("v4l2src")
-            .property("device", camera.path.to_string_lossy().as_ref())
-            .build()
-            .map_err(|_| "falta el elemento v4l2src: instala gstreamer1.0-plugins-good".to_string())?;
+        let src = source(camera)?;
         let wanted = gst::Caps::builder(if mode.mjpeg { "image/jpeg" } else { "video/x-raw" })
             .field("width", mode.width)
             .field("height", mode.height)
