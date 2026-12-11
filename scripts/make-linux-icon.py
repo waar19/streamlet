@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Genera el icono de Streamlet (packaging/linux/<APP_ID>.png, 1024 px): tres
-ondas blancas, un arroyo («streamlet»), sobre un círculo con degradado de coral a
-magenta. Es distinto a propósito del de Midulive (TRADEMARKS.md).
+"""Genera el icono de Streamlet (packaging/linux/<APP_ID>.png, 1024 px): una
+«S» blanca en negrita con un punto de «en directo» arriba a la derecha, sobre un
+cuadrado redondeado con degradado de coral a magenta. La forma es la de los
+iconos de macOS: un «squircle» (superelipse, esquinas de curvatura continua) de
+824 px en un lienzo de 1024, con una sombra suave debajo. Es distinto a
+propósito del de Midulive (TRADEMARKS.md).
 
+La letra es Noto Sans Bold (licencia OFL), del paquete fonts-noto-core.
 Requiere Pillow.  Uso: ./scripts/make-linux-icon.py [salida.png]
 """
 import math
+import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 SIZE = 1024
 SS = 4  # supersampling para suavizar bordes
@@ -31,14 +36,31 @@ def gradient() -> Image.Image:
     return small.resize((BIG, BIG), Image.BICUBIC).convert("RGBA")
 
 
-def wave(draw: ImageDraw.ImageDraw, y: float, x0: float, x1: float, amplitude: float, width: float, phase: float) -> None:
-    """Una onda de trazo grueso con extremos redondeados (círculos muy juntos)."""
-    steps = int((x1 - x0) / (width / 8))
-    r = width / 2
-    for i in range(steps + 1):
-        x = x0 + (x1 - x0) * i / steps
-        cy = y + amplitude * math.sin(phase + (x - x0) / (x1 - x0) * 2 * math.pi)
-        draw.ellipse((x - r, cy - r, x + r, cy + r), fill=WHITE)
+def squircle(size: int, inset: float, exponent: float = 5.0) -> Image.Image:
+    """Máscara de una superelipse |x|^n + |y|^n = 1 centrada, a `inset` px del
+    borde. Con n = 5 se parece a las esquinas continuas de los iconos de macOS."""
+    half = size / 2 - inset
+    points = []
+    for i in range(2048):
+        t = 2 * math.pi * i / 2048
+        c, s = math.cos(t), math.sin(t)
+        x = half * math.copysign(abs(c) ** (2 / exponent), c)
+        y = half * math.copysign(abs(s) ** (2 / exponent), s)
+        points.append((size / 2 + x, size / 2 + y))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).polygon(points, fill=255)
+    return mask
+
+
+def bold_font(size: int) -> ImageFont.FreeTypeFont:
+    """Noto Sans Bold, por su ruta en Ubuntu o la que dé fontconfig."""
+    path = Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf")
+    if not path.exists():
+        found = subprocess.run(["fc-match", "-f", "%{file}", "Noto Sans:bold"], capture_output=True, text=True).stdout
+        if "NotoSans" not in found:
+            sys.exit("Falta Noto Sans Bold: sudo apt install fonts-noto-core")
+        path = Path(found)
+    return ImageFont.truetype(str(path), size)
 
 
 def main() -> None:
@@ -49,20 +71,28 @@ def main() -> None:
         )
         out = Path("packaging/linux") / f"{brand['MIDULIVE_APP_ID'].strip()}.png"
 
-    # Círculo con un margen como el de los iconos de GNOME.
-    mask = Image.new("L", (BIG, BIG), 0)
-    margin = BIG * 0.06
-    ImageDraw.Draw(mask).ellipse((margin, margin, BIG - margin, BIG - margin), fill=255)
+    # Cuadrado redondeado de 824 px (100 de margen), como en la plantilla de
+    # iconos de macOS, con una sombra suave y algo desplazada hacia abajo.
+    mask = squircle(BIG, BIG * 100 / 1024)
+    shadow = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
+    shadow.putalpha(mask.point(lambda a: a * 0.35))
+    shadow = ImageChops.offset(shadow, 0, round(BIG * 0.012)).filter(ImageFilter.GaussianBlur(BIG * 0.018))
     icon = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
-    icon.paste(gradient(), (0, 0), mask)
+    icon.alpha_composite(shadow)
+    body = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
+    body.paste(gradient(), (0, 0), mask)
+    icon.alpha_composite(body)
 
-    # Tres ondas: la del centro, la más larga; desfasadas para que fluyan.
     ink = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ink)
-    width = BIG * 0.062
-    amplitude = BIG * 0.045
-    for dy, (x0, x1), phase in ((-0.17, (0.30, 0.70), 0.0), (0.0, (0.22, 0.78), 0.9), (0.17, (0.30, 0.70), 1.8)):
-        wave(draw, BIG * (0.5 + dy), BIG * x0, BIG * x1, amplitude, width, phase)
+    # La «S», centrada por su caja real (no por la línea base).
+    font = bold_font(round(BIG * 0.56))
+    left, top, right, bottom = draw.textbbox((0, 0), "S", font=font)
+    draw.text((BIG / 2 - (left + right) / 2, BIG / 2 - (top + bottom) / 2), "S", font=font, fill=WHITE)
+    # Punto de «en directo» con un halo, arriba a la derecha de la letra.
+    x, y, r = BIG * 0.70, BIG * 0.27, BIG * 0.055
+    draw.ellipse((x - r * 1.6, y - r * 1.6, x + r * 1.6, y + r * 1.6), fill=(255, 255, 255, 90))
+    draw.ellipse((x - r, y - r, x + r, y + r), fill=WHITE)
     ink.putalpha(ImageChops.multiply(ink.getchannel("A"), mask))
     icon.alpha_composite(ink)
 
