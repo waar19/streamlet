@@ -36,12 +36,33 @@ fn device_monitor() -> Option<&'static Mutex<gst::DeviceMonitor>> {
             let monitor = gst::DeviceMonitor::new();
             monitor.add_filter(Some("Audio/Source"), None);
             monitor.start().ok()?;
+            wait_until_started(&monitor);
             Some(Mutex::new(monitor))
         })
         .as_ref()
 }
 
 /// Los micrófonos conectados.
+/// Desde GStreamer 1.28 `start` arranca los proveedores en otro hilo y vuelve
+/// enseguida. Pedir la lista antes de que terminen hace que el proveedor de
+/// PipeWire ejecute su `probe` a la vez que su `start`: comparten estado, el
+/// gancho de la metadata «default» queda corrupto y el siguiente cambio de
+/// metadata (p. ej. al abrir el audio del sistema) tira el hilo de PipeWire.
+/// Cada proveedor es único por fábrica, así que se pregunta a ese.
+fn wait_until_started(monitor: &gst::DeviceMonitor) {
+    let providers: Vec<gst::DeviceProvider> =
+        monitor.providers().iter().filter_map(|name| gst::DeviceProviderFactory::by_name(name)).collect();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !providers.iter().all(|p| p.is_started()) {
+        if std::time::Instant::now() >= until {
+            let pending: Vec<_> = providers.iter().filter(|p| !p.is_started()).map(|p| p.name()).collect();
+            log::warn!("Los proveedores de dispositivos {pending:?} no terminaron de arrancar");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn microphones() -> Vec<Microphone> {
     let Some(monitor) = device_monitor() else { return Vec::new() };
     let Ok(monitor) = monitor.lock() else { return Vec::new() };
@@ -157,6 +178,58 @@ mod tests {
 
     /// Graba un segundo del micrófono predeterminado y del audio del sistema
     /// (`cargo test -p midulive-platform audio_capture -- --ignored --nocapture`).
+    /// GStreamer 1.28 arranca los proveedores en otro hilo: justo después de
+    /// `start` todavía no están listos (y pedir la lista haría un `probe` a la
+    /// vez). `device_monitor` espera a que lo estén.
+    #[test]
+    #[ignore = "necesita PipeWire"]
+    fn lists_only_after_the_providers_start() {
+        gst_util::init().unwrap();
+        let raw = gst::DeviceMonitor::new();
+        raw.add_filter(Some("Video/Source"), None);
+        raw.start().unwrap();
+        let names = raw.providers();
+        let right_after: Vec<bool> =
+            names.iter().filter_map(|n| gst::DeviceProviderFactory::by_name(n)).map(|p| p.is_started()).collect();
+        println!("proveedores {names:?}, arrancados justo después de start: {right_after:?}");
+        raw.stop();
+        let monitor = device_monitor().expect("monitor de audio").lock().unwrap();
+        for name in monitor.providers() {
+            let provider = gst::DeviceProviderFactory::by_name(&name).unwrap();
+            assert!(provider.is_started(), "{name} sin arrancar al listar");
+        }
+    }
+
+    /// Con el micrófono abierto, abrir y cerrar el audio del sistema muchas
+    /// veces mientras otro hilo lista los micrófonos (como la app al activar
+    /// «Audio del sistema»). `cargo test -p midulive-platform toggling_system_audio -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "necesita PipeWire y un micrófono"]
+    fn toggling_system_audio_with_the_mic_open() {
+        let mic = AudioCapture::microphone(None, |_| {}).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let lister = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n += microphones().len().min(1);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                n
+            })
+        };
+        for i in 0..40 {
+            let system = AudioCapture::system(|_| {}).unwrap();
+            std::thread::sleep(Duration::from_millis(150 + (i % 4) * 50));
+            // Como la app: se suelta en otro hilo.
+            std::thread::spawn(move || drop(system)).join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        println!("listados: {}", lister.join().unwrap());
+        assert!(!mic.failed());
+    }
+
     #[test]
     #[ignore = "necesita PipeWire y un micrófono"]
     fn captures_microphone_and_system_audio() {
