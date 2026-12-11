@@ -14,6 +14,7 @@ pub mod ci;
 pub mod cv;
 mod dl;
 mod gst_util;
+pub mod gpu_monitor;
 pub mod hw;
 pub mod input;
 pub mod process;

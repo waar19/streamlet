@@ -14,8 +14,9 @@ pub enum Renderer {
     /// Todavía no se ha compuesto nada.
     #[default]
     Pending,
-    /// Compone en la GPU con este dispositivo.
-    Metal { name: String, registry_id: u64 },
+    /// Compone en la GPU con este dispositivo. `pci` sólo fuera de macOS: la
+    /// dirección PCI de la GPU, para leer su uso y su temperatura.
+    Metal { name: String, registry_id: u64, pci: Option<String> },
     /// No se pudo crear el dispositivo Metal o compilar los shaders.
     Failed,
 }
@@ -49,6 +50,21 @@ pub struct GpuStats {
     pub utilization_avg: Option<f32>,
     pub thermal: Thermal,
     pub low_power_mode: bool,
+    /// Linux: la última lectura de cada GPU, en el orden de `hw::report().gpus`.
+    #[cfg(not(target_os = "macos"))]
+    pub devices: Vec<platform::gpu_monitor::Sample>,
+    /// Linux: el perfil de energía («low-power», «balanced»…), si el equipo lo tiene.
+    #[cfg(not(target_os = "macos"))]
+    pub power_profile: Option<String>,
+}
+
+impl GpuStats {
+    /// Linux: la lectura de la GPU con la que compone el compositor.
+    #[cfg(not(target_os = "macos"))]
+    pub fn compositor_device(&self) -> Option<&platform::gpu_monitor::Sample> {
+        let Renderer::Metal { pci: Some(pci), .. } = &self.renderer else { return None };
+        self.devices.iter().find(|d| &d.pci == pci)
+    }
 }
 
 /// Lee el uso de GPU una vez por segundo como mucho.
@@ -59,6 +75,10 @@ pub(crate) struct GpuSampler {
     avg: Option<f32>,
     thermal: Thermal,
     low_power_mode: bool,
+    #[cfg(not(target_os = "macos"))]
+    devices: Vec<platform::gpu_monitor::Sample>,
+    #[cfg(not(target_os = "macos"))]
+    power_profile: Option<String>,
 }
 
 impl GpuSampler {
@@ -66,16 +86,20 @@ impl GpuSampler {
         let now = Instant::now();
         if !self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900)) {
             self.last = Some(now);
-            let registry_id = match renderer {
-                Renderer::Metal { registry_id, .. } => Some(*registry_id),
-                _ => None,
-            };
-            self.utilization = device_utilization(registry_id);
+            #[cfg(target_os = "macos")]
+            {
+                let registry_id = match renderer {
+                    Renderer::Metal { registry_id, .. } => Some(*registry_id),
+                    _ => None,
+                };
+                self.utilization = device_utilization(registry_id);
+            }
+            #[cfg(not(target_os = "macos"))]
+            self.sample_linux(renderer);
             self.avg = match (self.avg, self.utilization) {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            // Fuera de macOS todavía no se leen la temperatura ni el modo de bajo consumo.
             #[cfg(target_os = "macos")]
             platform::autoreleasepool(|| {
                 let info = NSProcessInfo::processInfo();
@@ -94,7 +118,38 @@ impl GpuSampler {
             utilization_avg: self.avg,
             thermal: self.thermal,
             low_power_mode: self.low_power_mode,
+            #[cfg(not(target_os = "macos"))]
+            devices: self.devices.clone(),
+            #[cfg(not(target_os = "macos"))]
+            power_profile: self.power_profile.clone(),
         }
+    }
+
+    /// Linux: el uso es el de la GPU del compositor (una suspendida no hace
+    /// nada); la temperatura, la de la GPU más cerca de su límite, porque
+    /// cualquiera que baje su frecuencia puede retrasar la composición o la
+    /// codificación.
+    #[cfg(not(target_os = "macos"))]
+    fn sample_linux(&mut self, renderer: &Renderer) {
+        use platform::gpu_monitor::{self as monitor, Thermal as T};
+        self.devices = monitor::latest();
+        self.power_profile = monitor::power_profile();
+        self.low_power_mode = self.power_profile.as_deref().is_some_and(monitor::is_power_saving);
+        let pci = match renderer {
+            Renderer::Metal { pci, .. } => pci.as_deref(),
+            _ => None,
+        };
+        self.utilization = self
+            .devices
+            .iter()
+            .find(|d| Some(d.pci.as_str()) == pci)
+            .and_then(|d| if d.asleep { Some(0.) } else { d.utilization });
+        self.thermal = match self.devices.iter().map(|d| d.thermal).max().unwrap_or_default() {
+            T::Nominal => Thermal::Nominal,
+            T::Warm => Thermal::Fair,
+            T::Throttling => Thermal::Serious,
+            T::Critical => Thermal::Critical,
+        };
     }
 }
 
@@ -105,12 +160,6 @@ impl GpuSampler {
 #[cfg(target_os = "macos")]
 fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
     platform::iokit::accelerator_utilization(registry_id)
-}
-
-/// Fuera de macOS todavía no se lee el uso de la GPU.
-#[cfg(not(target_os = "macos"))]
-fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
-    None
 }
 
 // ---------- Diagnóstico ----------
@@ -217,6 +266,61 @@ fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding
     });
 }
 
+/// Avisos de energía de Linux: una GPU que baja su frecuencia por calor y el
+/// perfil de ahorro de energía.
+#[cfg(not(target_os = "macos"))]
+fn linux_power_findings(gpu: &GpuStats, out: &mut Vec<Finding>) {
+    use platform::gpu_monitor::Thermal as T;
+    let report = platform::hw::report();
+    let hottest = gpu.devices.iter().filter(|d| d.thermal >= T::Throttling).max_by_key(|d| d.thermal);
+    if let Some(device) = hottest {
+        let critical = device.thermal == T::Critical;
+        let name = report
+            .and_then(|r| r.gpus.iter().find(|g| g.pci == device.pci))
+            .map_or_else(|| tr("La GPU", "The GPU").to_owned(), |g| g.name.clone());
+        let temperature = device.temperature.map(|t| format!(" ({t:.0} °C)")).unwrap_or_default();
+        out.push(Finding {
+            level: if critical { Level::Bad } else { Level::Warn },
+            title: trf!("{name} se está calentando{temperature}", "{name} is heating up{temperature}"),
+            why: if critical {
+                tr(
+                    "Ha llegado a su límite de temperatura y el hardware baja mucho su frecuencia: pueden perderse frames.",
+                    "It has reached its temperature limit and the hardware lowers its clock speed a lot: frames may be dropped.",
+                )
+            } else {
+                tr(
+                    "Está en su límite de temperatura y baja su frecuencia para enfriarse: pueden perderse frames.",
+                    "It is at its temperature limit and lowers its clock speed to cool down: frames may be dropped.",
+                )
+            }
+            .into(),
+            fix: tr(
+                "Deja espacio para la ventilación (en un portátil, levántalo de la mesa), cierra apps pesadas o baja los fps o la resolución.",
+                "Leave room for ventilation (lift a laptop off the desk), close heavy apps or lower the fps or resolution.",
+            )
+            .into(),
+            action: Some(Fix::OpenVideoSettings),
+        });
+    }
+    if gpu.low_power_mode {
+        out.push(Finding {
+            level: Level::Warn,
+            title: tr("Perfil de ahorro de energía", "Power saver profile").into(),
+            why: tr(
+                "El sistema limita el rendimiento de la CPU y la GPU para gastar menos.",
+                "The system limits CPU and GPU performance to use less power.",
+            )
+            .into(),
+            fix: tr(
+                "Cambia a «Equilibrado» o «Rendimiento» en el menú del sistema (arriba a la derecha) o en Configuración → Energía.",
+                "Switch to “Balanced” or “Performance” in the system menu (top right) or in Settings → Power.",
+            )
+            .into(),
+            action: Some(Fix::OpenBatterySettings),
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Ok,
@@ -318,6 +422,9 @@ pub fn diagnose(
             action: (configured == EncoderKind::H264Software).then_some(Fix::UseHardwareEncoder),
         });
     }
+    #[cfg(not(target_os = "macos"))]
+    linux_power_findings(gpu, &mut out);
+    #[cfg(target_os = "macos")]
     if gpu.thermal >= Thermal::Serious {
         let critical = gpu.thermal == Thermal::Critical;
         out.push(Finding {
@@ -343,6 +450,7 @@ pub fn diagnose(
             action: Some(Fix::OpenVideoSettings),
         });
     }
+    #[cfg(target_os = "macos")]
     if gpu.low_power_mode {
         out.push(Finding {
             level: Level::Warn,
@@ -372,10 +480,17 @@ pub fn diagnose(
         out.push(Finding {
             level: Level::Warn,
             title: trf!("GPU casi al límite ({avg:.0} %)", "GPU almost maxed out ({avg:.0}%)"),
-            why: trf!(
-                "La GPU de todo el sistema está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
-                "The system-wide GPU is busy: compositing may not make it in time for every frame.{lagged}"
-            ),
+            why: if cfg!(target_os = "macos") {
+                trf!(
+                    "La GPU de todo el sistema está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
+                    "The system-wide GPU is busy: compositing may not make it in time for every frame.{lagged}"
+                )
+            } else {
+                trf!(
+                    "La GPU con la que compone Midulive está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
+                    "The GPU Midulive composites with is busy: compositing may not make it in time for every frame.{lagged}"
+                )
+            },
             fix: tr(
                 "Cierra apps que usen la GPU (juegos, vídeo en el navegador), quita fuentes de navegador o vídeo que no se vean, o baja los fps o la resolución.",
                 "Close apps that use the GPU (games, video in the browser), remove browser or video sources that are not visible, or lower the fps or resolution.",
@@ -400,7 +515,7 @@ mod tests {
 
     fn metal() -> GpuStats {
         GpuStats {
-            renderer: Renderer::Metal { name: "Apple M3".into(), registry_id: 1 },
+            renderer: Renderer::Metal { name: "Apple M3".into(), registry_id: 1, pci: None },
             utilization: Some(30.),
             utilization_avg: Some(30.),
             ..GpuStats::default()
@@ -457,6 +572,37 @@ mod tests {
         assert!(f[0].title.contains("GPU"));
         assert_eq!(hardware_codec(EncoderKind::HevcHardware), Some(platform::hw::Codec::Hevc));
         assert_eq!(hardware_codec(EncoderKind::H264Software), None);
+    }
+
+    /// Linux: una GPU que baja su frecuencia por calor y el perfil de ahorro
+    /// avisan; el uso y la temperatura son los de la GPU del compositor.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_calor_y_ahorro_de_energia() {
+        use platform::gpu_monitor::{Sample, Thermal as T};
+        let mut sampler = GpuSampler::default();
+        let mut gpu = metal();
+        gpu.renderer = Renderer::Metal { name: "RTX".into(), registry_id: 0, pci: Some("0000:01:00.0".into()) };
+        gpu.devices = vec![
+            Sample { pci: "0000:05:00.0".into(), temperature: Some(70.), ..Sample::default() },
+            Sample { pci: "0000:01:00.0".into(), utilization: Some(40.), temperature: Some(86.), thermal: T::Throttling, ..Sample::default() },
+        ];
+        assert_eq!(gpu.compositor_device().and_then(|d| d.temperature), Some(86.));
+        let f = diagnose(&gpu, &[], EncoderKind::H264Software, 0);
+        let heat = f.iter().find(|f| f.title.contains("86 °C")).expect("aviso de calor");
+        assert_eq!(heat.level, Level::Warn);
+        gpu.devices[1].thermal = T::Critical;
+        gpu.low_power_mode = true;
+        let f = diagnose(&gpu, &[], EncoderKind::H264Software, 0);
+        assert_eq!(f[0].level, Level::Bad, "lo más grave primero");
+        assert!(f.iter().any(|f| f.action == Some(Fix::OpenBatterySettings)));
+        // Sin calor ni ahorro, nada de esto.
+        gpu.devices[1].thermal = T::Nominal;
+        gpu.low_power_mode = false;
+        assert!(!diagnose(&gpu, &[], EncoderKind::H264Software, 0).iter().any(|f| f.action == Some(Fix::OpenBatterySettings) || f.title.contains("°C")));
+        // El muestreo real: la lista sale de este equipo y nunca falla.
+        let stats = sampler.sample(&gpu.renderer);
+        assert!(stats.utilization.is_none_or(|u| (0.0..=100.0).contains(&u)));
     }
 
     #[cfg(target_os = "macos")]

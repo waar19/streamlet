@@ -14,6 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Window
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[cfg(target_os = "macos")]
 const BATTERY_SETTINGS: &str = "x-apple.systempreferences:com.apple.Battery-Settings.extension";
 
 fn color(level: Level, _cx: &App) -> Hsla {
@@ -122,7 +123,7 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
                 .child(div().text_color(color(level, cx)).child(summary)),
         )
         .child(stages(s, configured, cx))
-        .children(detected(cx))
+        .children(detected(s, cx))
         .when(!found.is_empty(), |el| {
             el.child(v_flex().gap_2().children(
                 found.into_iter().enumerate().map(|(ix, f)| finding_card(ix, f, main, cx)),
@@ -192,16 +193,56 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             .collect()
     };
     let usage = match (s.gpu.utilization, s.gpu.utilization_avg) {
-        (Some(u), Some(avg)) => (trf!("{u:.0} % en todo el sistema", "{u:.0}% system-wide"), Some(if avg >= gpu::BUSY_PERCENT { Level::Warn } else { Level::Ok })),
+        (Some(u), Some(avg)) => (
+            if cfg!(target_os = "macos") {
+                trf!("{u:.0} % en todo el sistema", "{u:.0}% system-wide")
+            } else {
+                trf!("{u:.0} % en la GPU del compositor", "{u:.0}% on the compositor's GPU")
+            },
+            Some(if avg >= gpu::BUSY_PERCENT { Level::Warn } else { Level::Ok }),
+        ),
         _ => (tr("No disponible", "Not available").to_string(), None),
     };
     let thermal = match s.gpu.thermal {
         Thermal::Nominal => ("Normal", Level::Ok),
         Thermal::Fair => (tr("Algo elevada", "Slightly elevated"), Level::Ok),
-        Thermal::Serious => (tr("Alta: macOS reduce el rendimiento", "High: macOS reduces performance"), Level::Warn),
-        Thermal::Critical => (tr("Crítica: macOS reduce mucho el rendimiento", "Critical: macOS greatly reduces performance"), Level::Bad),
+        Thermal::Serious => (
+            crate::i18n::tr_os(
+                ["Alta: macOS reduce el rendimiento", "High: macOS reduces performance"],
+                ["Alta: una GPU baja su frecuencia", "High: a GPU lowers its clock"],
+            ),
+            Level::Warn,
+        ),
+        Thermal::Critical => (
+            crate::i18n::tr_os(
+                ["Crítica: macOS reduce mucho el rendimiento", "Critical: macOS greatly reduces performance"],
+                ["Crítica: una GPU está en su límite", "Critical: a GPU is at its limit"],
+            ),
+            Level::Bad,
+        ),
     };
     let macos = cfg!(target_os = "macos");
+    // Linux: la temperatura que se ve es la de la GPU del compositor; el nivel,
+    // el de la más caliente.
+    #[cfg(not(target_os = "macos"))]
+    let linux_rows = {
+        let temperature = match s.gpu.compositor_device().and_then(|d| d.temperature) {
+            Some(t) => format!("{t:.0} °C · {}", thermal.0),
+            None => thermal.0.to_string(),
+        };
+        let profile = s.gpu.power_profile.as_deref().map(|p| {
+            let name = match p {
+                "low-power" => tr("Ahorro de energía", "Power saver").to_string(),
+                "balanced" => tr("Equilibrado", "Balanced").to_string(),
+                "performance" => tr("Rendimiento", "Performance").to_string(),
+                other => other.to_string(),
+            };
+            row(tr("Perfil de energía", "Power profile"), name, Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }))
+        });
+        [Some(row(tr("Temperatura", "Temperature"), temperature, Some(thermal.1))), profile]
+    };
+    #[cfg(target_os = "macos")]
+    let linux_rows: [Option<Div>; 0] = [];
     v_flex()
         .text_sm()
         .child(row(tr("Composición", "Compositing"), composition, Some(composition_level)))
@@ -212,7 +253,7 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
         ))
         .children(encoder_rows)
         .child(row(tr("Uso de GPU", "GPU usage"), usage.0, usage.1))
-        // Temperatura y bajo consumo los da macOS; en Linux todavía no se leen.
+        // Temperatura y bajo consumo como los da macOS; en Linux, `linux_rows`.
         .when(macos, |el| {
             el.child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1))).child(row(
                 tr("Bajo consumo", "Low Power Mode"),
@@ -220,6 +261,7 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
                 Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
             ))
         })
+        .children(linux_rows.into_iter().flatten())
 }
 
 /// Linux: qué codificador por hardware se usaría para lo elegido en Ajustes.
@@ -239,18 +281,39 @@ fn encoder_name(kind: EncoderKind, _status: Option<&EncoderStatus>) -> String {
 
 /// Las GPUs detectadas: en macOS no hace falta (el compositor dice la suya).
 #[cfg(target_os = "macos")]
-fn detected(_cx: &App) -> Option<Div> {
+fn detected(_s: &Stats, _cx: &App) -> Option<Div> {
     None
 }
 
 /// Linux: las GPUs detectadas, con lo que codifica y decodifica cada una.
 #[cfg(not(target_os = "macos"))]
-fn detected(cx: &App) -> Option<Div> {
-    Some(detected_list(cx))
+fn detected(s: &Stats, cx: &App) -> Option<Div> {
+    Some(detected_list(s, cx))
+}
+
+/// Linux: «Uso 12 % · NVENC 0 % · 56 °C · 2010 MHz · 3,5 W», o que está en reposo.
+#[cfg(not(target_os = "macos"))]
+fn live_line(d: &::platform::gpu_monitor::Sample) -> String {
+    if d.asleep {
+        return tr("En reposo para ahorrar energía", "Asleep to save power").into();
+    }
+    let percent = |label: &str, v: Option<f32>| v.map(|v| format!("{label} {v:.0} %"));
+    [
+        percent(tr("Uso", "Usage"), d.utilization),
+        percent("NVENC", d.encoder),
+        percent("NVDEC", d.decoder),
+        d.temperature.map(|t| format!("{t:.0} °C")),
+        d.clock_mhz.map(|c| format!("{c} MHz")),
+        d.power_w.map(|w| format!("{w:.1} W")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 #[cfg(not(target_os = "macos"))]
-fn detected_list(cx: &App) -> Div {
+fn detected_list(s: &Stats, cx: &App) -> Div {
     let theme = cx.theme();
     let title = div().text_xs().text_color(theme.muted_foreground).child(tr("Hardware detectado", "Detected hardware"));
     let Some(report) = ::platform::hw::report() else {
@@ -269,6 +332,7 @@ fn detected_list(cx: &App) -> Div {
         );
         let decodes = list(g.decoders.iter().map(|c| c.label().to_string()).collect());
         let level = if g.encoders.is_empty() { Level::Warn } else { Level::Ok };
+        let live = s.gpu.devices.iter().find(|d| d.pci == g.pci).map(live_line).filter(|l| !l.is_empty());
         v_flex()
             .gap_0p5()
             .py_1p5()
@@ -286,6 +350,7 @@ fn detected_list(cx: &App) -> Div {
                         g.driver.clone()
                     })),
             )
+            .when_some(live, |el, live| el.child(div().text_xs().child(live)))
             .child(div().text_xs().child(trf!("Codifica: {encodes}", "Encodes: {encodes}")))
             .child(div().text_xs().text_color(theme.muted_foreground).child(trf!("Decodifica: {decodes}", "Decodes: {decodes}")))
             .children(g.notes.iter().map(|n| div().text_xs().text_color(palette::warn()).child(n.clone())))
@@ -335,7 +400,13 @@ fn finding_card(ix: usize, f: Finding, main: &Entity<MainView>, cx: &App) -> Div
         let main = main.clone();
         let (label, icon) = match fix {
             Fix::UseHardwareEncoder => (tr("Usar H.264 por hardware", "Use hardware H.264"), IconName::Cpu),
-            Fix::OpenBatterySettings => (tr("Abrir ajustes de batería", "Open battery settings"), IconName::ExternalLink),
+            Fix::OpenBatterySettings => (
+                crate::i18n::tr_os(
+                    ["Abrir ajustes de batería", "Open battery settings"],
+                    ["Abrir ajustes de energía", "Open power settings"],
+                ),
+                IconName::ExternalLink,
+            ),
             Fix::OpenVideoSettings => (tr("Ajustes de vídeo", "Video settings"), IconName::Settings),
         };
         Button::new(("gpu-fix", ix)).small().outline().icon(icon).label(label).on_click(move |_, window, cx| {
@@ -375,7 +446,17 @@ pub(super) fn apply(fix: Fix, main: &Entity<MainView>, window: &mut Window, cx: 
                 m.settings_changed(cx);
             });
         }
+        #[cfg(target_os = "macos")]
         Fix::OpenBatterySettings => cx.open_url(BATTERY_SETTINGS),
+        // GNOME: Configuración → Energía, donde se cambia el perfil.
+        #[cfg(not(target_os = "macos"))]
+        Fix::OpenBatterySettings => {
+            match std::process::Command::new("gnome-control-center").arg("power").spawn() {
+                // Se espera en otro hilo para que no quede un proceso zombi.
+                Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                Err(e) => log::warn!("No se pudo abrir Configuración → Energía: {e}"),
+            }
+        }
         Fix::OpenVideoSettings => {
             window.close_dialog(cx);
             // Pestañas de Ajustes: Emisión, Salida, Vídeo, Audio, Grabación.

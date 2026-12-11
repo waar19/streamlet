@@ -275,6 +275,8 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     name: String,
+    /// Dirección PCI («0000:01:00.0»), para leer su uso y temperatura.
+    pci: Option<String>,
     layout: wgpu::BindGroupLayout,
     /// Un pipeline por formato de destino: BGRA (preview), R8 (Y) y RG8 (CbCr).
     pipelines: [wgpu::RenderPipeline; 3],
@@ -369,12 +371,13 @@ impl MetalResources {
         log::info!("Compositor en la GPU: {name}");
         // La instancia tampoco se suelta (ver `prepare`).
         std::mem::forget(instance);
-        Some(Gpu::new(device, queue, name))
+        let pci = Some(info.device_pci_bus_id.clone()).filter(|p| !p.is_empty());
+        Some(Gpu::new(device, queue, name, pci))
     }
 }
 
 impl Gpu {
-    fn new(device: wgpu::Device, queue: wgpu::Queue, name: String) -> Self {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, name: String, pci: Option<String>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("midulive-layers"),
             source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
@@ -474,7 +477,7 @@ impl Gpu {
             })
             .create_view(&Default::default());
         let uniform_align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(size_of::<Uniforms>() as u64);
-        Self { device, queue, name, layout, pipelines, sampler, dummy, uniform_align }
+        Self { device, queue, name, pci, layout, pipelines, sampler, dummy, uniform_align }
     }
 
     fn pipeline(&self, plane: Plane) -> &wgpu::RenderPipeline {
@@ -811,7 +814,7 @@ impl Compositor {
     }
 
     pub fn renderer(&self) -> Renderer {
-        Renderer::Metal { name: self.gpu.name.clone(), registry_id: 0 }
+        Renderer::Metal { name: self.gpu.name.clone(), registry_id: 0, pci: self.gpu.pci.clone() }
     }
 
     pub fn set_canvas(&mut self, width: u32, height: u32) {

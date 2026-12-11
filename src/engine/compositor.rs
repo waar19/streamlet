@@ -715,7 +715,7 @@ impl Compositor {
 
     /// Dispositivo Metal con el que compone.
     pub fn renderer(&self) -> super::gpu::Renderer {
-        super::gpu::Renderer::Metal { name: self.metal.device.name().to_string(), registry_id: self.metal.device.registryID() }
+        super::gpu::Renderer::Metal { name: self.metal.device.name().to_string(), registry_id: self.metal.device.registryID(), pci: None }
     }
 
     pub fn set_canvas(&mut self, width: u32, height: u32) {
