@@ -116,8 +116,9 @@ SHLIBS=$(cd "$WORK" && dpkg-shlibdeps -O "$BIN" 2>/dev/null | sed -n 's/^shlibs:
 #   pipewire: pantalla, ventanas y micrófono; libav: AAC; ugly: x264 sin GPU
 #   libvulkan1: el compositor; xdg-desktop-portal: elegir pantalla o ventana
 #   plugins-bad: NVENC; plugins-extra: VA-API (en Ubuntu < 25.04 va en plugins-bad)
+#   pipewire-bin: pw-dump, para el audio de cada aplicación en el mezclador
 DEPENDS="$SHLIBS, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire, gstreamer1.0-libav, gstreamer1.0-plugins-ugly, libvulkan1, xdg-desktop-portal"
-RECOMMENDS="gstreamer1.0-plugins-bad, gstreamer1.0-plugins-extra"
+RECOMMENDS="gstreamer1.0-plugins-bad, gstreamer1.0-plugins-extra, pipewire-bin"
 
 install -d "$ROOT/DEBIAN"
 cat > "$ROOT/DEBIAN/control" <<EOF

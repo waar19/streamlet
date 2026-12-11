@@ -14,6 +14,7 @@ mod live_panel;
 #[cfg(not(target_os = "macos"))]
 mod linux_preview;
 mod twitch;
+mod whats_new;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;
@@ -30,6 +31,7 @@ actions!(
     midulive,
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
+        BringToFront, BringForward, SendBackward, SendToBack, FitToCanvas,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
         ToggleChatPanel, ChatZoomIn, ChatZoomOut
     ]
@@ -308,6 +310,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", NudgeRight, Some("Midulive")),
         KeyBinding::new("up", NudgeUp, Some("Midulive")),
         KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        // Orden de capas y ajuste de la fuente seleccionada. Con flechas y no con
+        // corchetes: en muchos teclados (el español, por ejemplo) «]» va con AltGr.
+        KeyBinding::new(cmd!("up"), BringForward, Some("Midulive")),
+        KeyBinding::new(cmd!("down"), SendBackward, Some("Midulive")),
+        KeyBinding::new(cmd!("shift-up"), BringToFront, Some("Midulive")),
+        KeyBinding::new(cmd!("shift-down"), SendToBack, Some("Midulive")),
+        KeyBinding::new(cmd!("f"), FitToCanvas, Some("Midulive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
         KeyBinding::new(cmd!("z"), Undo, Some("Midulive")),

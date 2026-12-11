@@ -113,18 +113,23 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
     last + interval + if pacing { PREVIEW_SLACK } else { Duration::ZERO }
 }
 
+/// Barras de los vúmetros: micro, sistema y máster (L/R) y los canales de app.
+pub const BARS: usize = 6 + 2 * crate::config::MAX_APP_CHANNELS;
+
 pub struct Meters {
     engine: Engine,
-    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
-    pub db: [f32; 6],
+    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R y cada canal de app L/R.
+    pub db: [f32; BARS],
+    /// Suena algo en cada canal de app.
+    pub app_live: [bool; crate::config::MAX_APP_CHANNELS],
     pub mic_live: bool,
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
-    held: [f32; 6],
+    held: [f32; BARS],
     /// Niveles del último repintado.
-    drawn: [f32; 6],
+    drawn: [f32; BARS],
     last: Instant,
     /// Último frame del preview (marca el ritmo mientras llegan).
     last_preview: Option<Instant>,
@@ -155,12 +160,13 @@ impl Meters {
         .detach();
         Self {
             engine,
-            db: [FLOOR_DB; 6],
+            db: [FLOOR_DB; BARS],
+            app_live: [false; crate::config::MAX_APP_CHANNELS],
             mic_live: false,
             system_live: false,
             mic_clipping: false,
-            held: [FLOOR_DB; 6],
-            drawn: [FLOOR_DB; 6],
+            held: [FLOOR_DB; BARS],
+            drawn: [FLOOR_DB; BARS],
             last: Instant::now(),
             last_preview: None,
         }
@@ -189,10 +195,19 @@ impl Meters {
         let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let raw = self.engine.levels();
-        let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
+        let mut peaks = [0f32; BARS];
+        peaks[..6].copy_from_slice(&[raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1]);
+        let mut app_live = [false; crate::config::MAX_APP_CHANNELS];
+        for (i, app) in raw.apps.iter().take(crate::config::MAX_APP_CHANNELS).enumerate() {
+            peaks[6 + 2 * i] = app.peak.0;
+            peaks[7 + 2 * i] = app.peak.1;
+            app_live[i] = app.live;
+        }
         let mut changed = self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
-            || self.mic_clipping != raw.mic_clipping;
+            || self.mic_clipping != raw.mic_clipping
+            || self.app_live != app_live;
+        self.app_live = app_live;
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
         self.mic_clipping = raw.mic_clipping;

@@ -139,6 +139,100 @@ fn client_name() -> &'static str {
     CLIENT_NAME.get().copied().unwrap_or("Midulive")
 }
 
+/// Una aplicación que reproduce audio, para capturarla aparte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppStream {
+    /// Linux: el `object.serial` del flujo de PipeWire (una app puede tener
+    /// varios: uno por pestaña o reproductor). Windows: el proceso de la app.
+    pub id: u32,
+    /// La app, para reconocerla al volver a abrirse («firefox», «chrome»…).
+    pub app: String,
+    /// Su nombre para mostrar («Firefox», «Google Chrome»…).
+    pub name: String,
+}
+
+/// Los flujos de audio que reproducen ahora las aplicaciones (salvo esta).
+/// Una app aparece en cuanto empieza a sonar.
+#[cfg(target_os = "linux")]
+pub fn app_streams() -> Vec<AppStream> {
+    let output = std::process::Command::new("pw-dump").stderr(std::process::Stdio::null()).output();
+    let json = match output {
+        Ok(out) if out.status.success() => out.stdout,
+        Ok(_) => return Vec::new(),
+        Err(e) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| log::warn!("No se pudo listar el audio de las apps (pw-dump: {e}): instala pipewire-bin"));
+            return Vec::new();
+        }
+    };
+    parse_pw_dump(&json, std::process::id())
+}
+
+/// Los flujos de salida de audio de `pw-dump` (sin los del proceso `own_pid`).
+#[cfg(target_os = "linux")]
+fn parse_pw_dump(json: &[u8], own_pid: u32) -> Vec<AppStream> {
+    let Ok(serde_json::Value::Array(objects)) = serde_json::from_slice::<serde_json::Value>(json) else { return Vec::new() };
+    let props = |object: &serde_json::Value| object.get("info")?.get("props")?.as_object().cloned();
+    // Los flujos de ALSA (Chrome, por ejemplo) no dicen su ejecutable; su cliente sí.
+    let clients: std::collections::HashMap<u64, serde_json::Map<String, serde_json::Value>> = objects
+        .iter()
+        .filter(|o| o.get("type").and_then(|t| t.as_str()) == Some("PipeWire:Interface:Client"))
+        .filter_map(|o| Some((o.get("id")?.as_u64()?, props(o)?)))
+        .collect();
+    let mut streams: Vec<AppStream> = objects
+        .iter()
+        .filter_map(|object| {
+            let props = props(object)?;
+            let client = props.get("client.id").and_then(|v| v.as_u64()).and_then(|id| clients.get(&id));
+            let value = |key: &str| props.get(key).or_else(|| client?.get(key));
+            let text = |key: &str| value(key).and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty());
+            let number = |key: &str| value(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            if props.get("media.class").and_then(|v| v.as_str()) != Some("Stream/Output/Audio") {
+                return None;
+            }
+            if number("application.process.id") == Some(u64::from(own_pid)) {
+                return None;
+            }
+            let binary = text("application.process.binary");
+            let name = match text("application.name") {
+                // «PipeWire ALSA [chrome]»: el nombre de verdad va entre corchetes.
+                Some(name) if name.starts_with("PipeWire ALSA [") && name.ends_with(']') => {
+                    capitalized(&name["PipeWire ALSA [".len()..name.len() - 1])
+                }
+                Some(name) => name,
+                None => capitalized(binary.as_deref().or(text("node.name").as_deref())?),
+            };
+            let app = binary.unwrap_or_else(|| name.clone()).to_lowercase();
+            Some(AppStream { id: u32::try_from(number("object.serial")?).ok()?, app, name })
+        })
+        .collect();
+    streams.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    streams
+}
+
+/// «chrome» → «Chrome».
+#[cfg(target_os = "linux")]
+fn capitalized(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Las aplicaciones con ventana (una vez cada una): en Windows se captura el
+/// audio por proceso, aunque todavía no esté sonando.
+#[cfg(windows)]
+pub fn app_streams() -> Vec<AppStream> {
+    let own = std::process::id();
+    let mut streams: Vec<AppStream> = Vec::new();
+    for window in super::screencast::windows() {
+        if window.pid == own || window.app.is_empty() || streams.iter().any(|s| s.app == window.app.to_lowercase()) {
+            continue;
+        }
+        streams.push(AppStream { id: window.pid, app: window.app.to_lowercase(), name: window.app.clone() });
+    }
+    streams.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    streams
+}
+
 impl AudioCapture {
     /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
     /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
@@ -191,8 +285,60 @@ impl AudioCapture {
         Self::start(src, "Audio del sistema", on_samples)
     }
 
+    /// Sólo el audio de una aplicación (ver [`app_streams`]).
+    #[cfg(target_os = "linux")]
+    pub fn app(stream: &AppStream, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        gst_util::init()?;
+        // Un flujo de salida como destino: PipeWire conecta sólo esa app a la captura.
+        let src = gst::ElementFactory::make("pipewiresrc")
+            .property("client-name", client_name())
+            .property("target-object", stream.id.to_string())
+            .build()
+            .map_err(|_| "falta el elemento pipewiresrc: instala gstreamer1.0-pipewire".to_string())?;
+        Self::start(src, &format!("Audio de {}", stream.name), on_samples)
+    }
+
+    /// Sólo el audio de una aplicación y de los procesos que abre (el
+    /// navegador reproduce en un proceso hijo): *process loopback* de WASAPI,
+    /// Windows 10 2004 o posterior.
+    #[cfg(windows)]
+    pub fn app(stream: &AppStream, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        Self::process_loopback(Some(stream.id), "include-process-tree", &format!("Audio de {}", stream.name), on_samples)
+    }
+
+    /// Todo lo que suena salvo una aplicación (y sus procesos hijos). Windows
+    /// sólo deja excluir una.
+    #[cfg(windows)]
+    pub fn system_except(pid: u32, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        Self::process_loopback(Some(pid), "exclude-process-tree", "Audio del sistema", on_samples)
+    }
+
+    #[cfg(windows)]
+    fn process_loopback(pid: Option<u32>, mode: &str, what: &str, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+        gst_util::init()?;
+        let src = gst::ElementFactory::make("wasapi2src")
+            .property("loopback", true)
+            .property("low-latency", true)
+            .build()
+            .map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
+        if src.find_property("loopback-target-pid").is_none() {
+            return Err("este GStreamer no captura el audio de una sola app (hace falta la 1.22 o posterior)".into());
+        }
+        src.set_property_from_str("loopback-mode", mode);
+        if let Some(pid) = pid {
+            src.set_property("loopback-target-pid", pid);
+        }
+        Self::start(src, what, on_samples)
+    }
+
     fn start(src: gst::Element, what: &str, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
         let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("falta el elemento {name} de GStreamer"));
+        // Estéreo ya desde la fuente: sin esto, PipeWire puede conectar sólo el
+        // canal izquierdo de una app.
+        let stereo = gst::ElementFactory::make("capsfilter")
+            .property("caps", gst::Caps::builder("audio/x-raw").field("channels", 2).build())
+            .build()
+            .map_err(|_| "falta el elemento capsfilter de GStreamer".to_string())?;
         let caps = gst::Caps::builder("audio/x-raw")
             .field("format", "F32LE")
             .field("rate", SAMPLE_RATE)
@@ -212,7 +358,7 @@ impl AudioCapture {
                 })
                 .build(),
         );
-        let chain = [src, make("audioconvert")?, make("audioresample")?, sink.upcast()];
+        let chain = [src, stereo, make("audioconvert")?, make("audioresample")?, sink.upcast()];
         let pipeline = gst::Pipeline::new();
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain).map_err(|e| format!("no se pudo montar la captura de audio: {e}"))?;
@@ -234,6 +380,40 @@ impl Drop for AudioCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn app_streams_come_from_pw_dump() {
+        let json = br#"[
+            {"id": 30, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "object.serial": 31}}},
+            {"id": 136, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 4187, "application.name": "Firefox",
+                "application.process.binary": "firefox", "application.process.id": 900}}},
+            {"id": 137, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "object.serial": "4190", "application.name": "Streamlet",
+                "application.process.id": 42}}},
+            {"id": 138, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Input/Audio", "object.serial": 4200, "application.name": "OBS"}}},
+            {"id": 139, "type": "PipeWire:Interface:Link", "info": {}},
+            {"id": 58, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "application.process.binary": "chrome", "application.process.id": 77}}},
+            {"id": 140, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 4345, "client.id": 58,
+                "application.name": "PipeWire ALSA [chrome]", "node.name": "alsa_playback.chrome"}}}
+        ]"#;
+        let streams = parse_pw_dump(json, 42);
+        assert_eq!(
+            streams,
+            [
+                AppStream { id: 4345, app: "chrome".into(), name: "Chrome".into() },
+                AppStream { id: 4187, app: "firefox".into(), name: "Firefox".into() },
+            ]
+        );
     }
 }
 

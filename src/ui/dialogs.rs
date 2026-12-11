@@ -710,7 +710,8 @@ impl SourceEditor {
                 .ok();
             })
         });
-        let windows_task = (cfg!(target_os = "macos") && matches!(source.kind, SourceKind::Window { .. })).then(|| {
+        // macOS y Windows dejan listar las ventanas; Linux (Wayland) no.
+        let windows_task = (cfg!(any(target_os = "macos", windows)) && matches!(source.kind, SourceKind::Window { .. })).then(|| {
             let load = cx.background_spawn(async { devices::list_shareable().windows });
             cx.spawn(async move |this, cx| {
                 let windows = load.await;
@@ -1558,14 +1559,14 @@ impl SourceEditor {
         )
     }
 
-    /// Ventana capturada. En macOS, un desplegable con las ventanas abiertas. En
-    /// Linux las apps no pueden listarlas: el botón vuelve a abrir el diálogo del
-    /// sistema, que deja elegir otra ventana o aplicación.
+    /// Ventana capturada. En macOS y Windows, un desplegable con las ventanas
+    /// abiertas. En Linux las apps no pueden listarlas: el botón vuelve a abrir
+    /// el diálogo del sistema, que deja elegir otra ventana o aplicación.
     fn window_row(&self, window_id: u32, title: &str, cx: &Context<Self>) -> Div {
         let app: &App = cx;
         let muted = app.theme().muted_foreground;
         let editor = cx.entity().downgrade();
-        if !cfg!(target_os = "macos") {
+        if cfg!(target_os = "linux") {
             let button = Button::new("window-choose")
                 .outline()
                 .small()

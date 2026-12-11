@@ -203,18 +203,33 @@ fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding
             level: Level::Warn,
             title: trf!("Ninguna GPU codifica {} por hardware", "No GPU encodes {} in hardware", codec.label()),
             why: if notes.is_empty() {
-                trf!(
-                    "Ni NVENC ni VA-API ofrecen {} en este equipo: se codificaría en la CPU.",
-                    "Neither NVENC nor VA-API offer {} on this computer: it would be encoded on the CPU.",
-                    codec.label()
-                )
+                if cfg!(windows) {
+                    trf!(
+                        "Ninguna tarjeta gráfica ofrece {} por hardware (NVENC, AMF, Quick Sync ni Media Foundation): se codificaría en la CPU.",
+                        "No graphics card offers {} in hardware (NVENC, AMF, Quick Sync or Media Foundation): it would be encoded on the CPU.",
+                        codec.label()
+                    )
+                } else {
+                    trf!(
+                        "Ni NVENC ni VA-API ofrecen {} en este equipo: se codificaría en la CPU.",
+                        "Neither NVENC nor VA-API offer {} on this computer: it would be encoded on the CPU.",
+                        codec.label()
+                    )
+                }
             } else {
                 notes.join(". ")
             },
-            fix: tr(
-                "Instala el driver de tu GPU (NVIDIA: el driver propietario con libnvidia-encode; AMD e Intel: su driver VA-API) o elige otro codificador.",
-                "Install your GPU's driver (NVIDIA: the proprietary driver with libnvidia-encode; AMD and Intel: their VA-API driver) or choose another encoder.",
-            )
+            fix: if cfg!(windows) {
+                tr(
+                    "Actualiza el driver de tu tarjeta gráfica desde la web de NVIDIA, AMD o Intel, o elige otro codificador.",
+                    "Update your graphics card's driver from NVIDIA's, AMD's or Intel's website, or choose another encoder.",
+                )
+            } else {
+                tr(
+                    "Instala el driver de tu GPU (NVIDIA: el driver propietario con libnvidia-encode; AMD e Intel: su driver VA-API) o elige otro codificador.",
+                    "Install your GPU's driver (NVIDIA: the proprietary driver with libnvidia-encode; AMD and Intel: their VA-API driver) or choose another encoder.",
+                )
+            }
             .into(),
             action: None,
         });
@@ -229,6 +244,9 @@ fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding
     let backend = match encoder.api {
         platform::hw::Api::Nvenc => Backend::Nvenc,
         platform::hw::Api::VaApi => Backend::VaApi,
+        platform::hw::Api::Amf => Backend::Amf,
+        platform::hw::Api::Qsv => Backend::Qsv,
+        platform::hw::Api::MediaFoundation => Backend::MediaFoundation,
     };
     if ve::installed(backend, ve_codec) {
         return;

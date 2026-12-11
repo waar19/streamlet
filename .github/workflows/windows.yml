@@ -37,6 +37,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Las pruebas del código de plataforma (contadores de GPU, codificadores…)
+      # en un Windows de verdad. Con PATH a las DLL de GStreamer.
+      - name: Pruebas de la plataforma
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:GST_ROOT\bin;$env:PATH"
+          cargo test -p midulive-platform
+
       - name: Compilar y empaquetar
         shell: pwsh
         env:

@@ -334,6 +334,40 @@ fn variable_height_dialogs_are_not_rebuilt_by_preview_frames(cx: &mut TestAppCon
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+/// Un canal del mezclador por aplicación: con su fila, su vúmetro y su
+/// volumen; sin repetir apps ni pasar del máximo.
+#[gpui_kit::test]
+fn apps_get_their_own_mixer_channels(cx: &mut TestAppContext) {
+    use crate::config::MAX_APP_CHANNELS;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| {
+        m.add_app_audio("firefox".into(), "Firefox".into(), cx);
+        m.add_app_audio("firefox".into(), "Firefox".into(), cx);
+    });
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let (id, sliders) = main.read_with(cx, |m, _| (m.config.audio.apps[0].id, m.app_sliders.len()));
+    assert_eq!(main.read_with(cx, |m, _| m.config.audio.apps.len()), 1, "la misma app una sola vez");
+    assert_eq!(sliders, 1);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("mixer-app-0").is_some(), "fila del canal");
+    let slots = shell.read_with(&mut vcx, |shell, _| shell.meter_slots());
+    assert!(slots[6].is_some() && slots[7].is_some(), "vúmetro L/R del canal");
+    // Silenciar y quitar.
+    main.update(&mut vcx, |m, cx| m.toggle_app_muted(id, cx));
+    assert!(main.read_with(&mut vcx, |m, _| m.config.audio.apps[0].muted));
+    for (ix, app) in ["chrome", "spotify", "discord", "obs"].into_iter().enumerate() {
+        main.update(&mut vcx, |m, cx| m.add_app_audio(app.into(), format!("App {ix}"), cx));
+    }
+    assert_eq!(main.read_with(&mut vcx, |m, _| m.config.audio.apps.len()), MAX_APP_CHANNELS, "como mucho {MAX_APP_CHANNELS}");
+    main.update(&mut vcx, |m, cx| m.remove_app_audio(id, cx));
+    let (apps, sliders) = main.read_with(&mut vcx, |m, _| (m.config.audio.apps.clone(), m.app_sliders.len()));
+    assert_eq!(apps.len(), MAX_APP_CHANNELS - 1);
+    assert!(apps.iter().all(|a| a.id != id));
+    assert_eq!(sliders, MAX_APP_CHANNELS - 1, "un deslizador por canal");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
 /// El nivel de los vúmetros se pinta encima de sus pistas: el panel anota dónde
 /// quedan (micro, sistema y máster; L y R) y siguen ahí aunque el panel se
 /// reutilice de la caché.
@@ -342,7 +376,9 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, test_config());
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     let slots = shell.read_with(cx, |shell, _| shell.meter_slots());
-    let tracks: Vec<_> = slots.iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    // Micro, sistema y máster; sin canales de app, sus barras quedan sin anotar.
+    let tracks: Vec<_> = slots[..6].iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    assert!(slots[6..].iter().all(Option::is_none));
     for track in &tracks {
         assert_eq!(f32::from(track.size.height), 4., "{track:?}");
         assert!(f32::from(track.size.width) > 100., "{track:?}");
@@ -357,7 +393,7 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let meters = shell.read_with(cx, |shell, _| shell.dock_meters());
     let before = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
     meters.update(cx, |m, cx| {
-        m.db = [-6., -3., -30., -12., 0., -60.];
+        m.db[..6].copy_from_slice(&[-6., -3., -30., -12., 0., -60.]);
         cx.notify();
     });
     cx.update_window(handle, |_, window, cx| {

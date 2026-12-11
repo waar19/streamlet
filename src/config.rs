@@ -573,6 +573,31 @@ pub struct AudioSettings {
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Aplicaciones con canal propio en el mezclador (el navegador, un
+    /// juego…). Su audio deja de oírse en «Audio del sistema».
+    pub apps: Vec<AppAudio>,
+}
+
+/// Como mucho, tantas aplicaciones con canal propio.
+pub const MAX_APP_CHANNELS: usize = 4;
+
+/// Un canal del mezclador con el audio de una sola aplicación.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppAudio {
+    pub id: u64,
+    /// La app, como la reconoce el sistema («firefox», «chrome»…).
+    pub app: String,
+    /// Nombre para mostrar («Firefox»).
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for AppAudio {
+    fn default() -> Self {
+        Self { id: 0, app: String::new(), name: String::new(), volume: 1.0, muted: false }
+    }
 }
 
 impl Default for AudioSettings {
@@ -588,6 +613,7 @@ impl Default for AudioSettings {
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            apps: Vec::new(),
         }
     }
 }
@@ -1607,6 +1633,19 @@ impl Source {
     }
 }
 
+/// Cómo mover una fuente en el orden de capas de su escena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrange {
+    /// Delante de todas.
+    ToFront,
+    /// Una capa hacia delante.
+    Forward,
+    /// Una capa hacia atrás.
+    Backward,
+    /// Detrás de todas.
+    ToBack,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: u64,
@@ -1631,6 +1670,33 @@ impl Scene {
         let source = self.sources.remove(from);
         self.sources.insert(to, source);
         true
+    }
+
+    /// Sube o baja la fuente `id` en el orden de capas. Devuelve si se ha movido.
+    pub fn arrange(&mut self, id: u64, how: Arrange) -> bool {
+        let Some(from) = self.sources.iter().position(|s| s.id == id) else { return false };
+        let last = self.sources.len() - 1;
+        let to = match how {
+            Arrange::ToFront => last,
+            Arrange::Forward => (from + 1).min(last),
+            Arrange::Backward => from.saturating_sub(1),
+            Arrange::ToBack => 0,
+        };
+        if to == from {
+            return false;
+        }
+        let source = self.sources.remove(from);
+        self.sources.insert(to, source);
+        true
+    }
+
+    /// Si la fuente `id` puede moverse así (no está ya delante o detrás del todo).
+    pub fn can_arrange(&self, id: u64, how: Arrange) -> bool {
+        let Some(ix) = self.sources.iter().position(|s| s.id == id) else { return false };
+        match how {
+            Arrange::ToFront | Arrange::Forward => ix + 1 < self.sources.len(),
+            Arrange::Backward | Arrange::ToBack => ix > 0,
+        }
     }
 
     /// La escena tal como se ve en `canvas` (ver [`Source::view`]).
@@ -1755,6 +1821,11 @@ pub struct UiSettings {
     /// Tamaño de toda la interfaz (botones, iconos, textos): 1 es el normal y
     /// 1,25 la agranda un 25 % (Ajustes → General). 0: el normal.
     pub zoom: f32,
+    /// Última versión cuyas novedades se mostraron. Falta en las configuraciones
+    /// de antes de existir las novedades (se leen como ""), así que al actualizar
+    /// desde ellas se enseñan; una instalación nueva empieza con la versión actual.
+    #[serde(default)]
+    pub seen_version: String,
 }
 
 impl UiSettings {
@@ -1789,7 +1860,7 @@ impl Default for Config {
                 .collect(),
             scenes: vec![scene],
             active_scene,
-            ui: UiSettings::default(),
+            ui: UiSettings { seen_version: env!("CARGO_PKG_VERSION").into(), ..UiSettings::default() },
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
@@ -1930,6 +2001,14 @@ impl Config {
         }
         self.audio.mic_volume = finite_clamp(self.audio.mic_volume, 1.0, 0.0, 2.0);
         self.audio.system_volume = finite_clamp(self.audio.system_volume, 1.0, 0.0, 2.0);
+        self.audio.apps.retain(|a| !a.app.is_empty());
+        self.audio.apps.truncate(MAX_APP_CHANNELS);
+        for app in &mut self.audio.apps {
+            app.volume = finite_clamp(app.volume, 1.0, 0.0, 2.0);
+            if app.id == 0 {
+                app.id = new_id();
+            }
+        }
         self.ui.dock_height = if self.ui.dock_height.is_finite() && self.ui.dock_height > 0.0 {
             self.ui.dock_height.clamp(100.0, 2000.0)
         } else {
@@ -2365,6 +2444,29 @@ mod tests {
         source.set_crop(Crop { left: 10.6, top: -3.0, ..Crop::default() }, None);
         assert_eq!(source.rect(), rect);
         assert_eq!(source.crop, Crop { left: 11.0, ..Crop::default() });
+    }
+
+    #[test]
+    fn sources_are_arranged_in_layers() {
+        let mut scene = Scene::new("s");
+        for name in ["a", "b", "c", "d"] {
+            scene.sources.push(Source::new(name, SourceKind::Color { rgb: 0 }, (1920, 1080)));
+        }
+        let id = |scene: &Scene, name: &str| scene.sources.iter().find(|s| s.name == name).unwrap().id;
+        let order = |scene: &Scene| scene.sources.iter().map(|s| s.name.as_str()).collect::<String>();
+        let b = id(&scene, "b");
+        assert!(scene.arrange(b, Arrange::Forward));
+        assert_eq!(order(&scene), "acbd");
+        assert!(scene.arrange(b, Arrange::ToFront));
+        assert_eq!(order(&scene), "acdb");
+        assert!(!scene.arrange(b, Arrange::Forward), "ya está delante");
+        assert!(!scene.can_arrange(b, Arrange::ToFront));
+        assert!(scene.arrange(b, Arrange::Backward));
+        assert_eq!(order(&scene), "acbd");
+        assert!(scene.arrange(b, Arrange::ToBack));
+        assert_eq!(order(&scene), "bacd");
+        assert!(!scene.can_arrange(b, Arrange::Backward));
+        assert!(scene.can_arrange(b, Arrange::Forward));
     }
 
     #[test]

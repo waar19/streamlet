@@ -203,7 +203,35 @@ impl Render for SettingsNav {
                     .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
             }))
             .child(div().flex_1())
-            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!(app_name!(), " ", env!("CARGO_PKG_VERSION"))))
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .items_start()
+                    // Sin barra de menús en Linux y Windows, «Acerca de» se abre desde aquí.
+                    .child(
+                        Button::new("settings-whats-new")
+                            .ghost()
+                            .xsmall()
+                            .icon(AppIcon::Sparkles.icon())
+                            .label(tr("Novedades", "What's new"))
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                                super::whats_new::open(None, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("settings-about")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Info)
+                            .label(tr(concat!("Acerca de ", app_name!()), concat!("About ", app_name!())))
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                                super::about::open(window, cx);
+                            }),
+                    )
+                    .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!(app_name!(), " ", env!("CARGO_PKG_VERSION")))),
+            )
     }
 }
 

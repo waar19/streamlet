@@ -25,6 +25,12 @@ pub enum Codec {
 pub enum Backend {
     Nvenc,
     VaApi,
+    /// AMD en Windows.
+    Amf,
+    /// Intel Quick Sync en Windows.
+    Qsv,
+    /// El codificador de Windows: usa el chip de vídeo de la GPU que haya.
+    MediaFoundation,
     X264,
 }
 
@@ -37,6 +43,9 @@ impl Backend {
         match self {
             Backend::Nvenc => "NVENC",
             Backend::VaApi => "VA-API",
+            Backend::Amf => "AMD AMF",
+            Backend::Qsv => "Intel Quick Sync",
+            Backend::MediaFoundation => "Media Foundation",
             Backend::X264 => "x264",
         }
     }
@@ -47,6 +56,12 @@ impl Backend {
             (Backend::Nvenc, Codec::Hevc) => Some("nvh265enc"),
             (Backend::VaApi, Codec::H264) => Some("vah264enc"),
             (Backend::VaApi, Codec::Hevc) => Some("vah265enc"),
+            (Backend::Amf, Codec::H264) => Some("amfh264enc"),
+            (Backend::Amf, Codec::Hevc) => Some("amfh265enc"),
+            (Backend::Qsv, Codec::H264) => Some("qsvh264enc"),
+            (Backend::Qsv, Codec::Hevc) => Some("qsvh265enc"),
+            (Backend::MediaFoundation, Codec::H264) => Some("mfh264enc"),
+            (Backend::MediaFoundation, Codec::Hevc) => Some("mfh265enc"),
             (Backend::X264, Codec::H264) => Some("x264enc"),
             (Backend::X264, Codec::Hevc) => None,
         }
@@ -83,8 +98,14 @@ pub type OnPacket = Box<dyn Fn(Packet<'_>) + Send + Sync>;
 
 /// Los backends para un códec, por preferencia.
 pub fn candidates(codec: Codec, prefer_hardware: bool) -> Vec<Backend> {
-    let order: &[Backend] =
-        if prefer_hardware { &[Backend::Nvenc, Backend::VaApi, Backend::X264] } else { &[Backend::X264] };
+    // Media Foundation al final: sirve con cualquier GPU, pero con menos control
+    // que la API de su fabricante.
+    let hardware: &[Backend] = if cfg!(windows) {
+        &[Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::MediaFoundation, Backend::X264]
+    } else {
+        &[Backend::Nvenc, Backend::VaApi, Backend::X264]
+    };
+    let order: &[Backend] = if prefer_hardware { hardware } else { &[Backend::X264] };
     order.iter().copied().filter(|b| b.element(codec).is_some()).collect()
 }
 
@@ -340,8 +361,52 @@ fn configure(e: &gst::Element, backend: Backend, s: &Settings) {
             e.set_property_from_str(name, value);
         }
     };
+    // Un número, sea cual sea el tipo entero de la propiedad en esta versión.
+    let set_num = |name: &str, value: u32| {
+        let Some(spec) = e.find_property(name) else { return };
+        let ty = spec.value_type();
+        if ty == u32::static_type() {
+            e.set_property(name, value);
+        } else if ty == i32::static_type() {
+            e.set_property(name, value as i32);
+        } else if ty == u64::static_type() {
+            e.set_property(name, u64::from(value));
+        } else if ty == i64::static_type() {
+            e.set_property(name, i64::from(value));
+        }
+    };
+    let set_bool = |name: &str, value: bool| {
+        if e.find_property(name).is_some_and(|p| p.value_type() == bool::static_type()) {
+            e.set_property(name, value);
+        }
+    };
     let gop = s.keyframe_interval.max(1);
     match backend {
+        Backend::Amf => {
+            set_num("bitrate", s.bitrate_kbps);
+            set_num("max-bitrate", s.bitrate_kbps);
+            set_num("gop-size", gop);
+            set_num("b-frames", 0);
+            set_str("rate-control", if s.cbr { "cbr" } else { "vbr" });
+            set_str("usage", if s.real_time { "low-latency" } else { "transcoding" });
+            set_str("preset", if s.real_time { "speed" } else { "balanced" });
+        }
+        Backend::Qsv => {
+            set_num("bitrate", s.bitrate_kbps);
+            set_num("max-bitrate", s.bitrate_kbps);
+            set_num("gop-size", gop);
+            set_num("b-frames", 0);
+            set_str("rate-control", if s.cbr { "cbr" } else { "vbr" });
+            // 1 = máxima calidad … 7 = máxima velocidad.
+            set_num("target-usage", if s.real_time { 6 } else { 4 });
+        }
+        Backend::MediaFoundation => {
+            set_num("bitrate", s.bitrate_kbps);
+            set_num("gop-size", gop);
+            set_num("bframes", 0);
+            set_str("rc-mode", if s.cbr { "cbr" } else { "uvbr" });
+            set_bool("low-latency", s.real_time);
+        }
         Backend::X264 => {
             e.set_property("bitrate", s.bitrate_kbps);
             e.set_property("key-int-max", gop);

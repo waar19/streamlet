@@ -15,12 +15,12 @@ use super::twitch::Twitch;
 use super::youtube::YouTube;
 use super::{CopyItem, PasteItem, Redo, Undo};
 use super::{
-    AppIcon, DeleteSelected, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenSettings, ShowAbout, ToggleRecord,
+    AppIcon, BringForward, BringToFront, DeleteSelected, FitToCanvas, SendBackward, SendToBack, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenSettings, ShowAbout, ToggleRecord,
     ToggleStream, ToggleChatPanel, ChatZoomIn, ChatZoomOut, format_bytes, format_clock, steady,
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
+    AppAudio, Arrange, Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
     Rect, Scene, Source,
     FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
@@ -155,10 +155,12 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    /// Volumen de cada canal de app del mezclador (ver `sync_app_sliders`).
+    pub(crate) app_sliders: HashMap<u64, (Entity<SliderState>, Subscription)>,
     history: History,
     /// Pantallas conectadas en la última comprobación (`sync_displays`).
     displays_seen: Vec<u32>,
-    clipboard: Option<Clip>,
+    pub(crate) clipboard: Option<Clip>,
     /// Panel con el que se interactuó por última vez: decide qué copia ⌘C.
     target: EditTarget,
     /// Cuentas atrás de todas las escenas y si se ven ahora mismo.
@@ -287,6 +289,7 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            app_sliders: HashMap::new(),
             history,
             displays_seen: Vec::new(),
             clipboard: None,
@@ -311,6 +314,7 @@ impl MainView {
         };
         this.engine.set_preview_canvases(this.shown_canvases());
         this.apply_mouse_buttons(cx);
+        this.sync_app_sliders(cx);
         this
     }
 
@@ -764,7 +768,7 @@ impl MainView {
     }
 
     /// Clic en una fila de fuente: la selecciona y hace que ⌘C copie fuentes.
-    fn focus_source(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn focus_source(&mut self, id: u64, cx: &mut Context<Self>) {
         self.target = EditTarget::Sources;
         self.selected = Some(id);
         cx.notify();
@@ -774,6 +778,58 @@ impl MainView {
         self.engine.apply_audio(&self.config.audio);
         self.dirty = true;
         cx.notify();
+    }
+
+    /// Añade un canal del mezclador con el audio de la app `app`.
+    pub fn add_app_audio(&mut self, app: String, name: String, cx: &mut Context<Self>) {
+        let apps = &mut self.config.audio.apps;
+        if apps.len() >= crate::config::MAX_APP_CHANNELS || apps.iter().any(|a| a.app == app) {
+            return;
+        }
+        apps.push(AppAudio { id: crate::config::new_id(), app, name, ..AppAudio::default() });
+        self.sync_app_sliders(cx);
+        self.audio_changed(cx);
+    }
+
+    pub fn remove_app_audio(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.config.audio.apps.retain(|a| a.id != id);
+        self.sync_app_sliders(cx);
+        self.audio_changed(cx);
+    }
+
+    pub fn toggle_app_muted(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(app) = self.config.audio.apps.iter_mut().find(|a| a.id == id) {
+            app.muted = !app.muted;
+            self.audio_changed(cx);
+        }
+    }
+
+    /// Un deslizador de volumen por canal de app, ni más ni menos.
+    fn sync_app_sliders(&mut self, cx: &mut Context<Self>) {
+        let apps = self.config.audio.apps.clone();
+        self.app_sliders.retain(|id, _| apps.iter().any(|a| a.id == *id));
+        for app in apps {
+            if self.app_sliders.contains_key(&app.id) {
+                continue;
+            }
+            let id = app.id;
+            let slider = cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(app.volume));
+            let sub = cx.subscribe(&slider, move |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let (volume, done) = match ev {
+                    SliderEvent::Change(v) => (v.start(), false),
+                    SliderEvent::Release(v) => (v.start(), true),
+                };
+                if let Some(app) = this.config.audio.apps.iter_mut().find(|a| a.id == id) {
+                    app.volume = volume;
+                }
+                if done {
+                    this.audio_changed(cx);
+                } else {
+                    this.audio_volume_dragging(cx);
+                }
+            });
+            self.app_sliders.insert(id, (slider, sub));
+        }
     }
 
     fn audio_volume_dragging(&mut self, cx: &mut Context<Self>) {
@@ -1103,16 +1159,56 @@ impl MainView {
         }
     }
 
-    fn reorder_selected(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let Some(id) = self.selected else { return };
-        let sources = &mut self.config.active_scene_mut().sources;
-        let Some(ix) = sources.iter().position(|s| s.id == id) else { return };
-        let target = ix as i32 + delta;
-        if target < 0 || target >= sources.len() as i32 {
+    /// Sube o baja la fuente `id` en el orden de capas (y la selecciona).
+    pub fn arrange_source(&mut self, id: u64, how: Arrange, cx: &mut Context<Self>) {
+        self.focus_source(id, cx);
+        if self.config.active_scene_mut().arrange(id, how) {
+            self.scene_changed(cx);
+        }
+    }
+
+    fn arrange_selected(&mut self, how: Arrange, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected {
+            self.arrange_source(id, how, cx);
+        }
+    }
+
+    /// Muestra u oculta la fuente en un lienzo concreto, se esté editando o no.
+    pub fn set_visible_on(&mut self, id: u64, canvas: Canvas, visible: bool, cx: &mut Context<Self>) {
+        let Some(source) = self.source_mut(id) else { return };
+        let mut layout = source.layout(canvas);
+        if layout.visible == visible {
             return;
         }
-        sources.swap(ix, target as usize);
+        layout.visible = visible;
+        source.set_layout(canvas, layout);
         self.scene_changed(cx);
+    }
+
+    /// Lo que el menú de una fuente necesita saber de ella.
+    fn source_menu_info(&self, id: u64) -> Option<SourceMenuInfo> {
+        let scene = self.config.active_scene();
+        let source = scene.sources.iter().find(|s| s.id == id)?;
+        let arrange = [Arrange::ToFront, Arrange::Forward, Arrange::Backward, Arrange::ToBack].map(|how| scene.can_arrange(id, how));
+        Some(SourceMenuInfo {
+            can_paste: matches!(self.clipboard, Some(Clip::Source(_))),
+            arrange,
+            visible: Canvas::ALL.map(|c| source.layout(c).visible),
+            vertical: self.config.vertical.enabled,
+            editing: self.editing_canvas(),
+        })
+    }
+
+    /// Clic derecho en el preview: selecciona la fuente que hay debajo (o
+    /// ninguna), sin empezar a arrastrar.
+    fn select_at(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
+        self.target = EditTarget::Sources;
+        let canvas = self.editing_canvas();
+        self.selected = self.config.active_scene().sources.iter().rev().find_map(|source| {
+            let l = source.layout(canvas);
+            (l.visible && pos.0 >= l.x && pos.0 <= l.x + l.w && pos.1 >= l.y && pos.1 <= l.y + l.h).then_some(source.id)
+        });
+        cx.notify();
     }
 
     fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
@@ -1129,14 +1225,24 @@ impl MainView {
         }
     }
 
-    /// Ajusta la fuente al lienzo respetando su proporción nativa.
+    /// Ajusta la fuente al lienzo respetando su proporción nativa: entera, con
+    /// franjas si su forma no es la del lienzo.
     pub fn fit_to_canvas(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.scale_to_canvas(id, false, cx);
+    }
+
+    /// Rellena el lienzo con la fuente sin deformarla: lo que sobra queda fuera.
+    pub fn fill_canvas(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.scale_to_canvas(id, true, cx);
+    }
+
+    fn scale_to_canvas(&mut self, id: u64, cover: bool, cx: &mut Context<Self>) {
         let (cw, ch) = (self.canvas().0 as f32, self.canvas().1 as f32);
         let native = self.engine.native_size(id);
         let fitted = self.edit_source(id, |source| {
             // Con recorte se ajusta la parte visible, no la imagen completa.
             let (nw, nh) = native.map(|n| source.crop.visible(n)).unwrap_or((source.w.max(1.), source.h.max(1.)));
-            let scale = (cw / nw).min(ch / nh);
+            let scale = if cover { (cw / nw).max(ch / nh) } else { (cw / nw).min(ch / nh) };
             source.w = (nw * scale).round();
             source.h = (nh * scale).round();
             source.x = ((cw - source.w) / 2.).round();
@@ -1600,6 +1706,21 @@ impl Shell {
         })
         .detach();
 
+        // Novedades, la primera vez que arranca una versión nueva.
+        let seen = main.read(cx).config.ui.seen_version.clone();
+        if super::whats_new::pending(&seen) {
+            main.update(cx, |m, _| {
+                m.config.ui.seen_version = env!("CARGO_PKG_VERSION").into();
+                m.dirty = true;
+            });
+            window.defer(cx, move |window, cx| super::whats_new::open(Some(&seen), window, cx));
+        } else if seen != env!("CARGO_PKG_VERSION") {
+            main.update(cx, |m, _| {
+                m.config.ui.seen_version = env!("CARGO_PKG_VERSION").into();
+                m.dirty = true;
+            });
+        }
+
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             shell.update(cx, |s, cx| s.request_close(window, cx)).ok();
@@ -1782,7 +1903,7 @@ impl Shell {
 
     /// Dónde se pintan las barras de los vúmetros.
     #[cfg(test)]
-    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6] {
+    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS] {
         *self.meter_slots.borrow()
     }
 
@@ -1842,6 +1963,15 @@ impl Render for Shell {
             .on_action(on(main, |m, _: &ToggleStream, window, cx| m.toggle_stream(window, cx)))
             .on_action(on(main, |m, _: &ToggleRecord, window, cx| m.toggle_record(window, cx)))
             .on_action(on(main, |m, _: &DeleteSelected, _, cx| m.delete_selected(cx)))
+            .on_action(on(main, |m, _: &BringToFront, _, cx| m.arrange_selected(Arrange::ToFront, cx)))
+            .on_action(on(main, |m, _: &BringForward, _, cx| m.arrange_selected(Arrange::Forward, cx)))
+            .on_action(on(main, |m, _: &SendBackward, _, cx| m.arrange_selected(Arrange::Backward, cx)))
+            .on_action(on(main, |m, _: &SendToBack, _, cx| m.arrange_selected(Arrange::ToBack, cx)))
+            .on_action(on(main, |m, _: &FitToCanvas, _, cx| {
+                if let Some(id) = m.selected {
+                    m.fit_to_canvas(id, cx);
+                }
+            }))
             .on_action(on(main, |m, _: &Undo, _, cx| m.undo(cx)))
             .on_action(on(main, |m, _: &Redo, _, cx| m.redo(cx)))
             .on_action(on(main, |m, _: &CopyItem, window, cx| m.copy_selection(window, cx)))
@@ -1897,15 +2027,21 @@ impl Render for Shell {
                         let slots = self.meter_slots.clone();
                         let db = self.meters.read(cx).db;
                         let audio = &main.read(cx).config.audio;
-                        let active = [
+                        let mut active = [false; 3 + crate::config::MAX_APP_CHANNELS];
+                        active[..3].copy_from_slice(&[
                             audio.mic_enabled && !audio.mic_muted,
                             audio.system_enabled && !audio.system_muted,
                             true,
-                        ];
+                        ]);
+                        for (i, app) in audio.apps.iter().take(crate::config::MAX_APP_CHANNELS).enumerate() {
+                            active[3 + i] = !app.muted;
+                        }
+                        // Las barras de los canales de app que ya no están no se pintan.
+                        let bars = 6 + 2 * audio.apps.len().min(crate::config::MAX_APP_CHANNELS);
                         let gray = cx.theme().border;
                         canvas(
                             |_, _, _| {},
-                            move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray),
+                            move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), bars, db, &active, gray),
                         )
                         .absolute()
                         .top_0()
@@ -2477,6 +2613,18 @@ impl Render for PreviewView {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.main.update(cx, |m, cx| m.preview_mouse_up(cx))),
             )
+            // Clic derecho: selecciona lo que hay debajo; el menú (que se monta en
+            // el frame siguiente) ya la encuentra seleccionada.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let canvas = this.canvas_at(ev.position, cx);
+                    this.main.update(cx, |m, cx| m.set_editing(canvas, cx));
+                    if let Some((pos, _)) = this.to_canvas(ev.position, canvas, cx) {
+                        this.main.update(cx, |m, cx| m.select_at(pos, cx));
+                    }
+                }),
+            )
             .child(
                 div()
                     .relative()
@@ -2588,6 +2736,20 @@ impl Render for PreviewView {
                     .children(twitch_marks)
                     .children(hide_chat),
             )
+            .context_menu({
+                let main = self.main.downgrade();
+                move |menu, _, cx| {
+                    let Some(m) = main.upgrade() else { return menu };
+                    let (selected, can_paste) = {
+                        let m = m.read(cx);
+                        (m.selected.and_then(|id| Some((id, m.source_menu_info(id)?))), matches!(m.clipboard, Some(Clip::Source(_))))
+                    };
+                    match selected {
+                        Some((id, info)) => source_menu(menu, &main, id, info),
+                        None => menu.item(menu_item(&main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste)),
+                    }
+                }
+            })
     }
 }
 
@@ -2744,7 +2906,7 @@ impl Hold {
 /// modos). Así los vúmetros (~60 Hz) no reconstruyen el panel: GPUI repinta
 /// una vista cacheada si cambia cualquiera de sus descendientes, y entonces
 /// rehace también todas las que contiene.
-type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6]>>;
+type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
 /// memoria, fps) sin reconstruir el resto de la ventana.
@@ -3046,10 +3208,108 @@ fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: 
         )
 }
 
-fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool) -> PopupMenu {
-    menu.item(menu_item(main, tr("Copiar fuente", "Copy source"), move |m, window, cx| m.copy_source(id, window, cx)).action(Box::new(CopyItem)))
-        .item(menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
+/// Lo que el menú de una fuente necesita saber (ver `MainView::source_menu_info`).
+#[derive(Clone, Copy)]
+struct SourceMenuInfo {
+    can_paste: bool,
+    /// Si se puede traer al frente, adelante, enviar atrás y al fondo.
+    arrange: [bool; 4],
+    /// Visible en el lienzo horizontal y en el vertical.
+    visible: [bool; 2],
+    /// Hay lienzo vertical.
+    vertical: bool,
+    /// El lienzo al que se aplican ajustar, rellenar y centrar.
+    editing: Canvas,
+}
+
+/// Mostrar u ocultar la fuente en un lienzo: el ojo con la inicial del lienzo.
+fn canvas_eye(main: &Entity<MainView>, ix: usize, id: u64, canvas: Canvas, visible: bool) -> Button {
+    let (button, letter, hide, show) = match canvas {
+        Canvas::Main => (
+            "source-eye-h",
+            "H",
+            tr("Ocultar en el lienzo horizontal", "Hide on the horizontal canvas"),
+            tr("Mostrar en el lienzo horizontal", "Show on the horizontal canvas"),
+        ),
+        Canvas::Vertical => (
+            "source-eye-v",
+            "V",
+            tr("Ocultar en el lienzo vertical", "Hide on the vertical canvas"),
+            tr("Mostrar en el lienzo vertical", "Show on the vertical canvas"),
+        ),
+    };
+    Button::new((button, ix))
+        .ghost()
+        .xsmall()
+        .icon(if visible { IconName::Eye } else { IconName::EyeOff })
+        .label(letter)
+        .tooltip(if visible { hide } else { show })
+        .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.set_visible_on(id, canvas, !visible, cx)))
+}
+
+fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, info: SourceMenuInfo) -> PopupMenu {
+    // Con dos lienzos se dice a cuál se aplica el ajuste: al que se está editando.
+    let (fit, fill, center) = match (info.vertical, info.editing) {
+        (false, _) => (tr("Ajustar al lienzo", "Fit to canvas"), tr("Rellenar el lienzo", "Fill canvas"), tr("Centrar", "Center")),
+        (true, Canvas::Main) => (
+            tr("Ajustar al lienzo horizontal", "Fit to horizontal canvas"),
+            tr("Rellenar el lienzo horizontal", "Fill horizontal canvas"),
+            tr("Centrar en el lienzo horizontal", "Center on horizontal canvas"),
+        ),
+        (true, Canvas::Vertical) => (
+            tr("Ajustar al lienzo vertical", "Fit to vertical canvas"),
+            tr("Rellenar el lienzo vertical", "Fill vertical canvas"),
+            tr("Centrar en el lienzo vertical", "Center on vertical canvas"),
+        ),
+    };
+    let arrange = |label: &'static str, how: Arrange, action: Box<dyn Action>, enabled: bool| {
+        menu_item(main, label, move |m, _, cx| m.arrange_source(id, how, cx)).action(action).disabled(!enabled)
+    };
+    let menu = menu
+        .item(menu_item(main, tr("Copiar fuente", "Copy source"), move |m, window, cx| m.copy_source(id, window, cx)).action(Box::new(CopyItem)))
+        .item(menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!info.can_paste))
         .separator()
+        .item(
+            menu_item(main, fit, move |m, _, cx| {
+                m.focus_source(id, cx);
+                m.fit_to_canvas(id, cx);
+            })
+            .action(Box::new(FitToCanvas)),
+        )
+        .item(menu_item(main, fill, move |m, _, cx| {
+            m.focus_source(id, cx);
+            m.fill_canvas(id, cx);
+        }))
+        .item(menu_item(main, center, move |m, _, cx| {
+            m.focus_source(id, cx);
+            m.center_source(id, cx);
+        }))
+        .separator()
+        .item(arrange(tr("Traer al frente", "Bring to front"), Arrange::ToFront, Box::new(BringToFront), info.arrange[0]))
+        .item(arrange(tr("Traer adelante", "Bring forward"), Arrange::Forward, Box::new(BringForward), info.arrange[1]))
+        .item(arrange(tr("Enviar atrás", "Send backward"), Arrange::Backward, Box::new(SendBackward), info.arrange[2]))
+        .item(arrange(tr("Enviar al fondo", "Send to back"), Arrange::ToBack, Box::new(SendToBack), info.arrange[3]))
+        .separator();
+    let [on_main, on_vertical] = info.visible;
+    let menu = if info.vertical {
+        menu.item(
+            menu_item(main, tr("Visible en el lienzo horizontal", "Visible on the horizontal canvas"), move |m, _, cx| {
+                m.set_visible_on(id, Canvas::Main, !on_main, cx)
+            })
+            .checked(on_main),
+        )
+        .item(
+            menu_item(main, tr("Visible en el lienzo vertical", "Visible on the vertical canvas"), move |m, _, cx| {
+                m.set_visible_on(id, Canvas::Vertical, !on_vertical, cx)
+            })
+            .checked(on_vertical),
+        )
+    } else {
+        menu.item(menu_item(main, if on_main { tr("Ocultar", "Hide") } else { tr("Mostrar", "Show") }, move |m, _, cx| {
+            m.set_visible_on(id, Canvas::Main, !on_main, cx)
+        }))
+    };
+    menu.separator()
         .item(menu_item(main, tr("Propiedades…", "Properties…"), move |m, window, cx| {
             m.focus_source(id, cx);
             dialogs::edit_source(m, id, window, cx);
@@ -3282,12 +3542,12 @@ impl Dock {
             .child(
                 tool("source-up", IconName::ArrowUp, tr("Traer adelante", "Bring forward"))
                     .disabled(!has_selection)
-                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.reorder_selected(1, cx))),
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.arrange_selected(Arrange::Forward, cx))),
             )
             .child(
                 tool("source-down", IconName::ArrowDown, tr("Enviar atrás", "Send backward"))
                     .disabled(!has_selection)
-                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.reorder_selected(-1, cx))),
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.arrange_selected(Arrange::Backward, cx))),
             )
             .child(
                 tool("source-props", IconName::Settings2, tr("Propiedades", "Properties"))
@@ -3307,10 +3567,15 @@ impl Dock {
         // La lista muestra primero la fuente que queda delante.
         let now = now_ms();
         let editing = m.editing_canvas();
+        // Con lienzo vertical, cada fila lleva un ojo por lienzo: se oculta en
+        // uno u otro sin tener que ir a editarlo.
+        let vertical = m.config.vertical.enabled;
         let rows = m.config.active_scene().sources.iter().rev().enumerate().map(|(ix, source)| {
             let id = source.id;
             let selected = m.selected == Some(id);
-            let visible = source.layout(editing).visible;
+            let shown = Canvas::ALL.map(|c| source.layout(c).visible);
+            let visible = if vertical { shown.contains(&true) } else { source.layout(editing).visible };
+            let menu_info = m.source_menu_info(id);
             let dim = if visible { theme.foreground } else { theme.muted_foreground };
             let countdown = match &source.kind {
                 SourceKind::Countdown(c) => Some((c.is_running(now), c.state == CountdownState::Stopped)),
@@ -3381,21 +3646,29 @@ impl Dock {
                             }
                         })),
                 )
-                .child(
-                    Button::new(("source-eye", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(if visible { IconName::Eye } else { IconName::EyeOff })
-                        .tooltip(if visible { tr("Ocultar", "Hide") } else { tr("Mostrar", "Show") })
-                        .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
-                            if m.edit_source(id, |s| s.visible = !s.visible).is_some() {
-                                m.scene_changed(cx);
-                            }
-                        })),
-                )
+                .when(vertical, |row| {
+                    row.child(canvas_eye(main, ix, id, Canvas::Main, shown[0])).child(canvas_eye(main, ix, id, Canvas::Vertical, shown[1]))
+                })
+                .when(!vertical, |row| {
+                    row.child(
+                        Button::new(("source-eye", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if visible { IconName::Eye } else { IconName::EyeOff })
+                            .tooltip(if visible { tr("Ocultar", "Hide") } else { tr("Mostrar", "Show") })
+                            .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
+                                if m.edit_source(id, |s| s.visible = !s.visible).is_some() {
+                                    m.scene_changed(cx);
+                                }
+                            })),
+                    )
+                })
                 .context_menu({
                     let weak = main.downgrade();
-                    move |menu, _, _| source_menu(menu, &weak, id, can_paste)
+                    move |menu, _, _| match menu_info {
+                        Some(info) => source_menu(menu, &weak, id, info),
+                        None => menu,
+                    }
                 })
         });
         let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
@@ -3612,10 +3885,20 @@ impl Dock {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(crate::i18n::tr_os(
-                        [concat!("Todo lo que suena en el Mac (excepto ", app_name!(), ")"), concat!("Everything playing on the Mac (except ", app_name!(), ")")],
-                        ["Todo lo que suena en el ordenador", "Everything playing on the computer"],
-                    ))
+                    .child(match audio.apps.first() {
+                        // Las apps con canal propio ya no suenan aquí (Windows sólo puede apartar una).
+                        Some(first) if crate::engine::app_audio::SUPPORTED && cfg!(windows) => {
+                            format!("{} {}", tr("Todo lo que suena salvo", "Everything playing except"), first.name)
+                        }
+                        Some(_) if crate::engine::app_audio::SUPPORTED => {
+                            tr("Todo lo demás que suena en el ordenador", "Everything else playing on the computer").to_string()
+                        }
+                        _ => crate::i18n::tr_os(
+                            [concat!("Todo lo que suena en el Mac (excepto ", app_name!(), ")"), concat!("Everything playing on the Mac (except ", app_name!(), ")")],
+                            ["Todo lo que suena en el ordenador", "Everything playing on the computer"],
+                        )
+                        .to_string(),
+                    })
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
@@ -3628,6 +3911,9 @@ impl Dock {
                 |m| m.config.audio.system_muted = !m.config.audio.system_muted,
                 |m| m.config.audio.system_enabled = true,
             ))
+            .children(audio.apps.iter().take(crate::config::MAX_APP_CHANNELS).enumerate().map(|(ix, app)| {
+                div().child(div().h(px(1.)).mx_3().bg(theme.border)).child(self.app_channel(ix, app, m, meters.app_live[ix], cx))
+            }))
             .child(div().h(px(1.)).mx_3().bg(theme.border))
             .child(
                 v_flex()
@@ -3637,7 +3923,120 @@ impl Dock {
                     .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)")))
                     .child(self.meter(4, true, cx)),
             );
-        panel("Mezclador de audio", "Audio mixer", div(), body, cx)
+        let actions = if crate::engine::app_audio::SUPPORTED { self.add_app_menu(m).into_any_element() } else { div().into_any_element() };
+        panel("Mezclador de audio", "Audio mixer", actions, body, cx)
+    }
+
+    /// Botón para añadir un canal con el audio de una app. Las apps se buscan al
+    /// abrirlo: en Linux sólo aparecen las que están sonando.
+    fn add_app_menu(&self, m: &MainView) -> impl IntoElement {
+        let full = m.config.audio.apps.len() >= crate::config::MAX_APP_CHANNELS;
+        let taken: Vec<String> = m.config.audio.apps.iter().map(|a| a.app.clone()).collect();
+        let main = self.main.downgrade();
+        Button::new("mixer-add-app")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Plus)
+            .tooltip(if full {
+                tr("Ya hay el máximo de apps en el mezclador", "The mixer already has the most apps it can")
+            } else {
+                tr("Añadir el audio de una app", "Add an app's audio")
+            })
+            .disabled(full)
+            .dropdown_menu(move |menu, _, _| {
+                let apps = crate::engine::app_audio::available();
+                let mut menu = menu.label(tr("Audio de una app", "Audio from an app"));
+                if apps.is_empty() {
+                    menu = menu.item(
+                        PopupMenuItem::new(if cfg!(windows) {
+                            tr("No hay apps abiertas", "No apps are open")
+                        } else {
+                            tr("Ninguna app está sonando ahora", "No app is playing sound right now")
+                        })
+                        .disabled(true),
+                    );
+                }
+                for (app, name) in apps {
+                    let main = main.clone();
+                    let added = taken.contains(&app);
+                    let (app2, name2) = (app.clone(), name.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(added)
+                            .disabled(added)
+                            .on_click(move |_, _, cx| {
+                                main.update(cx, |m, cx| m.add_app_audio(app2.clone(), name2.clone(), cx)).ok();
+                            }),
+                    );
+                }
+                if !cfg!(windows) {
+                    menu = menu.separator().label(tr(
+                        "¿No aparece? Reproduce algo en la app y vuelve a abrir este menú.",
+                        "Not listed? Play something in the app and open this menu again.",
+                    ));
+                }
+                menu
+            })
+    }
+
+    /// Un canal con el audio de una sola app.
+    fn app_channel(&self, ix: usize, app: &AppAudio, m: &MainView, live: bool, cx: &App) -> Div {
+        let main = &self.main;
+        let theme = cx.theme();
+        let id = app.id;
+        let db = if app.volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * app.volume.log10()) };
+        let system_note = m.config.audio.system_enabled && !(cfg!(windows) && ix > 0);
+        let detail = if system_note {
+            tr("Sólo esta app · ya no suena en «Audio del sistema»", "Only this app · no longer in “System audio”")
+        } else {
+            tr("Sólo el audio de esta app", "Only this app's audio")
+        };
+        v_flex()
+            .debug_selector(move || format!("mixer-app-{ix}"))
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(app.name.clone()))
+                            .when(!live, |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(tr("sin señal", "no signal")))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(db))
+                            .child(
+                                Button::new(("mixer-app-remove", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip(tr("Quitar del mezclador", "Remove from the mixer"))
+                                    .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.remove_app_audio(id, cx))),
+                            ),
+                    ),
+            )
+            .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(detail))
+            .child(self.meter(6 + 2 * ix, !app.muted, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(("mixer-app-mute", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if app.muted { AppIcon::VolumeOff.icon() } else { AppIcon::Volume.icon() })
+                            .when(app.muted, |b| b.text_color(palette::live()))
+                            .tooltip(if app.muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
+                            .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.toggle_app_muted(id, cx))),
+                    )
+                    .when_some(m.app_sliders.get(&id), |row, (slider, _)| row.child(div().flex_1().child(Slider::new(slider)))),
+            )
     }
 
     fn destination_row(&self, ix: usize, dest: &Destination, m: &MainView, cx: &App) -> Stateful<Div> {
@@ -4223,14 +4622,21 @@ impl Render for Dock {
 /// Pinta el nivel de cada vúmetro sobre su pista (ver `MeterSlots`), igual que
 /// lo haría el panel: la escala de color hasta el nivel si el canal está
 /// activo y una barra gris si no. `active`: micro, sistema y máster.
-fn paint_meter_levels(window: &mut Window, slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6], db: [f32; 6], active: [bool; 3], gray: Hsla) {
+fn paint_meter_levels(
+    window: &mut Window,
+    slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS],
+    bars: usize,
+    db: [f32; meters::BARS],
+    active: &[bool],
+    gray: Hsla,
+) {
     // `rounded_full`: radio de la mitad del lado menor.
     let quad = |bounds: Bounds<Pixels>, background: Background, left: bool, right: bool| {
         let r = bounds.size.width.min(bounds.size.height) / 2.;
         let (l, r) = (if left { r } else { px(0.) }, if right { r } else { px(0.) });
         fill(bounds, background).corner_radii(Corners { top_left: l, bottom_left: l, top_right: r, bottom_right: r })
     };
-    for (ix, slot) in slots.iter().enumerate() {
+    for (ix, slot) in slots.iter().enumerate().take(bars) {
         let Some((track, visible)) = *slot else { continue };
         let width = f32::from(track.size.width);
         // La pista recorta su contenido (`overflow_hidden`), igual que la zona visible del panel.

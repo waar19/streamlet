@@ -223,3 +223,63 @@ fn sources_reorder_by_dragging_them_in_the_list(cx: &mut TestAppContext) {
         m.engine.shutdown();
     });
 }
+
+#[gpui_kit::test]
+fn sources_are_arranged_fitted_and_hidden_per_canvas(cx: &mut TestAppContext) {
+    use crate::config::Canvas;
+    use crate::ui::{BringToFront, FitToCanvas, SendBackward, SendToBack};
+    let (handle, main) = open(cx);
+    let [fondo, camara, titulo] = main.update(cx, |m, cx| {
+        ["Fondo", "Cámara", "Título"].map(|name| m.add_source(name.into(), SourceKind::Color { rgb: 0 }, cx))
+    });
+    let order = |cx: &mut TestAppContext| main.read_with(cx, |m, _| m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>());
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    vcx.update(frame);
+    // Con atajos de teclado, sobre la fuente elegida.
+    main.update(&mut vcx, |m, cx| m.focus_source(fondo, cx));
+    vcx.dispatch_action(BringToFront);
+    main.read_with(&vcx, |m, _| assert_eq!(m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>(), [camara, titulo, fondo]));
+    vcx.dispatch_action(SendBackward);
+    vcx.dispatch_action(SendBackward);
+    vcx.dispatch_action(SendBackward); // ya al fondo: no hace nada
+    main.read_with(&vcx, |m, _| assert_eq!(m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>(), [fondo, camara, titulo]));
+    main.update(&mut vcx, |m, cx| m.focus_source(titulo, cx));
+    vcx.dispatch_action(SendToBack);
+    main.update(&mut vcx, |m, cx| {
+        assert_eq!(m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>(), [titulo, fondo, camara]);
+        m.undo(cx);
+        assert_eq!(m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>(), [fondo, camara, titulo]);
+
+        // Ajustar y rellenar el lienzo vertical con una fuente apaisada.
+        m.config.vertical.enabled = true;
+        m.vertical_changed(cx);
+        m.set_editing(Canvas::Vertical, cx);
+        m.edit_source(camara, |s| (s.x, s.y, s.w, s.h) = (10., 10., 320., 180.));
+        m.focus_source(camara, cx);
+    });
+    vcx.dispatch_action(FitToCanvas);
+    main.update(&mut vcx, |m, cx| {
+        assert_eq!(m.source(camara).unwrap().rect(), (0., 656., 1080., 608.), "entera, centrada, a lo ancho");
+        m.fill_canvas(camara, cx);
+        let (x, y, w, h) = m.source(camara).unwrap().rect();
+        assert_eq!((y, h), (0., 1920.), "cubre el alto");
+        assert!(w > 1080. && x == ((1080. - w) / 2.).round(), "centrada y desbordando a los lados: {x} {w}");
+        m.edit_source(camara, |s| s.x = 0.);
+        m.center_source(camara, cx);
+        assert_eq!(m.source(camara).unwrap().rect().0, x);
+
+        // Ocultar en un lienzo concreto, sin cambiar el que se edita.
+        m.set_editing(Canvas::Main, cx);
+        m.set_visible_on(titulo, Canvas::Vertical, false, cx);
+        assert_eq!(m.editing_canvas(), Canvas::Main);
+        let source = m.config.active_scene().sources.iter().find(|s| s.id == titulo).unwrap();
+        assert!(source.layout(Canvas::Main).visible && !source.layout(Canvas::Vertical).visible);
+        m.undo(cx);
+        let source = m.config.active_scene().sources.iter().find(|s| s.id == titulo).unwrap();
+        assert!(source.layout(Canvas::Vertical).visible);
+    });
+    // El panel muestra un ojo por lienzo y se renderiza sin problemas.
+    vcx.update(frame);
+    assert_eq!(order(cx), [fondo, camara, titulo]);
+    main.update(cx, |m, _| m.engine.shutdown());
+}

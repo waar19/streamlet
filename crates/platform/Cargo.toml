@@ -45,13 +45,18 @@ gstreamer-video = "0.25"
 # Portal de captura de pantalla (la misma versión que usa GPUI en Linux).
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
 pollster = "0.4"
+# La lista de flujos de audio de PipeWire (`pw-dump`).
+serde_json = "1.0.154"
 
 # Windows: datos del proceso y del sistema, y carga de DLLs.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

@@ -241,7 +241,7 @@ pub struct DestStats {
     pub total_frames: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Levels {
     pub mic: (f32, f32),
     pub system: (f32, f32),
@@ -250,6 +250,8 @@ pub struct Levels {
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo (ver `AudioInput::clipping`).
     pub mic_clipping: bool,
+    /// Los canales de aplicación, en el orden de los ajustes.
+    pub apps: Vec<super::app_audio::AppLevel>,
 }
 
 /// Bitrate de vídeo de un lienzo en marcha: el configurado y el que usa ahora
@@ -343,6 +345,8 @@ struct Inner {
     /// Dónde está el mensaje del chat en cada lienzo (ver `Compositor::chat_rect`).
     chat_rects: Mutex<[Option<(f32, f32, f32, f32)>; 2]>,
     mixer: Arc<Mixer>,
+    /// Canales de aplicación del mezclador (ver `app_audio`).
+    app_audio: super::app_audio::AppChannels,
     /// Serializa la creación y precalentamiento de codificadores fuera de `session.lock()`
     /// para que `Engine::stats()` en la UI nunca espere a VideoToolbox.
     pipeline_init: Mutex<()>,
@@ -535,6 +539,8 @@ impl Engine {
         let (compositor_alive, compositor_done) = crossbeam_channel::bounded::<()>(0);
         #[cfg(target_os = "macos")]
         drop(compositor_done);
+        let mixer = Mixer::start();
+        let app_audio = super::app_audio::AppChannels::start(&mixer);
         let inner = Arc::new(Inner {
             #[cfg(not(target_os = "macos"))]
             compositor_done,
@@ -559,7 +565,8 @@ impl Engine {
             preview_tx,
             native_sizes: Mutex::new(HashMap::new()),
             chat_rects: Mutex::default(),
-            mixer: Mixer::start(),
+            mixer,
+            app_audio,
             pipeline_init: Mutex::new(()),
             session: Mutex::new(None),
             render_session: Mutex::new(None),
@@ -778,13 +785,16 @@ impl Engine {
                 sessions.mic = Some((device, session));
             }
         }
-        // Audio del sistema
-        if audio.system_enabled != sessions.system.is_some() {
+        // Audio del sistema: la mezcla de la salida, salvo que lo armen los
+        // canales de app para no oír esas apps dos veces.
+        self.inner.app_audio.apply(audio);
+        let system_mix = audio.system_enabled && !super::app_audio::owns_system(audio);
+        if system_mix != sessions.system.is_some() {
             if let Some(old) = sessions.system.take() {
                 platform::process::spawn_detached("midulive-close-capture", move || drop(old));
             }
             mixer.system.clear();
-            if audio.system_enabled {
+            if system_mix {
                 sessions.system = super::start_system_audio(mixer.system.clone());
             }
         }
@@ -1349,13 +1359,17 @@ impl Engine {
     /// Picos de audio desde la última lectura (para los vúmetros).
     pub fn levels(&self) -> Levels {
         let mixer = &self.inner.mixer;
+        let (apps, app_system) = self.inner.app_audio.levels();
+        // Con canales de app, «Audio del sistema» lo arman ellos (ver `app_audio`).
+        let (system, system_live) = app_system.unwrap_or_else(|| (mixer.system.take_peak(), mixer.system.is_live()));
         Levels {
             mic: mixer.mic.take_peak(),
-            system: mixer.system.take_peak(),
+            system,
             master: mixer.take_master_peak(),
             mic_live: mixer.mic.is_live(),
-            system_live: mixer.system.is_live(),
+            system_live,
             mic_clipping: mixer.mic.clipping(),
+            apps,
         }
     }
 

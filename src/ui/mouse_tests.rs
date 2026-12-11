@@ -415,3 +415,55 @@ fn clicking_a_canvas_in_the_preview_edits_it(cx: &mut TestAppContext) {
     cx.simulate_click(horizontal.center(), Modifiers::default());
     main.read_with(&cx, |m, _| assert_eq!(m.editing_canvas(), Canvas::Main));
 }
+
+#[gpui_kit::test]
+fn right_clicking_the_preview_selects_and_opens_the_source_menu(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (config, id) = config_with_box();
+    let canvas = (config.video.width, config.video.height);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(1320.), px(860.)) })),
+        ..WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+    }
+    let rect = shell.read_with(cx, |shell, cx| shell.preview_video_rect(cx)).expect("preview laid out");
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let none = Modifiers::default();
+    let right_click = |cx: &mut VisualTestContext, at| {
+        cx.simulate_mouse_down(at, MouseButton::Right, none);
+        cx.simulate_mouse_up(at, MouseButton::Right, none);
+        cx.run_until_parked();
+    };
+
+    // Sobre la caja: queda elegida y se abre su menú. Su primera opción
+    // («Copiar fuente») copia esa fuente.
+    let press = on_screen(rect, canvas, 440., 335.);
+    right_click(&mut cx, press);
+    main.read_with(&cx, |m, _| assert_eq!(m.selected, Some(id)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let item = point(press.x + px(30.), press.y + px(17.));
+    cx.simulate_mouse_move(item, None, none);
+    cx.simulate_click(item, none);
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| {
+        assert!(matches!(&m.clipboard, Some(super::clipboard::Clip::Source(s)) if s.id == id), "el menú es el de la caja");
+    });
+
+    // En vacío: sin fuente elegida.
+    right_click(&mut cx, on_screen(rect, canvas, 1500., 900.));
+    main.read_with(&cx, |m, _| assert_eq!(m.selected, None));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}

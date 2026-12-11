@@ -7,6 +7,10 @@
 //!   (restore token) por fuente para no volver a preguntar.
 //!
 //! - Micrófono y audio del sistema: PipeWire (ver `platform::audio_capture`).
+//!
+//! En Windows este mismo módulo usa Media Foundation para la cámara, WASAPI
+//! para el audio y `d3d11screencapturesrc` para pantallas y ventanas, que allí
+//! sí se pueden listar: se eligen en la lista de la app, como en macOS.
 
 use super::audio::AudioInput;
 use super::capture::{DisplayRef, FrameSlot};
@@ -64,6 +68,23 @@ pub struct ShareableContent {
 /// Prefijo de los UUID de las pantallas de Linux: «portal:<conector>».
 const PORTAL_DISPLAY: &str = "portal:";
 
+/// Windows: las pantallas por su nombre de dispositivo (`\\.\DISPLAY1`) y
+/// las ventanas abiertas, que se eligen en la lista de la app.
+#[cfg(windows)]
+pub fn list_shareable() -> ShareableContent {
+    let displays = screencast::monitor_list()
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| DisplayInfo { id: i as u32 + 1, uuid: m.name, width: m.width, height: m.height })
+        .collect();
+    let windows = screencast::windows()
+        .into_iter()
+        .map(|w| WindowInfo { id: w.id, title: w.title, app: w.app, width: w.width, height: w.height })
+        .collect();
+    ShareableContent { displays, windows }
+}
+
+#[cfg(not(windows))]
 pub fn list_shareable() -> ShareableContent {
     let displays = screencast::monitors()
         .into_iter()
@@ -88,6 +109,24 @@ pub fn list_shareable() -> ShareableContent {
     ShareableContent { displays, windows }
 }
 
+#[cfg(windows)]
+pub fn display_names() -> HashMap<u32, String> {
+    screencast::monitor_list()
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let n = i + 1;
+            let name = if m.primary {
+                crate::trf!("Pantalla {n} (principal)", "Display {n} (main)")
+            } else {
+                crate::trf!("Pantalla {n}", "Display {n}")
+            };
+            (n as u32, name)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
 pub fn display_names() -> HashMap<u32, String> {
     screencast::monitors()
         .into_iter()
@@ -179,8 +218,67 @@ impl ScreenCapture {
         if cfg!(test) {
             return Self { capture, cancelled, audio: None };
         }
-        let fps = video.fps;
-        let (capture2, cancelled2) = (capture.clone(), cancelled.clone());
+        #[cfg(windows)]
+        {
+            let _ = (kind, key);
+            Self::open_windows(&target, cursor, slot, video.fps, capture.clone(), cancelled.clone());
+            Self { capture, cancelled, audio: None }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::open_portal(kind, cursor, key, slot, video.fps, capture.clone(), cancelled.clone());
+            Self { capture, cancelled, audio: None }
+        }
+    }
+
+    /// Windows: abre la pantalla o la ventana elegida en la lista, sin diálogo.
+    #[cfg(windows)]
+    fn open_windows(
+        target: &ScreenTarget,
+        cursor: bool,
+        slot: Arc<FrameSlot>,
+        fps: u32,
+        capture: Arc<Mutex<Option<screencast::ScreenCapture>>>,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let open = match target {
+            ScreenTarget::Display { display, .. } => {
+                let monitors = screencast::monitor_list();
+                let name = match display {
+                    DisplayRef::Uuid(name) => Some(name.clone()),
+                    DisplayRef::Id(id) => monitors.get((*id as usize).saturating_sub(1)).map(|m| m.name.clone()),
+                };
+                // Si esa pantalla ya no está conectada, la principal.
+                name.filter(|n| monitors.iter().any(|m| &m.name == n))
+                    .or_else(|| monitors.first().map(|m| m.name.clone()))
+                    .map(screencast::Target::Monitor)
+            }
+            ScreenTarget::Window(id) => Some(screencast::Target::Window(*id)),
+            ScreenTarget::SystemAudio => None,
+        };
+        let Some(open) = open else { return };
+        platform::process::spawn_detached("midulive-screen", move || {
+            let sink = slot.clone();
+            match screencast::ScreenCapture::open(open.clone(), cursor, fps, move |frame| sink.publish(frame)) {
+                Ok(opened) if !cancelled.load(Ordering::Relaxed) => *capture.lock() = Some(opened),
+                Ok(_) => {}
+                Err(e) => log::warn!("No se pudo abrir la captura ({open:?}): {e}"),
+            }
+        });
+    }
+
+    /// Linux: abre el diálogo del portal (o reabre lo mismo con el permiso guardado).
+    #[cfg(not(windows))]
+    fn open_portal(
+        kind: screencast::Kind,
+        cursor: bool,
+        key: String,
+        slot: Arc<FrameSlot>,
+        fps: u32,
+        capture: Arc<Mutex<Option<screencast::ScreenCapture>>>,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let (capture2, cancelled2) = (capture, cancelled);
         // Abrir espera a que el usuario elija en el diálogo del sistema.
         platform::process::spawn_detached("midulive-screen", move || {
             let token = portal_tokens::get(&key);
@@ -197,7 +295,6 @@ impl ScreenCapture {
                 Err(e) => log::warn!("No se pudo abrir la captura ({key}): {e}"),
             }
         });
-        Self { capture, cancelled, audio: None }
     }
 
     /// La captura se cortó desde el escritorio (dejó de compartirse, se cerró la ventana…).
@@ -216,6 +313,7 @@ impl Drop for ScreenCapture {
 
 /// Permisos del portal por fuente («display:portal:eDP-1», «window:123»), junto
 /// a la configuración: con ellos el escritorio reabre lo mismo sin preguntar.
+#[cfg(not(windows))]
 mod portal_tokens {
     use std::collections::HashMap;
     use std::path::PathBuf;

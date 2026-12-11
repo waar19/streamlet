@@ -1,3 +1,4 @@
+pub mod app_audio;
 pub mod audio;
 #[cfg_attr(not(target_os = "macos"), path = "linux/browser.rs")]
 pub mod browser;

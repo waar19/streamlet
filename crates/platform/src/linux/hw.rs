@@ -11,7 +11,9 @@
 //! aquí es lo que el sistema acepta ahora mismo. Tarda unos cientos de ms (crear
 //! el contexto CUDA): `start` lo hace en segundo plano al abrir la app.
 //!
-//! En Windows (fase 0 del port) todavía no se detectan GPUs: sólo x264.
+//! En Windows, las GPUs salen de `EnumDisplayDevices` y lo que codifica cada una
+//! se prueba con su codificador de GStreamer (NVENC, AMF, Quick Sync y, para la
+//! que no tenga ninguno, Media Foundation), codificando un par de frames.
 
 #[cfg(target_os = "linux")]
 use super::dl::Library;
@@ -46,6 +48,12 @@ impl Codec {
 pub enum Api {
     Nvenc,
     VaApi,
+    /// AMD en Windows.
+    Amf,
+    /// Intel Quick Sync en Windows.
+    Qsv,
+    /// El codificador de Windows, para la GPU que no tenga otra API.
+    MediaFoundation,
 }
 
 impl Api {
@@ -53,6 +61,9 @@ impl Api {
         match self {
             Api::Nvenc => "NVENC",
             Api::VaApi => "VA-API",
+            Api::Amf => "AMD AMF",
+            Api::Qsv => "Intel Quick Sync",
+            Api::MediaFoundation => "Media Foundation",
         }
     }
 }
@@ -66,7 +77,6 @@ pub enum Vendor {
 }
 
 impl Vendor {
-    #[cfg(target_os = "linux")]
     fn from_pci(id: u16) -> Self {
         match id {
             0x10de => Vendor::Nvidia,
@@ -139,7 +149,7 @@ impl Report {
         let mut lines: Vec<String> = self.gpus.iter().map(describe).collect();
         if self.gpus.is_empty() {
             lines.push(if cfg!(windows) {
-                "las GPUs todavía no se detectan en Windows".into()
+                "ninguna tarjeta gráfica con codificador conocido".into()
             } else {
                 "ninguna GPU con nodo de render (/dev/dri/renderD*)".into()
             });
@@ -163,11 +173,11 @@ fn describe(gpu: &Gpu) -> String {
             .join(", ")
     };
     let decoders = gpu.decoders.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
+    let node = if gpu.render_node.as_os_str().is_empty() { String::new() } else { format!(" · {}", gpu.render_node.display()) };
     let mut line = format!(
-        "{} [{} · {}{}] codifica: {encoders}",
+        "{} [{}{node}{}] codifica: {encoders}",
         gpu.name,
         gpu.driver,
-        gpu.render_node.display(),
         if gpu.primary { " · principal" } else { "" },
     );
     if !decoders.is_empty() {
@@ -212,9 +222,148 @@ pub fn report_blocking() -> &'static Report {
 /// Detecta todo ahora. En Windows, de momento, sólo si está x264.
 #[cfg(windows)]
 pub fn probe() -> Report {
+    use super::video_encode::{self as ve, Backend};
     let x264 = super::gst_util::init().is_ok() && gstreamer::ElementFactory::find("x264enc").is_some();
-    Report { gpus: Vec::new(), nvidia_driver: None, x264 }
+    let mut gpus = windows_gpus::list();
+    for gpu in &mut gpus {
+        let api = match gpu.vendor {
+            Vendor::Nvidia => Some((Api::Nvenc, Backend::Nvenc)),
+            Vendor::Amd => Some((Api::Amf, Backend::Amf)),
+            Vendor::Intel => Some((Api::Qsv, Backend::Qsv)),
+            Vendor::Other(_) => None,
+        };
+        let Some((api, backend)) = api else { continue };
+        for (codec, ve_codec) in [(Codec::H264, ve::Codec::H264), (Codec::Hevc, ve::Codec::Hevc)] {
+            if ve::works(backend, ve_codec) {
+                gpu.encoders.push(Encoder { api, codec, ten_bit: None, max_size: None });
+            }
+        }
+    }
+    // Media Foundation usa la GPU principal: sólo si ésta no tiene la API de su fabricante.
+    if let Some(gpu) = gpus.iter_mut().find(|g| g.primary).filter(|g| g.encoders.is_empty()) {
+        for (codec, ve_codec) in [(Codec::H264, ve::Codec::H264), (Codec::Hevc, ve::Codec::Hevc)] {
+            if ve::works(Backend::MediaFoundation, ve_codec) {
+                gpu.encoders.push(Encoder { api: Api::MediaFoundation, codec, ten_bit: None, max_size: None });
+            }
+        }
+    }
+    for gpu in gpus.iter_mut().filter(|g| g.encoders.is_empty()) {
+        gpu.notes.push(format!("{}: su codificador no respondió (¿driver actualizado?)", gpu.name));
+    }
+    Report { gpus, nvidia_driver: None, x264 }
 }
+
+/// Las tarjetas gráficas de Windows, en el orden de DXGI (la del escritorio
+/// principal primero). Su `pci` es el LUID del adaptador («luid_0x…_0x…»), el
+/// mismo nombre que usan los contadores de rendimiento (ver `gpu_monitor`).
+#[cfg(windows)]
+mod windows_gpus {
+    use super::{Gpu, Vendor};
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use windows_sys::core::GUID;
+
+    /// `DXGI_ADAPTER_DESC1` (windows-sys no incluye DXGI).
+    #[repr(C)]
+    struct AdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        luid_low: u32,
+        luid_high: i32,
+        flags: u32,
+    }
+
+    const IID_IDXGI_FACTORY1: GUID = GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+    const ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    // Posiciones en las tablas de métodos (IUnknown: 0-2; IDXGIObject: 3-6).
+    const RELEASE: usize = 2;
+    const ENUM_ADAPTERS1: usize = 12; // IDXGIFactory1
+    const GET_DESC1: usize = 10; // IDXGIAdapter1
+
+    #[link(name = "dxgi")]
+    unsafe extern "system" {
+        fn CreateDXGIFactory1(riid: *const GUID, factory: *mut *mut c_void) -> i32;
+    }
+
+    /// El método `index` de la tabla del objeto COM `object`.
+    unsafe fn method(object: *mut c_void, index: usize) -> *const c_void {
+        // SAFETY: un objeto COM empieza por el puntero a su tabla de métodos.
+        unsafe { *(*(object as *const *const *const c_void)).add(index) }
+    }
+
+    unsafe fn release(object: *mut c_void) {
+        // SAFETY: `Release` de IUnknown, presente en todo objeto COM.
+        unsafe {
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(method(object, RELEASE));
+            release(object);
+        }
+    }
+
+    pub fn list() -> Vec<Gpu> {
+        let mut gpus = Vec::new();
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        // SAFETY: IID de IDXGIFactory1 y puntero de salida; se libera al final.
+        if unsafe { CreateDXGIFactory1(&IID_IDXGI_FACTORY1, &mut factory) } < 0 || factory.is_null() {
+            log::warn!("DXGI no está disponible: no se pueden listar las tarjetas gráficas");
+            return gpus;
+        }
+        for index in 0u32.. {
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `IDXGIFactory1::EnumAdapters1(index, &adapter)`; falla (DXGI_ERROR_NOT_FOUND) tras el último.
+            let found = unsafe {
+                let enum_adapters: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(method(factory, ENUM_ADAPTERS1));
+                enum_adapters(factory, index, &mut adapter)
+            };
+            if found < 0 || adapter.is_null() {
+                break;
+            }
+            // SAFETY: estructura de datos simples; `IDXGIAdapter1::GetDesc1` la rellena. El adaptador se libera.
+            let desc = unsafe {
+                let mut desc: AdapterDesc1 = std::mem::zeroed();
+                let get_desc: unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32 = std::mem::transmute(method(adapter, GET_DESC1));
+                let ok = get_desc(adapter, &mut desc) >= 0;
+                release(adapter);
+                ok.then_some(desc)
+            };
+            let Some(desc) = desc else { continue };
+            if desc.flags & ADAPTER_FLAG_SOFTWARE != 0 || desc.vendor_id == 0x1414 {
+                continue; // «Microsoft Basic Render Driver» y otros adaptadores de software.
+            }
+            gpus.push(Gpu {
+                name: text(&desc.description),
+                vendor: Vendor::from_pci(desc.vendor_id as u16),
+                pci: luid_key(desc.luid_high as u32, desc.luid_low),
+                driver: "WDDM".into(),
+                render_node: PathBuf::new(),
+                primary: index == 0,
+                encoders: Vec::new(),
+                decoders: Vec::new(),
+                notes: Vec::new(),
+            });
+        }
+        // SAFETY: la fábrica creada arriba, que ya no se usa.
+        unsafe { release(factory) };
+        gpus
+    }
+
+    /// El nombre del adaptador en los contadores de rendimiento: `luid_0x00000000_0x0000D2C1`.
+    pub fn luid_key(high: u32, low: u32) -> String {
+        format!("luid_0x{high:08X}_0x{low:08X}")
+    }
+
+    fn text(wide: &[u16]) -> String {
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        String::from_utf16_lossy(&wide[..end]).trim().to_string()
+    }
+}
+
 
 /// Detecta todo ahora (bloquea unos cientos de ms).
 #[cfg(target_os = "linux")]
