@@ -11,6 +11,8 @@ mod meters;
 mod settings;
 mod chat;
 mod live_panel;
+#[cfg(not(target_os = "macos"))]
+mod linux_preview;
 mod twitch;
 mod youtube;
 #[cfg(test)]
