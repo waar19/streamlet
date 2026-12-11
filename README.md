@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="#install">Install</a>
+  <a href="https://github.com/waar19/streamlet/releases/latest"><b>Download for Ubuntu</b></a>
   &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
@@ -37,15 +37,19 @@ Not on Linux yet: web page sources and camera background removal.
 
 ## Install
 
-Build the Ubuntu package and install it:
+Download `streamlet_…_amd64.deb` from [Releases](https://github.com/waar19/streamlet/releases/latest) and install it:
+
+```sh
+sudo apt install ./streamlet_*_amd64.deb
+```
+
+`apt` also installs the GStreamer plugins, PipeWire and the screen-sharing portal the app needs. The package in Releases is for Ubuntu 26.04 or later (x86-64). On an older release, build the package yourself, and it works on that release:
 
 ```sh
 git clone https://github.com/waar19/streamlet && cd streamlet
 ./scripts/package-deb.sh
 sudo apt install ./dist/streamlet_*.deb
 ```
-
-`apt` also installs the GStreamer plugins, PipeWire and the screen-sharing portal the app needs. The package works on the Ubuntu release it was built on and later ones. Tested on Ubuntu 26.04.
 
 To run it without installing, see [Development](docs/DEVELOPMENT.md#linux-work-in-progress). Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Platform credentials](docs/DEVELOPMENT.md#platform-credentials).
 
