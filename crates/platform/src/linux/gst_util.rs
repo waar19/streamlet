@@ -28,7 +28,9 @@ pub(crate) enum Output {
 pub(crate) fn frame_sink(output: Output, on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static) -> gst_app::AppSink {
     let caps = match output {
         Output::Nv12 => gst::Caps::builder("video/x-raw").field("format", "NV12").field("colorimetry", "bt709").build(),
-        Output::Bgra => gst::Caps::builder("video/x-raw").field("format", "BGRA").build(),
+        // BGRx (lo habitual en pantallas) entra tal cual: el alfa se pone opaco
+        // en la copia que ya se hace, sin otra pasada de `videoconvert`.
+        Output::Bgra => gst::Caps::builder("video/x-raw").field("format", gst::List::new(["BGRx", "BGRA"])).build(),
     };
     let sink = gst_app::AppSink::builder().caps(&caps).max_buffers(2).drop(true).sync(false).build();
     let pool: Mutex<Option<BufferPool>> = Mutex::new(None);
@@ -65,6 +67,7 @@ pub(crate) fn copy_frame(sample: &gst::Sample, output: Output, pool: &Mutex<Opti
         } else {
             &[width as usize * 4]
         };
+        let opaque = info.format() == gst_video::VideoFormat::Bgrx;
         for (plane, &bytes) in planes.iter().enumerate() {
             let src = frame.plane_data(plane as u32).ok()?;
             let src_stride = frame.plane_stride()[plane] as usize;
@@ -75,11 +78,24 @@ pub(crate) fn copy_frame(sample: &gst::Sample, output: Output, pool: &Mutex<Opti
                 if s + row > src.len() || d + row > dst.data.len() {
                     break;
                 }
-                dst.data[d..d + row].copy_from_slice(&src[s..s + row]);
+                let (to, from) = (&mut dst.data[d..d + row], &src[s..s + row]);
+                if opaque {
+                    copy_opaque(to, from);
+                } else {
+                    to.copy_from_slice(from);
+                }
             }
         }
     }
     Some(out.into_shared())
+}
+
+/// Copia píxeles BGRx poniendo el cuarto byte (alfa) a 255. El compilador lo
+/// vectoriza: cuesta lo mismo que la copia, no una pasada aparte.
+fn copy_opaque(to: &mut [u8], from: &[u8]) {
+    for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+        d.copy_from_slice(&[s[0], s[1], s[2], 255]);
+    }
 }
 
 /// Vigila los errores del pipeline hasta que `stop` se active: los registra
@@ -100,4 +116,37 @@ pub(crate) fn watch_bus(pipeline: &gst::Pipeline, what: String, failed: Arc<Atom
             failed.store(true, Ordering::Relaxed);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(format: &str, bytes: &[u8], width: i32) -> gst::Sample {
+        init().unwrap();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", format)
+            .field("width", width)
+            .field("height", 1)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        gst::Sample::builder().buffer(&gst::Buffer::from_slice(bytes.to_vec())).caps(&caps).build()
+    }
+
+    /// Las pantallas llegan casi siempre en BGRx: se aceptan tal cual (sin
+    /// una pasada de `videoconvert`) y el alfa se pone opaco al copiarlas.
+    #[test]
+    fn bgrx_screens_are_copied_opaque_without_a_conversion() {
+        init().unwrap();
+        let sink = frame_sink(Output::Bgra, |_| {});
+        let caps = sink.caps().unwrap();
+        let formats: Vec<String> = caps.structure(0).unwrap().get::<gst::List>("format").unwrap().iter().map(|v| v.get::<String>().unwrap()).collect();
+        assert!(formats.contains(&"BGRx".to_string()) && formats.contains(&"BGRA".to_string()), "{formats:?}");
+
+        let pool = Mutex::new(None);
+        let frame = copy_frame(&sample("BGRx", &[1, 2, 3, 0, 4, 5, 6, 9], 2), Output::Bgra, &pool).unwrap();
+        assert_eq!(frame.plane_bytes(0).unwrap().0, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        let frame = copy_frame(&sample("BGRA", &[1, 2, 3, 40, 4, 5, 6, 9], 2), Output::Bgra, &pool).unwrap();
+        assert_eq!(frame.plane_bytes(0).unwrap().0, &[1, 2, 3, 40, 4, 5, 6, 9], "el alfa real se respeta");
+    }
 }

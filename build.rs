@@ -1,7 +1,12 @@
 /// Ajustes que se incrustan al compilar (los leen `option_env!`). No van en el
 /// código: cada build usa los suyos, del entorno o de `.env.local` (ignorado por git).
-const BUILD_SETTINGS: [&str; 3] =
-    ["MIDULIVE_TWITCH_CLIENT_ID", "MIDULIVE_YOUTUBE_CLIENT_ID", "MIDULIVE_YOUTUBE_CLIENT_SECRET"];
+const BUILD_SETTINGS: [&str; 5] = [
+    "MIDULIVE_TWITCH_CLIENT_ID",
+    "MIDULIVE_YOUTUBE_CLIENT_ID",
+    "MIDULIVE_YOUTUBE_CLIENT_SECRET",
+    "MIDULIVE_KICK_CLIENT_ID",
+    "MIDULIVE_KICK_TOKEN_URL",
+];
 
 fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());

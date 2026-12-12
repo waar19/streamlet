@@ -138,7 +138,15 @@ fn stream_shortcut_starts_and_stops_the_broadcast(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-shift-s");
     main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "⇧⌘S debe iniciar la transmisión"));
     cx.simulate_keystrokes("cmd-shift-s");
-    main.read_with(&cx, |m, _| assert!(!m.engine.is_streaming(), "⇧⌘S de nuevo la detiene"));
+    main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "⇧⌘S de nuevo no corta sin preguntar"));
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancelar");
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "cancelar sigue en directo"));
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_prompt_answer("Detener");
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| assert!(!m.engine.is_streaming(), "al confirmar se detiene"));
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -416,6 +424,68 @@ fn clicking_a_canvas_in_the_preview_edits_it(cx: &mut TestAppContext) {
     main.read_with(&cx, |m, _| assert_eq!(m.editing_canvas(), Canvas::Main));
 }
 
+/// Una fuente del vertical más ancha que el lienzo (p. ej. una pantalla que lo
+/// rellena) saca sus tiradores por encima del horizontal: agarrarlos sigue
+/// editando el vertical en vez de saltar al otro lienzo.
+#[gpui_kit::test]
+fn a_handle_sticking_out_of_the_vertical_canvas_can_be_dragged(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (mut config, id) = config_with_box();
+    config.vertical.enabled = true;
+    let vertical_size = config.canvas_size(Canvas::Vertical);
+    // En el vertical, la caja sobresale 600 px por la izquierda.
+    let source = config.scenes[0].sources.iter_mut().find(|s| s.id == id).unwrap();
+    let mut view = source.view(Canvas::Vertical);
+    (view.x, view.y, view.w, view.h) = (-600., 660., 1680., 600.);
+    source.apply_view(Canvas::Vertical, view);
+    let main_layout = source.layout(Canvas::Main);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1320.), px(860.)),
+        })),
+        ..WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| {
+        m.set_editing(Canvas::Vertical, cx);
+        m.selected = Some(id);
+    });
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+    }
+    let rect = |canvas| shell.read_with(cx, |shell, cx| shell.preview_canvas_rect(canvas, cx)).expect("lienzo visible");
+    let (horizontal, vertical) = (rect(Canvas::Main), rect(Canvas::Vertical));
+    let grip = on_screen(vertical, vertical_size, -600., 960.);
+    assert!(horizontal.contains(&grip), "el tirador izquierdo cae sobre el horizontal: {grip:?} {horizontal:?}");
+
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let none = Modifiers::default();
+    let dragged = point(grip.x + px(20.), grip.y);
+    cx.simulate_mouse_down(grip, MouseButton::Left, none);
+    cx.simulate_mouse_move(dragged, Some(MouseButton::Left), none);
+    cx.simulate_mouse_up(dragged, MouseButton::Left, none);
+    main.read_with(&cx, |m, _| {
+        assert_eq!(m.editing_canvas(), Canvas::Vertical, "sigue editando el vertical");
+        assert_eq!(m.selected, Some(id), "y la misma fuente");
+        let s = m.source(id).unwrap();
+        assert!(s.x > -600. && s.w < 1680., "el tirador la estrecha por la izquierda: x={} w={}", s.x, s.w);
+        let stored = m.config.active_scene().sources.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(stored.layout(Canvas::Main), main_layout, "el horizontal no se toca");
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 fn right_clicking_the_preview_selects_and_opens_the_source_menu(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -466,4 +536,48 @@ fn right_clicking_the_preview_selects_and_opens_the_source_menu(cx: &mut TestApp
     right_click(&mut cx, on_screen(rect, canvas, 1500., 900.));
     main.read_with(&cx, |m, _| assert_eq!(m.selected, None));
     main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn mic_shortcut_mutes_and_unmutes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.bind_keys([gpui_kit::KeyBinding::new("cmd-shift-m", super::ToggleMic, None)]);
+    });
+    let (config, _) = config_with_box();
+    let (handle, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Shell::new(config, window, cx))
+            })
+        })
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let muted = main.read_with(&cx, |m, _| m.config.audio.mic_muted);
+    cx.simulate_keystrokes("cmd-shift-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted, "silencia el micro"));
+    cx.simulate_keystrokes("cmd-shift-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, muted, "y lo vuelve a abrir"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Los tiradores de una fuente mucho mayor que el preview quedan en su borde.
+#[test]
+fn handles_of_a_huge_source_stay_inside_the_preview() {
+    use super::main_view::handles_within;
+    let area = Some((-100., -10., 1300., 1940.));
+    let all = handles_within((-3000., 0., 5000., 1920.), area);
+    for ((x, y), _) in all {
+        assert!((-100. ..=1200.).contains(&x) && (-10. ..=1930.).contains(&y), "({x}, {y})");
+    }
+    assert_eq!(all[6].0, (-100., 960.), "el izquierdo, en el borde y a media altura");
+    assert_eq!(handles_within((10., 20., 100., 50.), area)[3].0, (110., 70.), "uno que cabe no se mueve");
+    assert_eq!(handles_within((10., 20., 100., 50.), None)[0].0, (10., 20.));
 }

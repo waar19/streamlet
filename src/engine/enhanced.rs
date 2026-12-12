@@ -89,6 +89,40 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
     plan(config, key, canvases)
 }
 
+/// Las GPU del equipo para Twitch (con ellas decide qué calidades pide).
+#[cfg(target_os = "macos")]
+fn gpus(cpu: &str) -> serde_json::Value {
+    // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
+    json!([{
+        "model": cpu,
+        "vendor_id": 0x106b,
+        "device_id": 0,
+        "dedicated_video_memory": 0,
+        "shared_system_memory": 0,
+        "driver_version": null,
+    }])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpus(_cpu: &str) -> serde_json::Value {
+    let report = platform::hw::report_blocking();
+    let gpus: Vec<_> = report
+        .gpus
+        .iter()
+        .map(|gpu| {
+            json!({
+                "model": gpu.name,
+                "vendor_id": gpu.vendor.pci_id(),
+                "device_id": 0,
+                "dedicated_video_memory": 0,
+                "shared_system_memory": 0,
+                "driver_version": null,
+            })
+        })
+        .collect();
+    json!(gpus)
+}
+
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
@@ -137,15 +171,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
                 "arm": cfg!(target_arch = "aarch64"),
                 "armEmulation": false,
             },
-            // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
-            "gpu": [{
-                "model": cpu,
-                "vendor_id": 0x106b,
-                "device_id": 0,
-                "dedicated_video_memory": 0,
-                "shared_system_memory": 0,
-                "driver_version": null,
-            }],
+            "gpu": gpus(&cpu),
         },
         "preferences": {
             "maximum_aggregate_bitrate": null,
@@ -537,6 +563,12 @@ mod tests {
         assert_eq!(body["client"]["name"], "midulive");
         assert_eq!(body["preferences"]["canvases"][1]["height"], 1920);
         assert!(body["capabilities"]["memory"]["total"].as_u64().unwrap() > 0);
+        // Twitch decide las calidades con el procesador y la GPU de verdad.
+        assert!(body["capabilities"]["cpu"]["logical_cores"].as_u64().unwrap() > 1);
+        #[cfg(not(target_os = "macos"))]
+        for gpu in body["capabilities"]["gpu"].as_array().unwrap() {
+            assert_ne!(gpu["vendor_id"], 0x106b, "en Linux y Windows no hay GPU de Apple");
+        }
     }
 
     fn video(track: u8, ts_ms: u32) -> MediaPacket {

@@ -176,6 +176,14 @@ impl Authorization {
     }
 
     fn wait_code(&self, cancel: &AtomicBool) -> Result<String> {
+        wait_for_code(&self.listener, &self.state, "YouTube", cancel)
+    }
+}
+
+/// Espera en `listener` la vuelta del navegador con el código (o `cancel`).
+/// `service` es el nombre que ve la persona en la página de vuelta.
+pub(crate) fn wait_for_code(listener: &TcpListener, state: &str, service: &str, cancel: &AtomicBool) -> Result<String> {
+    {
         let deadline = Instant::now() + Duration::from_secs(10 * 60);
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -184,9 +192,9 @@ impl Authorization {
             if Instant::now() > deadline {
                 bail!("{}", tr("No se completó el inicio de sesión a tiempo. Vuelve a intentarlo.", "Sign-in was not completed in time. Try again."));
             }
-            match self.listener.accept() {
+            match listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(code) = handle_redirect(stream, &self.state)? {
+                    if let Some(code) = handle_redirect(stream, state, service)? {
                         return Ok(code);
                     }
                 }
@@ -202,7 +210,7 @@ const PAGE: &str = concat!("<!doctype html><meta charset=utf-8><title>", app_nam
 <div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>");
 
 /// Atiende una petición al puerto local. `Ok(Some(código))` si es la vuelta de Google.
-fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>> {
+fn handle_redirect(mut stream: TcpStream, state: &str, service: &str) -> Result<Option<String>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -257,18 +265,18 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
         respond(
             &mut stream,
             "200 OK",
-            tr("No se ha conectado YouTube", "YouTube was not connected"),
+            &trf!("No se ha conectado {service}", "{service} was not connected"),
             tr("Puedes cerrar esta pestaña.", "You can close this tab."),
         );
         if error == "access_denied" {
-            bail!("{}", tr("Has rechazado el acceso en Google.", "You denied access on Google."));
+            bail!("{}", trf!("Has rechazado el acceso a {service}.", "You denied access to {service}."));
         }
-        bail!("{}", trf!("Google devolvió un error: {error}", "Google returned an error: {error}"));
+        bail!("{}", trf!("{service} devolvió un error: {error}", "{service} returned an error: {error}"));
     }
     respond(
         &mut stream,
         "200 OK",
-        tr("YouTube conectado", "YouTube connected"),
+        &trf!("{service} conectado", "{service} connected"),
         tr(concat!("Ya puedes cerrar esta pestaña y volver a ", app_name!(), "."), concat!("You can now close this tab and go back to ", app_name!(), ".")),
     );
     Ok(code)
@@ -327,6 +335,18 @@ fn parse_viewers(data: &Value) -> Option<u64> {
             value.as_u64().or_else(|| value.as_str()?.parse().ok())
         })
         .reduce(|a, b| a + b)
+}
+
+/// El `snippet` que se envía al cambiar el título: sólo los campos que se
+/// pueden escribir, con los que ya tenía.
+fn retitled_snippet(snippet: &Value, title: &str) -> Value {
+    let mut out = serde_json::json!({"title": title});
+    for field in ["description", "scheduledStartTime", "scheduledEndTime"] {
+        if let Some(value) = snippet.get(field).filter(|v| !v.is_null()) {
+            out[field] = value.clone();
+        }
+    }
+    out
 }
 
 /// Directos con chat de una respuesta de `liveBroadcasts.list`.
@@ -518,6 +538,29 @@ impl Client {
 
     /// Directos activos del canal con chat: puede haber varios a la vez (por
     /// ejemplo, uno horizontal y otro vertical con otra clave).
+    /// Cambia el título de un directo, sin tocar lo demás de su `snippet`.
+    pub fn update_title(&self, broadcast_id: &str, title: &str) -> Result<()> {
+        let data = self.call("GET", &format!("/liveBroadcasts?part=snippet&id={}", encode(broadcast_id)), None)?;
+        let snippet = data["items"]
+            .get(0)
+            .map(|item| &item["snippet"])
+            .ok_or_else(|| anyhow!(tr("YouTube no encontró el directo", "YouTube couldn't find the stream")))?;
+        let body = serde_json::json!({"id": broadcast_id, "snippet": retitled_snippet(snippet, title)});
+        self.call("PUT", "/liveBroadcasts?part=snippet", Some(&body)).map(drop)
+    }
+
+    /// Cambia el título de los directos activos. Devuelve cuántos había.
+    pub fn retitle_live(&self, title: &str) -> Result<usize> {
+        let broadcasts = self.active_broadcasts()?;
+        if broadcasts.is_empty() {
+            bail!("{}", tr("no hay ningún directo activo", "there's no active stream"));
+        }
+        for broadcast in &broadcasts {
+            self.update_title(&broadcast.id, title)?;
+        }
+        Ok(broadcasts.len())
+    }
+
     pub fn active_broadcasts(&self) -> Result<Vec<Broadcast>> {
         let data = self.call("GET", "/liveBroadcasts?part=snippet&broadcastStatus=active&broadcastType=all&maxResults=5", None)?;
         Ok(parse_broadcasts(&data))
@@ -581,6 +624,17 @@ fn pick_ingest(data: &Value) -> Option<Ingest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retitled_snippet_keeps_the_rest() {
+        let s = serde_json::json!({"title": "a", "scheduledStartTime": "2026-12-11T20:00:00Z", "description": "d",
+            "channelId": "UC1", "liveChatId": "x", "thumbnails": {}});
+        let r = retitled_snippet(&s, "b");
+        assert_eq!(r["title"], "b");
+        assert_eq!(r["scheduledStartTime"], s["scheduledStartTime"]);
+        assert_eq!(r["description"], "d");
+        assert!(r.get("liveChatId").is_none(), "sólo los campos que se pueden escribir");
+    }
 
     #[test]
     fn decodes_redirect_query() {

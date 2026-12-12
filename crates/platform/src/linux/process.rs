@@ -61,12 +61,30 @@ pub fn sysctl_string(name: &str) -> Option<String> {
 }
 
 /// Equivalente de los `sysctl` numéricos de macOS que consulta la app.
+/// Núcleos físicos: pares (procesador, núcleo) distintos de `/proc/cpuinfo`.
+fn physical_cores() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut cores = std::collections::HashSet::new();
+    let mut package = "0";
+    for line in info.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        match key.trim() {
+            "physical id" => package = value.trim(),
+            "core id" => _ = cores.insert((package.to_string(), value.trim().to_string())),
+            _ => {}
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len() as u64)
+}
+
 pub fn sysctl_u64(name: &str) -> Option<u64> {
     match name {
         "hw.memsize" => mem_info("MemTotal:").map(|kb| kb * 1024),
         // Junto a `hw.pagesize` da la memoria libre; aquí la página es de 1 KiB.
         "vm.page_free_count" => mem_info("MemAvailable:"),
         "hw.pagesize" => Some(1024),
+        "hw.logicalcpu" => std::thread::available_parallelism().ok().map(|n| n.get() as u64),
+        "hw.physicalcpu" => physical_cores().or_else(|| sysctl_u64("hw.logicalcpu")),
         _ => None,
     }
 }

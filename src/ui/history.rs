@@ -231,12 +231,15 @@ pub fn focus_after(
     next: &[Scene],
     current: (u64, Option<u64>),
     step_active: u64,
+    // En directo: la escena que se emite sólo cambia si deja de existir.
+    keep_active: bool,
 ) -> (u64, Option<u64>) {
     let exists = |id: u64| next.iter().any(|s| s.id == id);
     let changed = next
         .iter()
         .find(|s| !prev.iter().find(|p| p.id == s.id).is_some_and(|p| scene_eq(p, s)))
-        .map(|s| s.id);
+        .map(|s| s.id)
+        .filter(|_| !(keep_active && exists(current.0)));
     let Some(first_id) = next.first().map(|s| s.id) else { return (current.0, None) };
     let active = changed
         .or(exists(current.0).then_some(current.0))
@@ -401,14 +404,18 @@ mod tests {
         // Deshacer un movimiento en la escena 2 estando en la 1: cambia a la 2 y selecciona la fuente.
         let prev = vec![a.clone(), scene(2, &[(20, 80.)])];
         let next = vec![a.clone(), b.clone()];
-        assert_eq!(focus_after(&prev, &next, (1, Some(10)), 1), (2, Some(20)));
+        assert_eq!(focus_after(&prev, &next, (1, Some(10)), 1, false), (2, Some(20)));
+        // En directo no se cambia la escena que se emite.
+        assert_eq!(focus_after(&prev, &next, (1, Some(10)), 1, true), (1, Some(10)));
         // Deshacer un borrado recupera y selecciona la fuente.
         let prev = vec![scene(1, &[(10, 0.)]), b.clone()];
         let next = vec![a.clone(), b.clone()];
-        assert_eq!(focus_after(&prev, &next, (1, None), 1), (1, Some(11)));
+        assert_eq!(focus_after(&prev, &next, (1, None), 1, false), (1, Some(11)));
         // Deshacer «nueva escena» vuelve a la que estaba activa.
         let prev = vec![a.clone(), b.clone(), scene(3, &[])];
         let next = vec![a.clone(), b.clone()];
-        assert_eq!(focus_after(&prev, &next, (3, None), 2), (2, None));
+        assert_eq!(focus_after(&prev, &next, (3, None), 2, false), (2, None));
+        // Si la escena que se emitía desaparece, en directo también se vuelve a la anterior.
+        assert_eq!(focus_after(&prev, &next, (3, None), 2, true), (2, None));
     }
 }

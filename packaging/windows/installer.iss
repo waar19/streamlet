@@ -1,7 +1,7 @@
 ; Instalador de Windows (Inno Setup 6) de la carpeta portable que prepara
 ; scripts/package-windows.ps1, que lo compila con ISCC y le pasa la marca:
 ;
-;   ISCC /DAppName=Streamlet /DAppId=io.github.waar19.streamlet /DAppVersion=0.4.0
+;   ISCC /DAppName=Streamlet /DAppId=io.github.waar19.streamlet /DAppVersion=0.5.0
 ;        /DAppRepo=https://... /DExeName=streamlet.exe /DSourceDir=dist\Streamlet
 ;        /DIconFile=packaging\windows\io.github.waar19.streamlet.ico /DOutputDir=dist
 ;        packaging\windows\installer.iss

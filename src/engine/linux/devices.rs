@@ -12,7 +12,7 @@
 //! para el audio y `d3d11screencapturesrc` para pantallas y ventanas, que allí
 //! sí se pueden listar: se eligen en la lista de la app, como en macOS.
 
-use super::audio::AudioInput;
+use super::audio::{AudioInput, CaptureClock};
 use super::capture::{DisplayRef, FrameSlot};
 use platform::{audio_capture, screencast};
 use crate::config::VideoSettings;
@@ -206,7 +206,7 @@ impl ScreenCapture {
             ScreenTarget::Window(id) => (screencast::Kind::Window, true, format!("window:{id}")),
             ScreenTarget::SystemAudio => {
                 let audio = audio.and_then(|input| {
-                    audio_capture::AudioCapture::system(move |samples| input.push_interleaved(samples, 2, Some(Instant::now())))
+                    audio_capture::AudioCapture::system(timed_push(input))
                         .inspect_err(|e| log::warn!("No se pudo capturar el audio del sistema: {e}"))
                         .ok()
                 });
@@ -300,6 +300,12 @@ impl ScreenCapture {
     /// La captura se cortó desde el escritorio (dejó de compartirse, se cerró la ventana…).
     pub fn failed(&self) -> bool {
         self.capture.lock().as_ref().is_some_and(screencast::ScreenCapture::failed)
+    }
+
+    /// Audio del sistema que no se abrió o se cortó (cambió la salida, se
+    /// desconectaron unos auriculares…): hay que abrirlo otra vez.
+    pub fn system_audio_failed(&self) -> bool {
+        self.audio.as_ref().is_none_or(audio_capture::AudioCapture::failed)
     }
 }
 
@@ -412,9 +418,7 @@ impl AvCapture {
         let present = wanted.as_ref().is_none_or(|id| audio_capture::microphones().iter().any(|m| &m.id == id));
         let capture = present
             .then(|| {
-                audio_capture::AudioCapture::microphone(wanted.as_deref(), move |samples| {
-                    input.push_interleaved(samples, 2, Some(Instant::now()))
-                })
+                audio_capture::AudioCapture::microphone(wanted.as_deref(), timed_push(input))
                 .inspect_err(|e| log::warn!("No se pudo abrir el micrófono: {e}"))
                 .ok()
             })
@@ -484,6 +488,17 @@ impl Drop for AvCapture {
             // Parar el pipeline libera el dispositivo y apaga el piloto.
             drop(state.capture.lock().take());
         }
+    }
+}
+
+
+/// Entrega lo capturado al mezclador con la marca de tiempo de la captura (ver
+/// `CaptureClock`), no con la hora de llegada.
+fn timed_push(input: Arc<AudioInput>) -> impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static {
+    let clock = Mutex::new(CaptureClock::default());
+    move |samples, pts| {
+        let at = clock.lock().stamp(pts, samples.len() / 2, Instant::now());
+        input.push_interleaved(samples, 2, Some(at));
     }
 }
 

@@ -153,7 +153,7 @@ impl Chat {
                 Picture::Ready(_, file) => Some((emote.range.clone(), file.clone())),
                 // Sin bytes: se deja el hueco.
                 Picture::Loading => Some((emote.range.clone(), Arc::default())),
-                Picture::Failed => None,
+                Picture::Failed(_) => None,
             })
             .collect();
         TwitchAlert { avatar: self.avatars.get(&queued.author).cloned(), emotes, ..queued.alert.clone() }

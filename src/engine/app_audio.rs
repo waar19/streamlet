@@ -12,8 +12,8 @@
 //!
 //! En macOS todavía no existe: no se abre nada.
 
-use super::audio::{AudioInput, Mixer};
-use crate::config::{AppAudio, AudioSettings};
+use super::audio::{AudioInput, CHANNEL_FIRST_APP, CHANNEL_SYSTEM, CaptureClock, Mixer};
+use crate::config::{AppAudio, AudioSettings, Routes};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,15 +67,71 @@ enum Group {
     System,
 }
 
+/// Etiquetas de canal de las apps (ver `assign_tags`).
+#[derive(Default)]
+struct Tags {
+    by_app: HashMap<u64, u8>,
+    /// La siguiente sin estrenar (0 = aún ninguna).
+    next: u8,
+}
+
+/// Etiqueta de canal de cada app de los ajustes: estable mientras la app siga
+/// y nunca reutilizada. Una grabación con pistas separadas fija sus pistas al
+/// empezar; si una app nueva heredara la etiqueta de otra quitada, su audio
+/// acabaría en la pista con el nombre de aquella. Agotadas, 0 (sin pista propia).
+fn assign_tags(tags: &mut Tags, apps: &[AppAudio]) {
+    tags.by_app.retain(|id, _| apps.iter().any(|a| a.id == *id));
+    for app in apps {
+        if !tags.by_app.contains_key(&app.id) {
+            let tag = match tags.next.max(CHANNEL_FIRST_APP) {
+                u8::MAX => 0,
+                tag => {
+                    tags.next = tag + 1;
+                    tag
+                }
+            };
+            tags.by_app.insert(app.id, tag);
+        }
+    }
+}
+
 /// Lo que piden los ajustes.
 #[derive(Clone, Default)]
 struct Want {
     apps: Vec<AppAudio>,
     /// Volumen y silencio de «Audio del sistema» cuando lo arma este módulo.
     system: Option<(f32, bool)>,
+    system_routes: Routes,
+    /// Etiqueta de canal de cada app (ver `assign_tags`).
+    tags: HashMap<u64, u8>,
 }
 
 impl Want {
+    fn new(audio: &AudioSettings, tags: &HashMap<u64, u8>) -> Self {
+        Self {
+            apps: audio.apps.clone(),
+            system: owns_system(audio).then_some((audio.system_volume, audio.system_muted)),
+            system_routes: audio.system_routes,
+            tags: tags.clone(),
+        }
+    }
+
+    /// Volumen, silencio, salidas y canal de un flujo del grupo.
+    fn configure(&self, group: Group, input: &AudioInput) {
+        let (volume, muted) = self.volume(group);
+        input.set_volume(volume);
+        input.set_muted(muted);
+        let (routes, tag) = match group {
+            Group::App(id) => (
+                self.apps.iter().find(|a| a.id == id).map_or_else(Routes::default, |a| a.routes),
+                self.tags.get(&id).copied().unwrap_or(0),
+            ),
+            Group::System => (self.system_routes, CHANNEL_SYSTEM),
+        };
+        input.set_routes(routes.stream, routes.record);
+        input.set_channel(tag);
+    }
+
     fn volume(&self, group: Group) -> (f32, bool) {
         match group {
             Group::App(id) => self.apps.iter().find(|a| a.id == id).map_or((1.0, true), |a| (a.volume, a.muted)),
@@ -94,6 +150,7 @@ struct Shared {
     mixer: Weak<Mixer>,
     want: Mutex<Want>,
     groups: Mutex<HashMap<Group, HashMap<u32, Stream>>>,
+    tags: Mutex<Tags>,
     /// Flujos que se están abriendo (ver `sync`).
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     opening: Mutex<HashSet<u32>>,
@@ -114,6 +171,7 @@ impl AppChannels {
             mixer: Arc::downgrade(mixer),
             want: Mutex::default(),
             groups: Mutex::default(),
+            tags: Mutex::default(),
             opening: Mutex::default(),
             warned: Mutex::default(),
             stop: AtomicBool::new(false),
@@ -145,21 +203,25 @@ impl AppChannels {
 
     /// Aplica los ajustes: volúmenes al momento; las capturas, en el hilo.
     pub fn apply(&self, audio: &AudioSettings) {
-        let want = Want {
-            apps: audio.apps.clone(),
-            system: owns_system(audio).then_some((audio.system_volume, audio.system_muted)),
+        let want = {
+            let mut tags = self.shared.tags.lock();
+            assign_tags(&mut tags, &audio.apps);
+            Want::new(audio, &tags.by_app)
         };
         for (group, streams) in self.shared.groups.lock().iter() {
-            let (volume, muted) = want.volume(*group);
             for stream in streams.values() {
-                stream.input.set_volume(volume);
-                stream.input.set_muted(muted);
+                want.configure(*group, &stream.input);
             }
         }
         *self.shared.want.lock() = want;
         if let Some(wake) = self.wake.lock().as_ref() {
             let _ = wake.send(());
         }
+    }
+
+    /// Etiqueta de canal de una app de los ajustes (0 si no tiene canal).
+    pub fn channel_tag(&self, app_id: u64) -> u8 {
+        self.shared.tags.lock().by_app.get(&app_id).copied().unwrap_or(0)
     }
 
     /// Niveles de cada canal de app (en el orden de los ajustes) y, si lo arma
@@ -236,7 +298,11 @@ fn sync(shared: &Arc<Shared>) -> bool {
         shared.opening.lock().insert(id);
         let input = Arc::new(AudioInput::default());
         let sink = input.clone();
-        let push = move |samples: &[f32]| sink.push_interleaved(samples, 2, Some(std::time::Instant::now()));
+        let clock = Mutex::new(CaptureClock::default());
+        let push = move |samples: &[f32], pts: Option<Duration>| {
+            let at = clock.lock().stamp(pts, samples.len() / 2, std::time::Instant::now());
+            sink.push_interleaved(samples, 2, Some(at));
+        };
         let weak = Arc::downgrade(shared);
         let mixer = Arc::downgrade(&mixer);
         let spawned = std::thread::Builder::new().name("midulive-app-audio-open".into()).spawn(move || {
@@ -253,9 +319,7 @@ fn sync(shared: &Arc<Shared>) -> bool {
             match opened {
                 Ok(capture) => {
                     // Con el volumen de ahora, no el de cuando empezó a abrirse.
-                    let (volume, muted) = shared.want.lock().volume(group);
-                    input.set_volume(volume);
-                    input.set_muted(muted);
+                    shared.want.lock().configure(group, &input);
                     mixer.add_input(&input);
                     shared.groups.lock().entry(group).or_default().insert(id, Stream { input, capture });
                 }
@@ -324,6 +388,7 @@ mod tests {
         let want = Want {
             apps: vec![AppAudio { id: 7, app: "firefox".into(), name: "Firefox".into(), ..AppAudio::default() }],
             system: Some((1.0, false)),
+            ..Want::default()
         };
         let streams = [stream(10, "firefox"), stream(11, "firefox"), stream(12, "spotify")];
         let desired = desired(&want, &streams);
@@ -337,5 +402,42 @@ mod tests {
         // Sin «Audio del sistema» activo, sólo el canal de la app.
         let desired = super::desired(&Want { system: None, ..want }, &streams);
         assert!(!desired.contains_key(&Group::System));
+    }
+
+    #[test]
+    fn routes_reach_every_stream_of_a_channel() {
+        let mut audio = AudioSettings { system_enabled: true, ..AudioSettings::default() };
+        audio.apps.push(AppAudio { id: 7, app: "spotify".into(), name: "Spotify".into(), ..AppAudio::default() });
+        audio.apps[0].routes.record = false;
+        audio.apps[0].volume = 0.5;
+        let mut tags = Tags::default();
+        assign_tags(&mut tags, &audio.apps);
+        let want = Want::new(&audio, &tags.by_app);
+        let (a, b, c) = (AudioInput::default(), AudioInput::default(), AudioInput::default());
+        want.configure(Group::App(7), &a);
+        want.configure(Group::App(7), &b);
+        want.configure(Group::System, &c);
+        for input in [&a, &b] {
+            assert_eq!(input.routes(), (true, false), "todo el canal sale sólo en el directo");
+            assert_eq!(input.channel(), CHANNEL_FIRST_APP);
+            assert_eq!(input.volume(), 0.5);
+        }
+        assert_eq!(c.routes(), (true, true));
+        assert_eq!(c.channel(), CHANNEL_SYSTEM);
+    }
+
+    #[test]
+    fn channel_tags_survive_removing_another_app() {
+        let app = |id| AppAudio { id, app: format!("app{id}"), ..AppAudio::default() };
+        let mut tags = Tags::default();
+        assign_tags(&mut tags, &[app(7), app(9)]);
+        assert_eq!((tags.by_app[&7], tags.by_app[&9]), (CHANNEL_FIRST_APP, CHANNEL_FIRST_APP + 1));
+        assign_tags(&mut tags, &[app(9)]);
+        assert_eq!(tags.by_app.get(&7), None);
+        assert_eq!(tags.by_app[&9], CHANNEL_FIRST_APP + 1, "la otra app conserva su pista");
+        // En mitad de una grabación, la pista de la app quitada sigue en el
+        // archivo: una app nueva nunca hereda su etiqueta.
+        assign_tags(&mut tags, &[app(9), app(11)]);
+        assert_eq!(tags.by_app[&11], CHANNEL_FIRST_APP + 2, "una etiqueta no se reutiliza");
     }
 }

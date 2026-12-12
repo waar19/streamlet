@@ -229,11 +229,9 @@ fn label_screens(displays: &[DisplayInfo], names: &HashMap<u32, String>, main: u
                 title.clone()
             };
             let (w, h) = (d.width, d.height);
-            let detail = if d.id == main {
-                trf!("{w}×{h} puntos · principal", "{w}×{h} points · main")
-            } else {
-                trf!("{w}×{h} puntos", "{w}×{h} points")
-            };
+            // macOS da el tamaño en puntos; Linux y Windows, en píxeles.
+            let size = if cfg!(target_os = "macos") { trf!("{w}×{h} puntos", "{w}×{h} points") } else { format!("{w}×{h} px") };
+            let detail = if d.id == main { trf!("{size} · principal", "{size} · main") } else { size };
             let uuid = (!d.uuid.is_empty()).then(|| d.uuid.clone());
             ScreenOption { id: d.id, uuid, title, detail }
         })
@@ -345,8 +343,13 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
 }
 
 pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
-    let scene_id = m.config.active_scene().id;
-    let current = m.config.active_scene().name.clone();
+    let id = m.config.active_scene;
+    rename_scene_id(m, id, window, cx);
+}
+
+/// Renombra una escena sin cambiar la que está activa (y en directo).
+pub fn rename_scene_id(m: &mut MainView, scene_id: u64, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(current) = m.config.scenes.iter().find(|s| s.id == scene_id).map(|s| s.name.clone()) else { return };
     let input = cx.new(|cx| InputState::new(window, cx).default_value(current).placeholder(tr("Nombre de la escena", "Scene name")));
     let main = cx.entity().downgrade();
     input.update(cx, |state, cx| state.focus(window, cx));
@@ -1021,9 +1024,12 @@ impl SourceEditor {
             row(
                 tr("Avisar de", "Alert on"),
                 h_flex()
-                    .gap_4()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_1()
                     .child(event("alert-subs", tr("Suscripciones", "Subscriptions"), style.subscriptions, |s, on| s.subscriptions = on))
                     .child(event("alert-resubs", tr("Renovaciones", "Resubscriptions"), style.resubscriptions, |s, on| s.resubscriptions = on))
+                    .child(event("alert-follows", tr("Nuevos seguidores", "New followers"), style.follows, |s, on| s.follows = on))
                     .child(event("alert-gifts", tr("Regalos", "Gifts"), style.gifts, |s, on| s.gifts = on)),
                 app,
             ),
@@ -2114,7 +2120,7 @@ mod tests {
         let screens = label_screens(&displays, &names, 4);
         let titles: Vec<&str> = screens.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Elgato Prompter", "DELL P2419H (1)", "DELL P2419H (2)", "Pantalla 4"]);
-        assert_eq!(screens[1].detail, "1920×1080 puntos · principal");
-        assert_eq!(screens[0].detail, "1024×600 puntos");
+        assert_eq!(screens[1].detail, "1920×1080 px · principal");
+        assert_eq!(screens[0].detail, "1024×600 px");
     }
 }

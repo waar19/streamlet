@@ -2,7 +2,7 @@
 //! de macOS. Sirven para pruebas y para la vista previa mientras no haya un
 //! camino por la GPU (en macOS los buffers son IOSurface compartidas con Metal).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Formatos de píxel, con los mismos códigos que CoreVideo.
 pub mod format {
@@ -31,6 +31,25 @@ struct Frame {
     pixel_format: u32,
     matrix: ColorMatrix,
     planes: Vec<PlaneData>,
+    /// Pool al que vuelve su memoria al soltarse (ver `BufferPool`).
+    recycle: Option<Weak<Spare>>,
+}
+
+/// Memoria de frames ya soltados, lista para el siguiente.
+type Spare = Mutex<Vec<Vec<PlaneData>>>;
+
+/// Frames de reserva que guarda un pool: los que circulan a la vez (captura,
+/// GPU, codificador, vista previa) sin que la memoria crezca sin límite.
+const MAX_SPARE: usize = 4;
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let Some(spare) = self.recycle.take().and_then(|weak| weak.upgrade()) else { return };
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < MAX_SPARE {
+            spare.push(std::mem::take(&mut self.planes));
+        }
+    }
 }
 
 impl Frame {
@@ -49,7 +68,7 @@ impl Frame {
             }
             _ => return None,
         };
-        Some(Self { width, height, pixel_format, matrix, planes })
+        Some(Self { width, height, pixel_format, matrix, planes, recycle: None })
     }
 }
 
@@ -184,11 +203,16 @@ pub enum ColorMatrix {
 }
 
 /// Crea buffers del mismo tamaño y formato (en macOS, un `CVPixelBufferPool`).
+/// La memoria de un buffer soltado vuelve al pool y se reutiliza sin borrarla:
+/// quien escribe el buffer escribe todas sus filas (captura, lectura de la GPU).
+/// Evita reservar y poner a cero decenas de MB por frame (a 4K, un `mmap` y
+/// miles de fallos de página cada vez).
 pub struct BufferPool {
     pub width: u32,
     pub height: u32,
     pixel_format: u32,
     matrix: ColorMatrix,
+    spare: Arc<Spare>,
 }
 
 impl BufferPool {
@@ -197,7 +221,7 @@ impl BufferPool {
             return None;
         }
         Frame::new(1, 1, pixel_format, matrix)?;
-        Some(Self { width, height, pixel_format, matrix })
+        Some(Self { width, height, pixel_format, matrix, spare: Arc::default() })
     }
 
     pub fn release_unused(&self) {}
@@ -207,7 +231,25 @@ impl BufferPool {
     }
 
     pub fn next_mut(&self) -> Option<PixelBufferMut> {
-        Frame::new(self.width as usize, self.height as usize, self.pixel_format, self.matrix).map(PixelBufferMut)
+        let reused = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut frame = match reused {
+            Some(planes) => Frame {
+                width: self.width as usize,
+                height: self.height as usize,
+                pixel_format: self.pixel_format,
+                matrix: self.matrix,
+                planes,
+                recycle: None,
+            },
+            None => Frame::new(self.width as usize, self.height as usize, self.pixel_format, self.matrix)?,
+        };
+        frame.recycle = Some(Arc::downgrade(&self.spare));
+        Some(PixelBufferMut(frame))
+    }
+
+    /// Frames de reserva guardados (para pruebas).
+    pub fn spare_count(&self) -> usize {
+        self.spare.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -235,6 +277,37 @@ mod tests {
         assert_eq!(shared.clone(), shared);
         assert_eq!(shared.lock_read().unwrap().plane(0).unwrap().row(0, 4), &[200, 0, 0, 0]);
         assert!(shared.is_bt601());
+    }
+
+    #[test]
+    fn a_released_frame_is_reused_without_a_new_allocation() {
+        let pool = BufferPool::new(64, 32, format::NV12_VIDEO, ColorMatrix::Bt709).unwrap();
+        let first = pool.next().unwrap();
+        let address = first.plane_bytes(0).unwrap().0.as_ptr();
+        let held = first.clone();
+        drop(first);
+        let second = pool.next().unwrap();
+        let second_address = second.plane_bytes(0).unwrap().0.as_ptr();
+        assert_ne!(second_address, address, "en uso: no se recicla");
+        drop((held, second));
+        assert_eq!(pool.spare_count(), 2);
+        let third = pool.next().unwrap();
+        let reused = third.plane_bytes(0).unwrap().0.as_ptr();
+        assert!(reused == address || reused == second_address, "la memoria liberada vuelve al pool");
+        assert_eq!(pool.spare_count(), 1);
+        assert_eq!((third.width(), third.height(), third.pixel_format()), (64, 32, format::NV12_VIDEO));
+    }
+
+    #[test]
+    fn the_pool_keeps_only_a_few_spare_frames() {
+        let pool = BufferPool::new(8, 8, format::BGRA, ColorMatrix::Bt709).unwrap();
+        let frames: Vec<_> = (0..20).map(|_| pool.next().unwrap()).collect();
+        drop(frames);
+        assert!(pool.spare_count() <= MAX_SPARE);
+        // Un buffer que sobrevive a su pool simplemente se libera.
+        let orphan = pool.next().unwrap();
+        drop(pool);
+        drop(orphan);
     }
 
     #[test]

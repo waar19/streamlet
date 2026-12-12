@@ -77,6 +77,16 @@ pub enum Vendor {
 }
 
 impl Vendor {
+    /// Identificador PCI del fabricante (el que piden servicios como Twitch).
+    pub fn pci_id(self) -> u16 {
+        match self {
+            Vendor::Nvidia => 0x10de,
+            Vendor::Amd => 0x1002,
+            Vendor::Intel => 0x8086,
+            Vendor::Other(id) => id,
+        }
+    }
+
     fn from_pci(id: u16) -> Self {
         match id {
             0x10de => Vendor::Nvidia,
@@ -198,6 +208,14 @@ pub fn start() {
     }
     super::process::spawn_detached("midulive-hw-probe", || {
         report_blocking();
+        // La prueba de cada codificador tarda (hasta 5 s si un driver se
+        // atasca): mejor ahora que al pulsar «Iniciar transmisión».
+        use super::video_encode as ve;
+        for codec in [ve::Codec::H264, ve::Codec::Hevc] {
+            for backend in ve::candidates(codec, true) {
+                ve::works(backend, codec);
+            }
+        }
     });
 }
 

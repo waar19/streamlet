@@ -410,6 +410,7 @@ impl Engine {
         if let Some(e) = session.and_then(|s| s.enhanced.as_ref()) {
             for t in &e.tracks {
                 stats.frames_failed += t.encoder.frames_failed();
+                stats.frames_dropped += t.encoder.frames_dropped();
                 stats.encoders.push(EncoderStatus {
                     canvas: t.canvas,
                     kind: t.kind,

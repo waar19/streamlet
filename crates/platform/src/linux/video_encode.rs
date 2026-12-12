@@ -12,7 +12,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -87,6 +87,20 @@ pub struct Settings {
     pub prefer_hardware: bool,
 }
 
+/// Preset de x264 según lo que tiene que mover cada hilo del procesador (megapíxeles
+/// por segundo): un portátil de 4 hilos no aguanta 1080p60 en `veryfast` y
+/// perdería imágenes. Con hilos de sobra, la grabación gana calidad por bit.
+pub fn x264_preset(width: u32, height: u32, fps: u32, threads: usize, real_time: bool) -> &'static str {
+    let per_thread = f64::from(width) * f64::from(height) * f64::from(fps.max(1)) / 1e6 / threads.max(1) as f64;
+    // En directo nunca más lento que `veryfast`: el juego también quiere el procesador.
+    match per_thread {
+        p if p <= 8.0 && real_time => "veryfast",
+        p if p <= 8.0 => "faster",
+        p if p <= 16.0 => "superfast",
+        _ => "ultrafast",
+    }
+}
+
 /// Una unidad de acceso codificada, en Annex-B.
 pub struct Packet<'a> {
     pub data: &'a [u8],
@@ -157,6 +171,26 @@ fn probe(backend: Backend, codec: Codec) -> bool {
     ok
 }
 
+/// La cola delante del codificador. Grabando (sin prisa) cabe medio segundo
+/// de frames antes de perder ninguno. Un codificador lento pierde los más
+/// viejos en vez de bloquear al compositor (y con él el preview y los demás
+/// lienzos); cada uno perdido suma en `dropped`.
+fn frame_queue(real_time: bool, dropped: Arc<AtomicU64>) -> Result<gst::Element, String> {
+    let queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", if real_time { 3u32 } else { 30 })
+        .property("max-size-time", 0u64)
+        .property("max-size-bytes", 0u32)
+        .property_from_str("leaky", "downstream")
+        .build()
+        .map_err(|e| e.to_string())?;
+    // Llena: avisa (`overrun`) y a continuación tira el frame más viejo.
+    queue.connect("overrun", false, move |_| {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        None
+    });
+    Ok(queue)
+}
+
 pub struct VideoEncoder {
     pipeline: gst::Pipeline,
     src: gst::Pad,
@@ -165,6 +199,12 @@ pub struct VideoEncoder {
     info: Mutex<Option<gst_video::VideoInfo>>,
     failed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    opened: std::time::Instant,
+    /// Ms desde `opened` del último paquete que salió (ver `StallWatch`).
+    last_output_ms: Arc<std::sync::atomic::AtomicU64>,
+    watch: Mutex<StallWatch>,
+    /// Frames perdidos en la cola porque el codificador no daba abasto.
+    dropped: Arc<AtomicU64>,
 }
 
 impl VideoEncoder {
@@ -196,12 +236,8 @@ impl VideoEncoder {
         configure(&encoder, backend, s);
 
         // Sin frames B en ningún caso: PTS = DTS y menos latencia.
-        let queue = gst::ElementFactory::make("queue")
-            .property("max-size-buffers", 3u32)
-            .property("max-size-time", 0u64)
-            .property("max-size-bytes", 0u32)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let dropped = Arc::new(AtomicU64::new(0));
+        let queue = frame_queue(s.real_time, dropped.clone())?;
         let size = gst::ElementFactory::make("capsfilter")
             .property(
                 "caps",
@@ -224,6 +260,9 @@ impl VideoEncoder {
             out = out.field("profile", profile);
         }
         let out = gst::ElementFactory::make("capsfilter").property("caps", out.build()).build().map_err(|e| e.to_string())?;
+        let opened = std::time::Instant::now();
+        let last_output_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let output_seen = last_output_ms.clone();
         let sink = gst_app::AppSink::builder().sync(false).build();
         sink.set_property("async", false);
         sink.set_callbacks(
@@ -242,6 +281,7 @@ impl VideoEncoder {
                         _ => 0,
                     };
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    output_seen.store(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
                     on_packet(Packet { data: &map, pts_ms, keyframe });
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -271,7 +311,24 @@ impl VideoEncoder {
             s.bitrate_kbps,
             if s.real_time { ", directo" } else { "" }
         );
-        Ok(Self { pipeline, src, encoder, backend, info: Mutex::new(None), failed, stop })
+        Ok(Self {
+            pipeline,
+            src,
+            encoder,
+            backend,
+            info: Mutex::new(None),
+            failed,
+            stop,
+            opened,
+            last_output_ms,
+            watch: Mutex::default(),
+            dropped,
+        })
+    }
+
+    /// Frames que el codificador no llegó a procesar a tiempo (perdidos).
+    pub fn frames_dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     pub fn backend(&self) -> Backend {
@@ -281,6 +338,13 @@ impl VideoEncoder {
     /// Codifica un frame NV12. `keyframe` fuerza un keyframe en él.
     pub fn push(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64, keyframe: bool) -> bool {
         if self.failed() {
+            return false;
+        }
+        let now = self.opened.elapsed().as_millis() as u64;
+        let hung = self.watch.lock().is_ok_and(|mut w| w.stalled(now, self.last_output_ms.load(Ordering::Relaxed)));
+        if hung {
+            log::warn!("Codificador {}: {} s sin producir nada; se crea otro", self.backend.label(), STALL_MS / 1000);
+            self.failed.store(true, Ordering::Relaxed);
             return false;
         }
         let (w, h) = (frame.width() as u32, frame.height() as u32);
@@ -332,11 +396,11 @@ impl VideoEncoder {
 
     /// Cambia el bitrate en marcha (bitrate dinámico).
     pub fn set_bitrate(&self, kbps: u32) -> bool {
-        if self.encoder.find_property("bitrate").is_none() {
-            return false;
+        let mut ok = true;
+        for name in rate_properties(self.backend) {
+            ok &= set_num(&self.encoder, name, kbps);
         }
-        self.encoder.set_property("bitrate", kbps);
-        true
+        ok
     }
 
     /// El codificador dio un error y no sirve: hay que crear otro.
@@ -353,38 +417,100 @@ impl Drop for VideoEncoder {
     }
 }
 
+/// Una opción de texto, si existe y si esta versión conoce el valor: un valor
+/// de enumeración desconocido haría fallar (y cerrar) al codificador.
+fn set_str(e: &gst::Element, name: &str, value: &str) {
+    let Some(spec) = e.find_property(name) else { return };
+    let known = if let Some(choices) = spec.downcast_ref::<gst::glib::ParamSpecEnum>() {
+        choices.enum_class().value_by_nick(value).is_some()
+    } else if let Some(flags) = spec.downcast_ref::<gst::glib::ParamSpecFlags>() {
+        // Varias opciones a la vez: "a+b".
+        let class = flags.flags_class();
+        value.split('+').all(|nick| class.value_by_nick(nick).is_some())
+    } else {
+        spec.value_type() == String::static_type()
+    };
+    if !known {
+        log::debug!("{}: {name}={value} no existe en esta versión", e.name());
+        return;
+    }
+    e.set_property_from_str(name, value);
+}
+
+/// Un número, sea cual sea el tipo entero de la propiedad en esta versión.
+fn set_num(e: &gst::Element, name: &str, value: u32) -> bool {
+    let Some(spec) = e.find_property(name) else { return false };
+    let ty = spec.value_type();
+    if ty == u32::static_type() {
+        e.set_property(name, value);
+    } else if ty == i32::static_type() {
+        e.set_property(name, value.min(i32::MAX as u32) as i32);
+    } else if ty == u64::static_type() {
+        e.set_property(name, u64::from(value));
+    } else if ty == i64::static_type() {
+        e.set_property(name, i64::from(value));
+    } else {
+        return false;
+    }
+    true
+}
+
+fn set_bool(e: &gst::Element, name: &str, value: bool) {
+    if e.find_property(name).is_some_and(|p| p.value_type() == bool::static_type()) {
+        e.set_property(name, value);
+    }
+}
+
+/// Sin paquetes durante este tiempo, con frames entrando, el codificador se
+/// colgó (driver, GPU reiniciada…): se da por fallido para crear otro.
+const STALL_MS: u64 = 8_000;
+
+/// Vigila que lo que entra acabe saliendo. Sólo cuenta mientras entran frames
+/// seguidos: tras una pausa, un codificador puede guardar frames sin sacarlos.
+#[derive(Default)]
+struct StallWatch {
+    /// Desde cuándo hay frames dentro sin que haya salido nada.
+    since: Option<u64>,
+    last_push: u64,
+}
+
+impl StallWatch {
+    /// Un frame entra en `now`; el último paquete salió en `last_output`.
+    fn stalled(&mut self, now: u64, last_output: u64) -> bool {
+        let pause = now.saturating_sub(self.last_push) > 1_000;
+        self.last_push = now;
+        match self.since {
+            Some(since) if !pause && last_output < since => now - since > STALL_MS,
+            _ => {
+                self.since = Some(now);
+                false
+            }
+        }
+    }
+}
+
+/// Lo que hay que cambiar para bajar o subir el bitrate en marcha. AMF y
+/// Quick Sync tienen además un máximo: si se quedara en el inicial, los picos
+/// seguirían llegando a él y el recorte no aliviaría la red.
+fn rate_properties(backend: Backend) -> &'static [&'static str] {
+    match backend {
+        Backend::Amf | Backend::Qsv => &["bitrate", "max-bitrate"],
+        _ => &["bitrate"],
+    }
+}
+
 /// Las propiedades de cada codificador. Sólo se tocan las que existen (cambian
 /// entre versiones de GStreamer).
 fn configure(e: &gst::Element, backend: Backend, s: &Settings) {
-    let set_str = |name: &str, value: &str| {
-        if e.find_property(name).is_some() {
-            e.set_property_from_str(name, value);
-        }
-    };
-    // Un número, sea cual sea el tipo entero de la propiedad en esta versión.
-    let set_num = |name: &str, value: u32| {
-        let Some(spec) = e.find_property(name) else { return };
-        let ty = spec.value_type();
-        if ty == u32::static_type() {
-            e.set_property(name, value);
-        } else if ty == i32::static_type() {
-            e.set_property(name, value as i32);
-        } else if ty == u64::static_type() {
-            e.set_property(name, u64::from(value));
-        } else if ty == i64::static_type() {
-            e.set_property(name, i64::from(value));
-        }
-    };
-    let set_bool = |name: &str, value: bool| {
-        if e.find_property(name).is_some_and(|p| p.value_type() == bool::static_type()) {
-            e.set_property(name, value);
-        }
-    };
+    let set_str = |name: &str, value: &str| set_str(e, name, value);
+    let set_num = |name: &str, value: u32| set_num(e, name, value);
+    let set_bool = |name: &str, value: bool| set_bool(e, name, value);
     let gop = s.keyframe_interval.max(1);
     match backend {
         Backend::Amf => {
-            set_num("bitrate", s.bitrate_kbps);
-            set_num("max-bitrate", s.bitrate_kbps);
+            for name in rate_properties(backend) {
+                set_num(name, s.bitrate_kbps);
+            }
             set_num("gop-size", gop);
             set_num("b-frames", 0);
             set_str("rate-control", if s.cbr { "cbr" } else { "vbr" });
@@ -392,8 +518,9 @@ fn configure(e: &gst::Element, backend: Backend, s: &Settings) {
             set_str("preset", if s.real_time { "speed" } else { "balanced" });
         }
         Backend::Qsv => {
-            set_num("bitrate", s.bitrate_kbps);
-            set_num("max-bitrate", s.bitrate_kbps);
+            for name in rate_properties(backend) {
+                set_num(name, s.bitrate_kbps);
+            }
             set_num("gop-size", gop);
             set_num("b-frames", 0);
             set_str("rate-control", if s.cbr { "cbr" } else { "vbr" });
@@ -408,19 +535,22 @@ fn configure(e: &gst::Element, backend: Backend, s: &Settings) {
             set_bool("low-latency", s.real_time);
         }
         Backend::X264 => {
-            e.set_property("bitrate", s.bitrate_kbps);
-            e.set_property("key-int-max", gop);
-            e.set_property("bframes", 0u32);
-            set_str("speed-preset", if s.real_time { "veryfast" } else { "faster" });
+            set_num("bitrate", s.bitrate_kbps);
+            set_num("key-int-max", gop);
+            set_num("bframes", 0);
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            set_str("speed-preset", x264_preset(s.width, s.height, s.fps, threads, s.real_time));
             if s.real_time {
                 set_str("tune", "zerolatency");
             }
             set_str("pass", "cbr");
             // Sin keyframes por cambio de escena: los decide la app (alineados
             // entre las calidades de una conexión).
-            e.set_property("option-string", "scenecut=0");
+            if e.find_property("option-string").is_some() {
+                e.set_property("option-string", "scenecut=0");
+            }
             // Búfer VBV: 1 s en CBR, 2 s con bitrate medio.
-            e.set_property("vbv-buf-capacity", if s.cbr { 1000u32 } else { 2000 });
+            set_num("vbv-buf-capacity", if s.cbr { 1000 } else { 2000 });
             // CBR de verdad (con relleno), como piden las plataformas: si no,
             // una escena quieta baja mucho del bitrate pedido.
             if s.cbr {
@@ -428,29 +558,24 @@ fn configure(e: &gst::Element, backend: Backend, s: &Settings) {
             }
         }
         Backend::VaApi => {
-            e.set_property("bitrate", s.bitrate_kbps);
-            e.set_property("key-int-max", gop);
-            e.set_property("b-frames", 0u32);
+            set_num("bitrate", s.bitrate_kbps);
+            set_num("key-int-max", gop);
+            set_num("b-frames", 0);
             set_str("rate-control", if s.cbr { "cbr" } else { "vbr" });
             // 1 = máxima calidad … 7 = máxima velocidad.
-            if e.find_property("target-usage").is_some() {
-                e.set_property("target-usage", if s.real_time { 6u32 } else { 4 });
-            }
+            set_num("target-usage", if s.real_time { 6 } else { 4 });
         }
         Backend::Nvenc => {
-            e.set_property("bitrate", s.bitrate_kbps);
-            if e.find_property("gop-size").is_some() {
-                e.set_property("gop-size", gop as i32);
-            }
-            if e.find_property("bframes").is_some() {
-                e.set_property("bframes", 0u32);
-            }
+            set_num("bitrate", s.bitrate_kbps);
+            set_num("gop-size", gop);
+            set_num("bframes", 0);
             set_str("rc-mode", if s.cbr { "cbr" } else { "vbr" });
             if s.real_time {
-                if e.find_property("zerolatency").is_some() {
-                    e.set_property("zerolatency", true);
-                }
+                set_bool("zerolatency", true);
+                // El codificador antiguo (nvh264enc) y el nuevo (nvcudah264enc) nombran distinto los modos.
                 set_str("preset", "low-latency-hq");
+                set_str("preset", "p4");
+                set_str("tune", "low-latency");
             }
         }
     }
@@ -535,6 +660,26 @@ fn copy_nv12(frame: &PixelBuffer, info: &gst_video::VideoInfo, pts_ms: u64, dura
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_live_bitrate_change_also_moves_the_peak_limit() {
+        use super::{Backend, rate_properties};
+        assert_eq!(rate_properties(Backend::Amf), ["bitrate", "max-bitrate"]);
+        assert_eq!(rate_properties(Backend::Qsv), ["bitrate", "max-bitrate"]);
+        assert_eq!(rate_properties(Backend::X264), ["bitrate"]);
+    }
+    #[test]
+    fn the_x264_preset_follows_the_processor() {
+        use super::x264_preset as preset;
+        // Un portátil de 4 hilos: 720p30 cabe en veryfast; 1080p60, no.
+        assert_eq!(preset(1280, 720, 30, 4, true), "veryfast");
+        assert_eq!(preset(1920, 1080, 60, 4, true), "ultrafast");
+        assert_eq!(preset(1920, 1080, 30, 4, true), "superfast");
+        // De sobra: la grabación gana calidad; el directo se queda en veryfast.
+        assert_eq!(preset(1920, 1080, 30, 32, true), "veryfast");
+        assert_eq!(preset(1920, 1080, 30, 32, false), "faster");
+        assert_eq!(preset(1920, 1080, 60, 16, false), "faster");
+        assert_eq!(preset(1920, 1080, 60, 16, true), "veryfast");
+    }
     use super::*;
     use std::time::Duration;
     use crate::cv::{BufferPool, ColorMatrix, format};
@@ -551,6 +696,34 @@ mod tests {
             lock.plane_mut(1).unwrap().data.fill(128);
         }
         f.into_shared()
+    }
+
+    /// Un codificador que no da abasto pierde frames en su cola: se cuentan
+    /// para poder decir por qué se corta la imagen.
+    #[test]
+    fn frames_lost_before_a_slow_encoder_are_counted() {
+        gst_util::init().unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let queue = frame_queue(true, dropped.clone()).unwrap();
+        let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        // Un sumidero que sincroniza contra el reloj y está en pausa no consume
+        // nada tras el primer frame: como un codificador atascado.
+        let sink = gst::ElementFactory::make("fakesink").property("sync", true).build().unwrap();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([src.upcast_ref(), &queue, &sink]).unwrap();
+        gst::Element::link_many([src.upcast_ref(), &queue, &sink]).unwrap();
+        pipeline.set_state(gst::State::Paused).unwrap();
+        for i in 0..12u64 {
+            let mut buffer = gst::Buffer::with_size(16).unwrap();
+            buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_seconds(i));
+            src.push_buffer(buffer).unwrap();
+        }
+        let counted = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            dropped.load(Ordering::Relaxed) >= 6
+        });
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(counted, "perdidos: {}", dropped.load(Ordering::Relaxed));
     }
 
     /// El frame prestado se lee igual que el copiado, plano por plano.
@@ -582,6 +755,39 @@ mod tests {
         drop(source);
         drop(copied);
         assert!(read(&wrapped)[0].iter().any(|v| *v != 0), "frame {id:x}");
+    }
+
+    #[test]
+    fn an_unknown_option_value_is_skipped() {
+        gst_util::init().unwrap();
+        let Ok(e) = gst::ElementFactory::make("x264enc").build() else { return };
+        set_str(&e, "speed-preset", "rapidisimo");
+        assert_eq!(e.property_value("speed-preset").serialize().unwrap().as_str(), "medium");
+        set_str(&e, "speed-preset", "veryfast");
+        assert_eq!(e.property_value("speed-preset").serialize().unwrap().as_str(), "veryfast");
+        set_str(&e, "no-existe", "x");
+        // «tune» es de banderas, no de enumeración.
+        set_str(&e, "tune", "zerolatency");
+        assert!(e.property_value("tune").serialize().unwrap().to_lowercase().contains("latency"));
+        set_str(&e, "tune", "inventada");
+        set_num(&e, "bitrate", 4500);
+        assert_eq!(e.property::<u32>("bitrate"), 4500);
+    }
+
+    #[test]
+    fn an_encoder_with_no_output_for_a_while_has_stalled() {
+        // Frames cada 33 ms y nada sale: a los 8 s, colgado.
+        let mut watch = StallWatch::default();
+        let stalled_at = (0..400u64).map(|i| i * 33).find(|&t| watch.stalled(t, 0));
+        assert!(stalled_at.is_some_and(|t| t > STALL_MS && t < STALL_MS + 100), "{stalled_at:?}");
+        // Si va saliendo, nunca.
+        let mut watch = StallWatch::default();
+        assert!((0..1000u64).map(|i| i * 33).all(|t| !watch.stalled(t, t.saturating_sub(100))));
+        // Tras una pausa larga sin frames, no cuenta el tiempo de la pausa.
+        let mut watch = StallWatch::default();
+        assert!(!watch.stalled(0, 0));
+        assert!(!watch.stalled(20_000, 0));
+        assert!(!watch.stalled(20_033, 0));
     }
 
     /// Cada backend disponible: 60 frames, keyframe al principio y cuando se pide.
@@ -616,8 +822,10 @@ mod tests {
                 .unwrap();
                 let started = std::time::Instant::now();
                 for i in 0..60u64 {
-                    // Entrada 1920x1080: el codificador escala a 1280x720.
+                    // Entrada 1920x1080: el codificador escala a 1280x720. Al ritmo
+                    // de un directo: más deprisa, la cola descarta los más viejos.
                     assert!(enc.push(&frame(1920, 1080, (i * 3) as u8), i * 33, 33, i == 30));
+                    std::thread::sleep(Duration::from_millis(33));
                 }
                 let until = std::time::Instant::now() + Duration::from_secs(5);
                 while got.lock().unwrap().len() < 60 && std::time::Instant::now() < until {

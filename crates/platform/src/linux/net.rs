@@ -1,0 +1,274 @@
+//! La red y la energía del equipo: ajustes del socket de la emisión, cómo
+//! sale a internet (cable, wifi, datos móviles) y si va con batería.
+
+use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
+/// Por dónde sale el equipo a internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Wired,
+    Wireless,
+    /// Datos móviles (un módem 4G/5G o el teléfono por USB).
+    Mobile,
+    /// No se sabe (VPN, una interfaz virtual…).
+    Unknown,
+}
+
+/// La interfaz de la ruta por defecto en `/proc/net/route` (la de menor métrica).
+#[cfg(target_os = "linux")]
+fn default_interface(routes: &str) -> Option<String> {
+    routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let (iface, dest, flags, metric) = (cols.first()?, cols.get(1)?, cols.get(3)?, cols.get(6)?);
+            let up = u32::from_str_radix(flags, 16).ok()? & 1 != 0;
+            (*dest == "00000000" && up).then(|| (metric.parse::<u32>().unwrap_or(u32::MAX), iface.to_string()))
+        })
+        .min()
+        .map(|(_, iface)| iface)
+}
+
+/// Qué es la interfaz `iface` según `/sys/class/net`.
+#[cfg(target_os = "linux")]
+fn interface_kind(sys_net: &Path, iface: &str) -> LinkKind {
+    let dir = sys_net.join(iface);
+    let devtype = std::fs::read_to_string(dir.join("uevent"))
+        .ok()
+        .and_then(|u| u.lines().find_map(|l| l.strip_prefix("DEVTYPE=").map(str::to_string)));
+    if dir.join("wireless").exists() || dir.join("phy80211").exists() || devtype.as_deref() == Some("wlan") {
+        LinkKind::Wireless
+    } else if matches!(devtype.as_deref(), Some("wwan")) || iface.starts_with("wwan") || iface.starts_with("rmnet") {
+        LinkKind::Mobile
+    } else if devtype.is_none() && dir.join("device").exists() {
+        // Una tarjeta física sin otro tipo: Ethernet (también un adaptador USB).
+        LinkKind::Wired
+    } else {
+        LinkKind::Unknown
+    }
+}
+
+/// Cómo sale el equipo a internet ahora mismo.
+#[cfg(target_os = "linux")]
+pub fn link_kind() -> LinkKind {
+    std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|routes| default_interface(&routes))
+        .map_or(LinkKind::Unknown, |iface| interface_kind(Path::new("/sys/class/net"), &iface))
+}
+
+#[cfg(windows)]
+pub fn link_kind() -> LinkKind {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestInterface, GetIfEntry2, MIB_IF_ROW2};
+    // La interfaz por la que saldría un paquete a internet (1.1.1.1).
+    let target = u32::from_ne_bytes([1, 1, 1, 1]);
+    let mut index = 0u32;
+    // SAFETY: `index` vive durante la llamada; la dirección va por valor.
+    if unsafe { GetBestInterface(target, &raw mut index) } != 0 {
+        return LinkKind::Unknown;
+    }
+    // SAFETY: MIB_IF_ROW2 es una estructura C sin invariantes: todo ceros vale.
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceIndex = index;
+    // SAFETY: `row` vive durante la llamada y lleva el índice que pide la API.
+    if unsafe { GetIfEntry2(&raw mut row) } != 0 {
+        return LinkKind::Unknown;
+    }
+    windows_if_kind(row.Type)
+}
+
+/// El tipo de interfaz de Windows (`IF_TYPE_*`).
+#[cfg(any(windows, test))]
+fn windows_if_kind(if_type: u32) -> LinkKind {
+    match if_type {
+        6 => LinkKind::Wired,
+        71 => LinkKind::Wireless,
+        243 | 244 => LinkKind::Mobile,
+        _ => LinkKind::Unknown,
+    }
+}
+
+/// La energía del equipo: si tiene batería (un portátil) y si va con ella.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Power {
+    pub has_battery: bool,
+    pub on_battery: bool,
+}
+
+/// Lee `/sys/class/power_supply`: baterías del sistema (no las de un ratón)
+/// y si algún cargador está enchufado.
+#[cfg(target_os = "linux")]
+fn power_from(dir: &Path) -> Power {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut power = Power::default();
+    let mut plugged = false;
+    let Ok(entries) = std::fs::read_dir(dir) else { return power };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match read(path.join("type")).as_str() {
+            "Battery" if read(path.join("scope")) != "Device" => {
+                power.has_battery = true;
+                if read(path.join("status")) == "Discharging" {
+                    power.on_battery = true;
+                }
+            }
+            "Mains" | "USB" if read(path.join("online")) == "1" => plugged = true,
+            _ => {}
+        }
+    }
+    power.on_battery &= !plugged;
+    power
+}
+
+#[cfg(target_os = "linux")]
+pub fn power() -> Power {
+    power_from(Path::new("/sys/class/power_supply"))
+}
+
+#[cfg(windows)]
+pub fn power() -> Power {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: estructura C sin invariantes; todo ceros vale.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: `status` vive durante la llamada.
+    if unsafe { GetSystemPowerStatus(&raw mut status) } == 0 {
+        return Power::default();
+    }
+    // 128: sin batería; 255: no se sabe.
+    let has_battery = status.BatteryFlag != 128 && status.BatteryFlag != 255;
+    Power { has_battery, on_battery: has_battery && status.ACLineStatus == 0 }
+}
+
+/// Bytes sin enviar que el núcleo guarda como mucho en un socket de emisión.
+/// Linux deja crecer el búfer hasta varios MB (segundos de vídeo a poco que
+/// baje la subida): la app no veía el atasco hasta que ya era tarde. Con este
+/// límite la cola propia se llena enseguida y el bitrate baja a tiempo.
+pub const UNSENT_LIMIT: u32 = 256 * 1024;
+
+/// Aplica [`UNSENT_LIMIT`]. En Windows no hace falta: su búfer se ajusta al
+/// retardo de la conexión y no acumula segundos.
+#[cfg(target_os = "linux")]
+pub fn limit_unsent(sock: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let value: libc::c_int = UNSENT_LIMIT as libc::c_int;
+    // SAFETY: el descriptor es de un socket abierto que `sock` mantiene vivo
+    // durante la llamada, y el valor es un `c_int` del tamaño indicado.
+    let result = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    result == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn limit_unsent(_sock: &TcpStream) -> bool {
+    true
+}
+
+/// El límite que tiene ahora el socket (para las pruebas).
+#[cfg(target_os = "linux")]
+pub fn unsent_limit(sock: &TcpStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` y `len` viven durante la llamada y `len` es su tamaño.
+    let result = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    (result == 0).then_some(value as u32)
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn windows_interface_types() {
+        assert_eq!(windows_if_kind(6), LinkKind::Wired);
+        assert_eq!(windows_if_kind(71), LinkKind::Wireless);
+        assert_eq!(windows_if_kind(243), LinkKind::Mobile);
+        assert_eq!(windows_if_kind(131), LinkKind::Unknown, "un túnel (VPN)");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    const ROUTES: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+        wlo1\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+        enp2s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+        docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+
+    #[test]
+    fn the_default_route_with_the_lowest_metric_wins() {
+        assert_eq!(default_interface(ROUTES).as_deref(), Some("enp2s0"));
+        assert_eq!(default_interface("Iface\tDestination\n"), None, "sin ruta por defecto");
+    }
+
+    #[test]
+    fn interfaces_are_told_apart() {
+        let dir = std::env::temp_dir().join(format!("streamlet-net-{}", std::process::id()));
+        let make = |name: &str, files: &[(&str, &str)]| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            for (file, content) in files {
+                std::fs::write(path.join(file), content).unwrap();
+            }
+        };
+        make("enp2s0", &[("device", ""), ("uevent", "INTERFACE=enp2s0\n")]);
+        make("wlo1", &[("device", ""), ("uevent", "DEVTYPE=wlan\n")]);
+        make("wwan0", &[("device", ""), ("uevent", "DEVTYPE=wwan\n")]);
+        make("tun0", &[("uevent", "INTERFACE=tun0\n")]);
+        make("docker0", &[("uevent", "DEVTYPE=bridge\n")]);
+        assert_eq!(interface_kind(&dir, "enp2s0"), LinkKind::Wired);
+        assert_eq!(interface_kind(&dir, "wlo1"), LinkKind::Wireless);
+        assert_eq!(interface_kind(&dir, "wwan0"), LinkKind::Mobile);
+        assert_eq!(interface_kind(&dir, "tun0"), LinkKind::Unknown, "una VPN no dice qué hay debajo");
+        assert_eq!(interface_kind(&dir, "docker0"), LinkKind::Unknown);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_laptop_on_its_charger_is_not_on_battery() {
+        let dir = std::env::temp_dir().join(format!("streamlet-power-{}", std::process::id()));
+        let make = |name: &str, files: &[(&str, &str)]| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            for (file, content) in files {
+                std::fs::write(path.join(file), content).unwrap();
+            }
+        };
+        make("hidpp_battery_0", &[("type", "Battery\n"), ("scope", "Device\n"), ("status", "Discharging\n")]);
+        assert_eq!(power_from(&dir), Power::default(), "la batería de un ratón no cuenta");
+        make("BAT1", &[("type", "Battery\n"), ("status", "Discharging\n")]);
+        make("ACAD", &[("type", "Mains\n"), ("online", "0\n")]);
+        assert_eq!(power_from(&dir), Power { has_battery: true, on_battery: true });
+        make("ACAD", &[("type", "Mains\n"), ("online", "1\n")]);
+        assert_eq!(power_from(&dir), Power { has_battery: true, on_battery: false });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stream_socket_keeps_little_unsent_data() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert_ne!(unsent_limit(&sock), Some(UNSENT_LIMIT));
+        assert!(limit_unsent(&sock));
+        assert_eq!(unsent_limit(&sock), Some(UNSENT_LIMIT));
+    }
+}

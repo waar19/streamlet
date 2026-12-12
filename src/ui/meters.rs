@@ -113,8 +113,10 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
     last + interval + if pacing { PREVIEW_SLACK } else { Duration::ZERO }
 }
 
-/// Barras de los vúmetros: micro, sistema y máster (L/R) y los canales de app.
-pub const BARS: usize = 6 + 2 * crate::config::MAX_APP_CHANNELS;
+/// Primera barra (L; R es la siguiente) de la mezcla de la grabación.
+pub const RECORD_SLOT: usize = 6 + 2 * crate::config::MAX_APP_CHANNELS;
+/// Barras de los vúmetros: micro, sistema y máster (L/R), los canales de app y la grabación.
+pub const BARS: usize = RECORD_SLOT + 2;
 
 pub struct Meters {
     engine: Engine,
@@ -203,6 +205,9 @@ impl Meters {
             peaks[7 + 2 * i] = app.peak.1;
             app_live[i] = app.live;
         }
+        let record = raw.record.unwrap_or_default();
+        peaks[RECORD_SLOT] = record.0;
+        peaks[RECORD_SLOT + 1] = record.1;
         let mut changed = self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
             || self.mic_clipping != raw.mic_clipping

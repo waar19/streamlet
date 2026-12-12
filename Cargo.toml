@@ -1,6 +1,6 @@
 [package]
 name = "midulive"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -19,6 +19,9 @@ log = "0.4.35"
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustls = "0.23"
+# WebSocket sin TLS propio: va sobre el rustls de arriba (EventSub de Twitch, chat de Kick).
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11"

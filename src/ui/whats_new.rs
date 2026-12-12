@@ -9,12 +9,37 @@ use super::AppIcon;
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-/// Una novedad: icono, título y explicación (español, inglés).
+/// En qué apartado va una novedad (en este orden).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// Funciones nuevas.
+    New,
+    /// Lo que ya había, mejor.
+    Improved,
+    /// Arreglos.
+    Fixed,
+}
+
+impl Kind {
+    const ALL: [Kind; 3] = [Kind::New, Kind::Improved, Kind::Fixed];
+
+    fn heading(self) -> &'static str {
+        match self {
+            Kind::New => tr("Funciones nuevas", "New features"),
+            Kind::Improved => tr("Ajustes", "Improvements"),
+            Kind::Fixed => tr("Arreglos", "Fixes"),
+        }
+    }
+}
+
+/// Una novedad: apartado, icono, título y explicación (español, inglés).
 struct Item {
+    kind: Kind,
     icon: fn() -> Icon,
     title: [&'static str; 2],
     detail: [String; 2],
@@ -26,13 +51,251 @@ struct Release {
 }
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
-const RELEASES: &[Release] = &[Release { version: "0.4.0", items: release_0_4_0 }];
+const RELEASES: &[Release] = &[
+    Release { version: "0.5.0", items: release_0_5_0 },
+    Release { version: "0.4.0", items: release_0_4_0 },
+];
+
+fn release_0_5_0() -> Vec<Item> {
+    use Kind::{Fixed, Improved, New};
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    vec![
+        // Funciones nuevas.
+        item(
+            New,
+            || AppIcon::Wrench.icon(),
+            ["Asistente de configuración", "Setup assistant"],
+            "Revisa tu equipo, mide tu conexión (con el juego y la música que uses a la vez) y te recomienda resolución, fps y bitrate. Se abre al instalar y desde Ajustes.",
+            "Checks your computer, measures your connection (counting the game and music you use at the same time) and recommends resolution, fps and bitrate. It opens on install and from Settings.",
+        ),
+        item(
+            New,
+            || AppIcon::Wrench.icon(),
+            ["El asistente te dice qué esperar", "The assistant tells you what to expect"],
+            "Sabe si vas por cable, wifi, datos móviles o satélite (Starlink, Viasat, HughesNet) y sube 40 s a ritmo de directo midiendo el retardo con el servidor de tu plataforma. Con eso te avisa de lo que pasará en directo y por qué: parones del satélite, bajones del wifi, el router que se llena, el juego que comparte la gráfica o el portátil sin cargador.",
+            "It knows whether you're on cable, wifi, mobile data or satellite (Starlink, Viasat, HughesNet) and uploads for 40 s at stream pace while measuring the delay to your platform's server. With that it tells you what will happen live and why: satellite pauses, wifi drops, a router that fills up, a game sharing the graphics card or a laptop without its charger.",
+        ),
+        item(
+            New,
+            || AppIcon::Wrench.icon(),
+            ["Modo equipo modesto", "Modest computer mode"],
+            "En Ajustes → Vídeo: vista previa más pequeña y a 30 fps, cámara a 720p y una sola codificación si grabas mientras emites. El asistente lo activa sólo en equipos justos (sin codificador en la gráfica, pocos núcleos o poca memoria). La calidad del directo no cambia.",
+            "In Settings → Video: smaller 30 fps preview, camera at 720p and a single encode when you record while streaming. The assistant turns it on only for tight computers (no graphics encoder, few cores or little memory). Stream quality doesn't change.",
+        ),
+        item(
+            New,
+            || AppIcon::Record.icon(),
+            ["Clips y shorts", "Clips and shorts"],
+            "En directo, mantén pulsado «Clip» (lienzo horizontal) o «Short» (vertical) para empezar y otra vez para parar, hasta 3 minutos. Ctrl+Mayús+C y Ctrl+Mayús+X (⌘ en macOS) guardan el último minuto al instante. Llevan el título del directo y el audio de la grabación, y el aviso tiene «Mostrar en carpeta».",
+            "While live, hold “Clip” (horizontal canvas) or “Short” (vertical) to start and again to stop, up to 3 minutes. Ctrl+Shift+C and Ctrl+Shift+X (⌘ on macOS) save the last minute right away. They carry the stream title and the recording's audio, and the notice has “Show in folder”.",
+        ),
+        item(
+            New,
+            || AppIcon::Users.icon(),
+            ["Seguidores de Twitch", "Twitch followers"],
+            "Cada nuevo seguidor sale en el chat y, si tienes la fuente «Alertas de Twitch», también en el directo (se puede apagar en la fuente). Si conectaste Twitch con una versión anterior, desconecta y vuelve a conectar para dar el permiso.",
+            "Every new follower shows up in the chat and, with the “Twitch alerts” source, on the stream too (it can be turned off in the source). If you connected Twitch with an earlier version, disconnect and reconnect to grant the permission.",
+        ),
+        item(
+            New,
+            || AppIcon::MessageSquare.icon(),
+            ["Chat de Kick", "Kick chat"],
+            "El chat de Kick se lee junto al de Twitch y YouTube con sólo poner tu canal en Ajustes → Emisión → Kick. Conecta tu cuenta (con tu propia app de Kick) para escribir desde aquí. En directo sólo se ven los chats de los destinos que emiten.",
+            "Kick chat shows next to Twitch and YouTube once you set your channel in Settings → Stream → Kick. Connect your account (with your own Kick app) to write from here. While live, only the chats of destinations that are streaming show.",
+        ),
+        item(
+            New,
+            || AppIcon::Radio.icon(),
+            ["Título y categoría en todas las plataformas", "Title and category on every platform"],
+            "«Información del stream» cambia a la vez el título, la categoría y las etiquetas de Twitch y Kick, y el título del directo de YouTube. Elige dónde en «Aplicar en».",
+            "“Stream info” changes the title, category and tags on Twitch and Kick, and the title of the YouTube stream, all at once. Pick where under “Apply to”.",
+        ),
+        item(
+            New,
+            || AppIcon::Smartphone.icon(),
+            ["Claves nuevas de Instagram y TikTok", "New Instagram and TikTok keys"],
+            "Su clave sirve para un solo directo: al emitir otra vez, te pide la nueva con un enlace a su página, sin pasar por Ajustes.",
+            "Their key works for one stream only: when you go live again, it asks for the new one with a link to their page, without going to Settings.",
+        ),
+        item(
+            New,
+            || AppIcon::Record.icon(),
+            ["Lo que suena en el directo y lo que se graba", "What plays on the stream and what gets recorded"],
+            "Cada canal del mezclador tiene dos botones: directo y grabación. Por ejemplo, la música suena en el directo pero la grabación queda sólo con tu voz y el juego.",
+            "Each mixer channel has two buttons: stream and recording. For example, music plays on the stream while the recording keeps only your voice and the game.",
+        ),
+        item(
+            New,
+            || Icon::new(IconName::Menu),
+            ["Cada canal en su pista", "Each channel on its own track"],
+            "En Ajustes → Grabación, el MP4 puede llevar una pista por canal para ajustarlas al editar. La primera es la mezcla y suena en cualquier reproductor.",
+            "In Settings → Recording, the MP4 can carry one track per channel to adjust them while editing. The first is the mix and plays anywhere.",
+        ),
+        item(
+            New,
+            || AppIcon::Radio.icon(),
+            ["Grabar cada directo", "Record every stream"],
+            "Actívalo en Ajustes → Grabación: la grabación empieza y termina con la transmisión.",
+            "Turn it on in Settings → Recording: recording starts and stops with the stream.",
+        ),
+        item(
+            New,
+            || AppIcon::MicOff.icon(),
+            ["Micrófono: atajo y retraso", "Microphone: shortcut and delay"],
+            "Ctrl+Mayús+M (⌘ en macOS) silencia y vuelve a abrir el micrófono. En Ajustes → Audio puedes retrasarlo para que tu voz vaya a la par que la cámara.",
+            "Ctrl+Shift+M (⌘ on macOS) mutes and unmutes the microphone. In Settings → Audio you can delay it so your voice matches the camera.",
+        ),
+        item(
+            New,
+            || AppIcon::Megaphone.icon(),
+            ["Avisos cuando un destino se cae", "Notices when a destination drops"],
+            "Si un destino pierde la conexión, vuelve o se rinde, te avisa al momento, y la barra de estado dice cuándo ya no le llega a nadie. Con una clave rechazada deja de insistir a los tres intentos y su fila tiene «Reintentar».",
+            "If a destination loses its connection, comes back or gives up, you're told right away, and the status bar says when nobody is receiving the stream. With a rejected key it stops after three tries and its row has “Retry”.",
+        ),
+        item(
+            New,
+            || AppIcon::Megaphone.icon(),
+            ["Por qué se corta la imagen", "Why the picture stutters"],
+            "Si en directo se pierden imágenes, te dice si es la gráfica (un juego usándola a fondo), el procesador o la conexión, y qué puedes hacer.",
+            "If frames are lost while live, it tells you whether it's the graphics card (a game using it fully), the processor or the connection, and what you can do.",
+        ),
+        item(
+            New,
+            || AppIcon::LogIn.icon(),
+            ["Conecta Twitch con tu propia app", "Connect Twitch with your own app"],
+            "Si tu versión no trae Client ID de Twitch, pégalo en Ajustes → Emisión → Twitch y conecta para cambiar el título y la categoría desde aquí.",
+            "If your build has no Twitch Client ID, paste one in Settings → Stream → Twitch and connect to change the title and category from here.",
+        ),
+        // Ajustes: lo que ya había, mejor.
+        item(
+            Improved,
+            || AppIcon::Radio.icon(),
+            ["Mejor con conexiones inestables", "Better on unsteady connections"],
+            "Con Starlink o wifi, la app nota antes el atasco, baja la calidad y vuelve a subirla con cuidado, sin cortar el directo por un parón de unos segundos.",
+            "On Starlink or wifi, the app notices congestion sooner, lowers the quality and raises it back carefully, without dropping the stream over a few seconds' pause.",
+        ),
+        item(
+            Improved,
+            || AppIcon::Wrench.icon(),
+            ["Más ligera en equipos modestos", "Lighter on modest computers"],
+            "Menos copias de cada imagen, vista previa a 30 fps en directo con el modo ahorro, x264 ajustado a tu procesador y una sola codificación si grabas y emites sin codificador en la gráfica. Sin él, Twitch recibe la emisión normal en vez de Enhanced Broadcasting.",
+            "Fewer copies of each frame, a 30 fps preview while live in eco mode, x264 tuned to your processor and a single encode when recording and streaming without a graphics encoder. Without one, Twitch gets the regular stream instead of Enhanced Broadcasting.",
+        ),
+        item(
+            Improved,
+            || AppIcon::SlidersVertical.icon(),
+            ["El mezclador, también en columnas", "The mixer, in columns too"],
+            "Con el botón de la cabecera del mezclador, cada canal pasa a ser una columna con su vúmetro y su volumen en vertical, y caben todos de un vistazo.",
+            "With the button in the mixer's header, each channel becomes a column with its meter and volume upright, so they all fit at a glance.",
+        ),
+        item(
+            Improved,
+            || AppIcon::Lock.icon(),
+            ["Menos sustos en directo", "Fewer surprises while live"],
+            "Ctrl+Mayús+S (⌘ en macOS) en directo pregunta antes de cortar, borrar una escena pide confirmación y los destinos que emiten no se pueden editar por error.",
+            "Ctrl+Shift+S (⌘ on macOS) while live asks before stopping, deleting a scene asks first and destinations that are streaming can't be edited by mistake.",
+        ),
+        item(
+            Improved,
+            || AppIcon::SlidersHorizontal.icon(),
+            ["Ajustes más claros", "Clearer settings"],
+            "Un bitrate o una carpeta que no valen se marcan al momento. Si una plataforma limita el bitrate, su destino lo dice, y lo que sólo cambia en el próximo directo lo avisa.",
+            "A bitrate or folder that won't work is flagged right away. If a platform caps the bitrate, its destination says so, and settings that only apply from the next stream tell you.",
+        ),
+        item(
+            Improved,
+            || AppIcon::MessageSquare.icon(),
+            ["Menciones de moderador", "Moderator mentions"],
+            "Si un moderador te menciona con tu usuario de Twitch o Kick, su mensaje se destaca y queda fijado aunque el chat siga avanzando.",
+            "If a moderator mentions your Twitch or Kick username, their message is highlighted and stays pinned while the chat moves on.",
+        ),
+        item(
+            Improved,
+            || AppIcon::Play.icon(),
+            ["El primer directo arranca antes", "The first stream starts sooner"],
+            "Los codificadores de la gráfica se prueban en segundo plano al abrir la app, no al pulsar «Emitir».",
+            "The graphics encoders are tested in the background when the app opens, not when you press “Go live”.",
+        ),
+        // Arreglos.
+        item(
+            Fixed,
+            || AppIcon::Layers.icon(),
+            ["Todo cabe en cualquier ventana", "Everything fits any window"],
+            "Los textos largos ya no se salen de sus cajas (el asistente, las conexiones de Twitch, YouTube y Kick, el nombre de la escena y los títulos de los paneles). El asistente, las novedades y Ajustes se adaptan al alto de la ventana. Con un tamaño de interfaz grande en una ventana pequeña se usa el mayor que cabe, y vuelve el tuyo al agrandarla.",
+            "Long text no longer spills out of its boxes (the assistant, the Twitch, YouTube and Kick connections, the scene name and panel titles). The assistant, What's new and Settings adapt to the window height. With a large interface size in a small window, the biggest that fits is used, and yours comes back when you enlarge it.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Layers.icon(),
+            ["Tiradores que se salen del lienzo", "Handles that stick out of the canvas"],
+            "Una fuente más grande que el lienzo vertical (una pantalla que lo rellena) se puede agarrar por sus tiradores aunque queden encima del horizontal, sin que la app salte a editar el otro lienzo. Los que quedarían fuera de la vista previa se ven en su borde.",
+            "A source bigger than the vertical canvas (a screen filling it) can be grabbed by its handles even when they sit over the horizontal one, without the app jumping to edit the other canvas. Handles that would fall outside the preview show at its edge.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Volume.icon(),
+            ["Audio de juegos sin cortes", "Game audio without dropouts"],
+            "El audio de una aplicación capturada aparte ya no se entrecorta en el directo ni en la grabación, y el audio del sistema se vuelve a abrir solo si se cae.",
+            "Audio captured from a single app no longer stutters on the stream or in the recording, and system audio reopens by itself if it drops.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Film.icon(),
+            ["Clips más fiables", "More reliable clips"],
+            "Ya no se cortan al cerrar la app ni llenan la memoria, y avisan si falta espacio o si salieron sin sonido.",
+            "They're no longer cut off when you quit the app or fill up the memory, and they tell you if space runs out or they came out silent.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Record.icon(),
+            ["Grabación más segura", "Safer recording"],
+            "Si el equipo no puede grabar en HEVC, graba en H.264 y te lo dice. Con un disco lento ya no se llena la memoria.",
+            "If the computer can't record in HEVC, it records in H.264 and tells you. A slow disk no longer fills up the memory.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::RotateCcw.icon(),
+            ["Un codificador atascado se recupera", "A stuck encoder recovers"],
+            "Si el codificador deja de responder se crea otro, y si la gráfica falla una y otra vez se pasa al procesador, sin parar el directo.",
+            "If the encoder stops responding a new one is created, and if the graphics card fails again and again it switches to the processor, without stopping the stream.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["Un destino mal escrito no para a los demás", "A mistyped destination doesn't stop the others"],
+            "Una URL de servidor que no vale deja fuera sólo a ese destino y te dice cuál es.",
+            "A server URL that doesn't work only leaves that destination out, and tells you which one.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::BadgeCheck.icon(),
+            ["Tus ajustes, a salvo", "Your settings, safe"],
+            "Un archivo de ajustes dañado se recupera por partes en vez de perderse entero, y te avisa si no se pueden guardar.",
+            "A damaged settings file is recovered piece by piece instead of being lost, and you're told if settings can't be saved.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::MessagesSquare.icon(),
+            ["Chat y cuentas", "Chat and accounts"],
+            "Los emotes que no cargan se vuelven a intentar; si caducó la sesión, al escribir te lo dice; los errores de YouTube y de la búsqueda de categorías se ven; los seguidores de Twitch no se pierden al caducar la sesión; «Actualizar» ya no envía dos veces y desconectar Kick revoca también el acceso guardado.",
+            "Emotes that fail to load are retried; if your session expired, sending tells you; YouTube and category search errors show; Twitch followers aren't lost when the session expires; “Update” no longer sends twice, and disconnecting Kick also revokes the stored access.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Pencil.icon(),
+            ["Detalles de los ajustes", "Settings details"],
+            "Un intervalo de keyframes importado aparece en la lista, el asistente ya no deja el bitrate vertical por encima del recomendado, los textos de ejemplo de Kick están traducidos y Linux y Windows tienen sus propias instrucciones (y medidas en píxeles).",
+            "An imported keyframe interval shows in the list, the assistant no longer leaves the vertical bitrate above the recommended one, Kick's example texts are translated and Linux and Windows have their own instructions (and sizes in pixels).",
+        ),
+    ]
+}
 
 fn release_0_4_0() -> Vec<Item> {
     // Atajos como se escriben en cada sistema.
     let key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
     let mut items = vec![
         Item {
+            kind: Kind::New,
             icon: || AppIcon::Volume.icon(),
             title: ["El audio de cada aplicación, aparte", "Each app's audio, on its own"],
             detail: [
@@ -41,6 +304,7 @@ fn release_0_4_0() -> Vec<Item> {
             ],
         },
         Item {
+            kind: Kind::New,
             icon: || AppIcon::Layers.icon(),
             title: ["Ajustar y ordenar fuentes", "Fit and arrange sources"],
             detail: [
@@ -53,6 +317,7 @@ fn release_0_4_0() -> Vec<Item> {
             ],
         },
         Item {
+            kind: Kind::New,
             icon: || Icon::new(IconName::Eye),
             title: ["Ocultar en un solo lienzo", "Hide on one canvas only"],
             detail: [
@@ -63,6 +328,7 @@ fn release_0_4_0() -> Vec<Item> {
     ];
     if cfg!(windows) {
         items.push(Item {
+            kind: Kind::New,
             icon: || AppIcon::Monitor.icon(),
             title: ["Primera versión para Windows", "First version for Windows"],
             detail: [
@@ -98,18 +364,39 @@ pub fn open(seen: Option<&str>, window: &mut Window, cx: &mut App) {
         // Desde Ajustes: al menos las de la última versión.
         releases.extend(RELEASES.first());
     }
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        // La lista se desplaza; con la ventana pequeña o el zoom alto, más corta
+        // para que «Entendido» siga a la vista.
+        let list_max = (window.viewport_size().height - px(LIST_RESERVED)).min(px(520.)).max(px(120.));
+        let width = px(540.).min(window.viewport_size().width - px(32.));
         dialog
-            .w(px(540.))
-            .child(body(&releases, cx))
+            .w(width)
+            .child(div().debug_selector(|| "whats-new-body".into()).child(body(&releases, list_max, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Entendido", "Got it")))))
     });
 }
 
-fn body(releases: &[&'static Release], cx: &App) -> Div {
+/// Alto que ocupan, fuera de la lista, el título, el pie y los márgenes.
+const LIST_RESERVED: f32 = 250.;
+
+fn body(releases: &[&'static Release], list_max: Pixels, cx: &App) -> Div {
     let theme = cx.theme();
     let english = crate::i18n::is_english();
-    let pick = |pair: [&'static str; 2]| if english { pair[1] } else { pair[0] };
+    let list = v_flex()
+        .max_h(list_max)
+        .gap_5()
+        .overflow_y_scrollbar()
+        .children(releases.iter().map(|release| {
+            v_flex()
+                .gap_4()
+                .when(releases.len() > 1, |el| {
+                    el.child(div().text_xs().font_medium().text_color(theme.muted_foreground).child(trf!("Versión {}", "Version {}", release.version)))
+                })
+                .children(Kind::ALL.into_iter().filter_map(|kind| {
+                    let items: Vec<Item> = (release.items)().into_iter().filter(|i| i.kind == kind).collect();
+                    (!items.is_empty()).then(|| section(kind, items, english, cx))
+                }))
+        }));
     v_flex()
         .gap_4()
         .child(
@@ -121,13 +408,17 @@ fn body(releases: &[&'static Release], cx: &App) -> Div {
                     _ => trf!("Lo nuevo en {} desde tu última versión", "New in {} since your last version", crate::APP_NAME),
                 })),
         )
-        .children(releases.iter().map(|release| {
-            v_flex()
-                .gap_3()
-                .when(releases.len() > 1, |el| {
-                    el.child(div().text_xs().font_medium().text_color(theme.muted_foreground).child(trf!("Versión {}", "Version {}", release.version)))
-                })
-                .children((release.items)().into_iter().map(|item| {
+        .child(list)
+}
+
+/// Un apartado de una versión: su título y sus novedades.
+fn section(kind: Kind, items: Vec<Item>, english: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    let pick = |pair: [&'static str; 2]| if english { pair[1] } else { pair[0] };
+    v_flex()
+        .gap_3()
+        .child(div().text_sm().font_semibold().child(kind.heading()))
+        .children(items.into_iter().map(|item| {
                     let [es, en] = item.detail;
                     h_flex()
                         .items_start()
@@ -151,12 +442,11 @@ fn body(releases: &[&'static Release], cx: &App) -> Div {
                                 .child(div().text_sm().text_color(theme.muted_foreground).child(if english { en } else { es })),
                         )
                 }))
-        }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RELEASES, parse, pending};
+    use super::{Kind, RELEASES, parse, pending};
 
     #[test]
     fn news_show_once_after_updating() {
@@ -169,5 +459,57 @@ mod tests {
         for release in RELEASES {
             assert!(!(release.items)().is_empty(), "{}", release.version);
         }
+    }
+
+    #[test]
+    fn news_for_0_5_0_tell_about_audio_outputs() {
+        assert_eq!(RELEASES[0].version, "0.5.0", "la más nueva, primero");
+        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        assert!(titles.iter().any(|t| t.contains("grab")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("pista")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("directo")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_for_0_5_0_tell_about_kick_and_followers() {
+        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        assert!(titles.iter().any(|t| t.contains("seguidores")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("kick")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("título") && t.contains("plataformas")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("audio de juegos")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_for_0_5_0_tell_about_instagram_and_tiktok_keys() {
+        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        assert!(titles.iter().any(|t| t.contains("instagram") && t.contains("tiktok")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_for_0_5_0_tell_about_the_setup_assistant() {
+        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        assert!(titles.iter().any(|t| t.contains("asistente")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_are_split_into_new_features_improvements_and_fixes() {
+        let items = (RELEASES[0].items)();
+        let kind_of = |needle: &str| {
+            items.iter().find(|i| i.title[0].to_lowercase().contains(needle)).map(|i| i.kind).unwrap_or_else(|| panic!("falta «{needle}»"))
+        };
+        assert_eq!(kind_of("asistente"), Kind::New);
+        assert_eq!(kind_of("conexiones inestables"), Kind::Improved);
+        assert_eq!(kind_of("audio de juegos"), Kind::Fixed);
+        assert_eq!(kind_of("clips más fiables"), Kind::Fixed);
+        assert_eq!(kind_of("se corta"), Kind::New);
+        // Cada apartado, en su orden: primero lo nuevo, después ajustes y arreglos.
+        let kinds: Vec<Kind> = items.iter().map(|i| i.kind).collect();
+        assert!(kinds.windows(2).all(|w| w[0] <= w[1]), "{kinds:?}");
+    }
+
+    #[test]
+    fn news_for_0_5_0_tell_about_clips() {
+        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        assert!(titles.iter().any(|t| t.contains("short")), "{titles:?}");
     }
 }

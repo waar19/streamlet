@@ -544,24 +544,25 @@ impl Worker {
     }
 
     fn run(self) {
-        let mut attempt = 0u32;
+        let mut retries = Retries::default();
         while !self.stopped() {
-            let error = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
+            let (error, refused, published) = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
                 Ok(client) => {
-                    attempt = 0;
+                    let since = Instant::now();
                     match self.publish(client) {
                         Exit::Stopped => break,
-                        Exit::Error(error) => error,
+                        Exit::Error(error) => (error, false, Some(since.elapsed())),
                     }
                 }
                 // `{:#}` incluye la causa (p. ej. clave incorrecta, DNS, TLS).
-                Err(error) => format!("{error:#}"),
+                Err(error) => (format!("{error:#}"), error.downcast_ref::<super::rtmp::Refused>().is_some(), None),
             };
             // Una caída larga reintenta cada 10 s: el registro no anota todos.
-            if attempt < 12 || attempt.is_multiple_of(30) {
-                log::warn!("[{}] {error} (intento {})", self.status.name, attempt + 1);
+            if retries.attempt < 12 || retries.attempt.is_multiple_of(30) {
+                log::warn!("[{}] {error} (intento {})", self.status.name, retries.attempt + 1);
             }
-            if !self.wait_before_retry(&mut attempt, error) {
+            let next = retries.after_error(refused, published, self.auto_reconnect, self.max_attempts);
+            if !self.wait_before_retry(retries.attempt, next, error) {
                 break;
             }
         }
@@ -572,19 +573,20 @@ impl Worker {
     }
 
     /// Espera con backoff descartando paquetes. Devuelve false si hay que abandonar.
-    fn wait_before_retry(&self, attempt: &mut u32, error: String) -> bool {
-        *attempt += 1;
+    fn wait_before_retry(&self, attempt: u32, next: Next, error: String) -> bool {
         self.status.kbps.store(0, Ordering::Relaxed);
-        let give_up = !self.auto_reconnect || self.max_attempts.is_some_and(|max| *attempt > max);
-        if give_up {
-            self.status.set(DestState::Failed(error));
-            // push() ya no encola. Libera los paquetes de la conexión anterior
-            // aunque la salida siga figurando en el panel hasta el fin del directo.
-            while self.rx.try_recv().is_ok() {}
-            return false;
-        }
-        self.status.set(DestState::Reconnecting { attempt: *attempt, error });
-        let until = Instant::now() + retry_delay(*attempt);
+        let delay = match next {
+            Next::Retry(delay) => delay,
+            Next::GiveUp => {
+                self.status.set(DestState::Failed(error));
+                // push() ya no encola. Libera los paquetes de la conexión anterior
+                // aunque la salida siga figurando en el panel hasta el fin del directo.
+                while self.rx.try_recv().is_ok() {}
+                return false;
+            }
+        };
+        self.status.set(DestState::Reconnecting { attempt, error });
+        let until = Instant::now() + delay;
         loop {
             if self.stopped() {
                 return false;
@@ -713,6 +715,42 @@ impl Worker {
 /// Backoff del reintento `attempt` (desde 1): 1, 2, 4, 8 y luego cada 10 s.
 /// Un directo caído pierde espectadores a cada segundo: en cuanto vuelve el
 /// servidor (o la red) se reconecta como mucho 10 s después. En los tests, ms.
+/// Una publicación que dura esto se da por buena: el siguiente corte vuelve a
+/// reintentar enseguida. Una que cae antes sigue esperando cada vez más.
+const STEADY: Duration = Duration::from_secs(30);
+/// Rechazos seguidos del servidor (clave o aplicación) antes de rendirse.
+const REFUSALS: u32 = 3;
+
+/// Cuándo volver a intentarlo y cuándo dar un destino por perdido.
+#[derive(Default)]
+struct Retries {
+    attempt: u32,
+    refusals: u32,
+}
+
+enum Next {
+    Retry(Duration),
+    GiveUp,
+}
+
+impl Retries {
+    /// `refused`: el servidor rechazó la conexión o la publicación (clave
+    /// incorrecta…). `published`: cuánto duró la publicación, si la hubo.
+    fn after_error(&mut self, refused: bool, published: Option<Duration>, auto_reconnect: bool, max: Option<u32>) -> Next {
+        if published.is_some_and(|d| d >= STEADY) {
+            self.attempt = 0;
+        }
+        if refused {
+            self.refusals += 1;
+        } else if published.is_some() {
+            self.refusals = 0;
+        }
+        self.attempt += 1;
+        let give_up = !auto_reconnect || max.is_some_and(|max| self.attempt > max) || self.refusals >= REFUSALS;
+        if give_up { Next::GiveUp } else { Next::Retry(retry_delay(self.attempt)) }
+    }
+}
+
 fn retry_delay(attempt: u32) -> Duration {
     let units = (1u64 << attempt.saturating_sub(1).min(4)).min(10);
     if cfg!(test) { Duration::from_millis(units) } else { Duration::from_secs(units) }
@@ -736,6 +774,66 @@ mod tests {
     use super::*;
     use crate::config::Platform;
     use crossbeam_channel::bounded;
+
+    fn delay(next: Next) -> Duration {
+        match next {
+            Next::Retry(d) => d,
+            Next::GiveUp => panic!("se rindió"),
+        }
+    }
+
+    #[test]
+    fn a_refused_key_gives_up_after_three_tries() {
+        let mut r = Retries::default();
+        assert!(matches!(r.after_error(true, None, true, None), Next::Retry(_)));
+        assert!(matches!(r.after_error(true, None, true, None), Next::Retry(_)));
+        assert!(matches!(r.after_error(true, None, true, None), Next::GiveUp));
+    }
+
+    #[test]
+    fn network_errors_never_give_up() {
+        let mut r = Retries::default();
+        for _ in 0..500 {
+            delay(r.after_error(false, None, true, None));
+        }
+    }
+
+    #[test]
+    fn a_publication_in_between_forgives_refusals() {
+        let mut r = Retries::default();
+        delay(r.after_error(true, None, true, None));
+        delay(r.after_error(true, None, true, None));
+        delay(r.after_error(false, Some(Duration::from_secs(1)), true, None));
+        delay(r.after_error(true, None, true, None));
+        delay(r.after_error(true, None, true, None));
+    }
+
+    #[test]
+    fn a_quick_drop_keeps_backing_off() {
+        let mut r = Retries::default();
+        let delays: Vec<_> = (0..6).map(|_| delay(r.after_error(false, Some(Duration::from_secs(2)), true, None))).collect();
+        assert!(delays.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(delays.last(), Some(&retry_delay(6)));
+        assert!(delays[5] > delays[0]);
+    }
+
+    #[test]
+    fn a_long_publication_resets_the_backoff() {
+        let mut r = Retries::default();
+        for _ in 0..6 {
+            delay(r.after_error(false, None, true, None));
+        }
+        assert_eq!(delay(r.after_error(false, Some(STEADY), true, None)), retry_delay(1));
+    }
+
+    #[test]
+    fn without_auto_reconnect_the_first_error_is_final() {
+        assert!(matches!(Retries::default().after_error(false, None, false, None), Next::GiveUp));
+        let mut r = Retries::default();
+        delay(r.after_error(false, None, true, Some(2)));
+        delay(r.after_error(false, None, true, Some(2)));
+        assert!(matches!(r.after_error(false, None, true, Some(2)), Next::GiveUp));
+    }
 
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {

@@ -18,7 +18,10 @@ mod engine;
 mod logging;
 mod obs_import;
 mod selftest;
+mod setup;
+mod kick;
 mod twitch;
+mod ws;
 mod youtube;
 mod ui;
 

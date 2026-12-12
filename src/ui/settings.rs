@@ -40,12 +40,104 @@ pub struct SettingsView {
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
+    /// Canal de Kick, Client ID y secreto de su app.
+    kick_fields: [Entity<InputState>; 3],
+    twitch_client: Entity<InputState>,
     /// Tamaño de la interfaz: se aplica al soltar el slider (si cambiara mientras
     /// se arrastra, el slider cambiaría de tamaño bajo el ratón).
     zoom: Entity<SliderState>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
+    /// Por qué no vale lo escrito en un campo (no se guarda hasta que valga).
+    errors: InputErrors,
     _subs: Vec<Subscription>,
+}
+
+#[derive(Default)]
+struct InputErrors {
+    bitrate: Option<String>,
+    vertical_bitrate: Option<String>,
+    record_dir: Option<String>,
+}
+
+/// Un campo con, debajo, por qué no vale lo escrito.
+fn with_error(field: impl IntoElement, error: &Option<String>) -> Div {
+    v_flex().gap_1().child(field).when_some(error.clone(), |el, error| {
+        el.child(div().text_xs().text_color(palette::warn()).child(error))
+    })
+}
+
+/// Aviso de un destino cuyo máximo baja el bitrate de su lienzo (todos sus
+/// destinos reciben el mismo vídeo).
+fn bitrate_cap_note(config: &crate::config::Config, dest: &Destination) -> Option<String> {
+    if !dest.enabled || dest.uses_enhanced(config) {
+        return None;
+    }
+    let canvas = config.dest_canvas(dest);
+    let wanted = config.canvas_bitrate(canvas);
+    let max = dest.platform.max_bitrate_kbps();
+    (max < wanted).then(|| {
+        trf!(
+            "{} admite hasta {max} kbps: este lienzo se emitirá a {max} kbps en vez de {wanted}, también en sus otros destinos.",
+            "{} accepts up to {max} kbps: this canvas will stream at {max} kbps instead of {wanted}, on its other destinations too.",
+            dest.platform.label()
+        )
+    })
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn a_platform_cap_is_explained() {
+    let mut config = crate::config::Config::default();
+    config.output.video_bitrate_kbps = 100_000;
+    let mut dest = config.destinations[0].clone();
+    dest.enabled = true;
+    dest.enhanced = false;
+    let note = bitrate_cap_note(&config, &dest).expect("100 Mbps supera cualquier máximo");
+    assert!(note.contains(&dest.platform.max_bitrate_kbps().to_string()), "{note}");
+    config.output.video_bitrate_kbps = 2000;
+    assert_eq!(bitrate_cap_note(&config, &dest), None);
+}
+
+/// Retrasos del micrófono que se ofrecen (ms), con el actual si es otro.
+fn mic_delay_options(current: u32) -> Vec<(String, u32)> {
+    let mut options = vec![0, 50, 100, 150, 200, 250, 300, 400, 500, 750, 1000];
+    if !options.contains(&current) {
+        options.push(current);
+        options.sort_unstable();
+    }
+    options
+        .into_iter()
+        .map(|ms| (if ms == 0 { tr("Sin retraso", "No delay").to_string() } else { format!("{ms} ms") }, ms))
+        .collect()
+}
+
+/// Intervalos de keyframe que se ofrecen: 1-4 s y, si es otro (importado de
+/// OBS, por ejemplo), también el actual, para que no salga «—».
+fn keyframe_options(current: u32) -> Vec<(String, u32)> {
+    let mut options: Vec<u32> = (1..=4).collect();
+    if !options.contains(&current) {
+        options.push(current);
+        options.sort_unstable();
+    }
+    options.into_iter().map(|s| (format!("{s} s"), s)).collect()
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn an_imported_keyframe_interval_is_listed() {
+    assert_eq!(keyframe_options(2).len(), 4);
+    let options = keyframe_options(10);
+    assert_eq!(options.last(), Some(&("10 s".to_string(), 10)));
+}
+
+/// Textos de ejemplo de los campos de Kick: canal, Client ID y secreto.
+fn kick_placeholders() -> [&'static str; 3] {
+    [
+        tr("Nombre del canal (p. ej. midudev)", "Channel name (e.g. midudev)"),
+        "Client ID",
+        tr("Secreto del cliente", "Client secret"),
+    ]
 }
 
 pub fn open(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
@@ -81,11 +173,12 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
     window.open_dialog(cx, move |dialog, window, _| {
         // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
-        let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
+        let height = (window.viewport_size().height - px(DIALOG_RESERVED)).min(px(DIALOG_HEIGHT)).max(px(200.));
         // Con la interfaz agrandada, la ventana tiene menos sitio: no se sale de ella.
         let width = px(DIALOG_WIDTH).min(window.viewport_size().width - px(32.));
         dialog.w(width).p_0().child(
             h_flex()
+                .debug_selector(|| "settings-dialog".into())
                 .h(height)
                 .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
                 .child(AnyView::from(view.clone()).cached(StyleRefinement::default().flex_1().min_w_0().h_full())),
@@ -96,6 +189,8 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
 const SECTIONS: usize = 6;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
+/// Lo que queda libre arriba y abajo del diálogo de Ajustes.
+const DIALOG_RESERVED: f32 = 80.;
 const NAV_WIDTH: f32 = 208.;
 
 /// Secciones de Ajustes, en el idioma actual y en el orden de la barra lateral
@@ -151,6 +246,7 @@ impl Render for SettingsNav {
         let view = self.view.read(cx);
         let selected = view.tab;
         let active = view.main.read(cx).config.destinations.iter().filter(|d| d.enabled).count();
+        let main_weak = view.main.downgrade();
         let theme = cx.theme();
         // El diálogo tiene las esquinas redondeadas y un borde de 1 px: el fondo las sigue.
         let radius = theme.radius_lg - px(1.);
@@ -208,6 +304,19 @@ impl Render for SettingsNav {
                     .gap_0p5()
                     .items_start()
                     // Sin barra de menús en Linux y Windows, «Acerca de» se abre desde aquí.
+                    .child(
+                        div().debug_selector(|| "settings-setup-wizard".into()).child(
+                            Button::new("settings-setup-wizard")
+                                .ghost()
+                                .xsmall()
+                                .icon(AppIcon::Wrench.icon())
+                                .label(tr("Asistente de configuración", "Setup assistant"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    super::setup_wizard::open(main_weak.clone(), window, cx);
+                                }),
+                        ),
+                    )
                     .child(
                         Button::new("settings-whats-new")
                             .ghost()
@@ -272,14 +381,15 @@ impl SettingsView {
             if !matches!(ev, InputEvent::Change) {
                 return;
             }
-            if let Ok(kbps) = state.read(cx).value().trim().parse::<u32>() {
-                if (200..=100_000).contains(&kbps) {
-                    this.main.update(cx, |m, cx| {
-                        m.config.output.video_bitrate_kbps = kbps;
-                        m.settings_changed(cx);
-                    });
-                }
+            let parsed = crate::config::parse_bitrate(&state.read(cx).value(), crate::config::VIDEO_BITRATE_RANGE);
+            this.errors.bitrate = parsed.as_ref().err().cloned();
+            if let Ok(kbps) = parsed {
+                this.main.update(cx, |m, cx| {
+                    m.config.output.video_bitrate_kbps = kbps;
+                    m.settings_changed(cx);
+                });
             }
+            cx.notify();
         }));
         let vertical_bitrate = cx.new(|cx| {
             InputState::new(window, cx).default_value(config.vertical.bitrate_kbps.to_string()).placeholder("6000")
@@ -288,14 +398,15 @@ impl SettingsView {
             if !matches!(ev, InputEvent::Change) {
                 return;
             }
-            if let Ok(kbps) = state.read(cx).value().trim().parse::<u32>()
-                && (200..=100_000).contains(&kbps)
-            {
+            let parsed = crate::config::parse_bitrate(&state.read(cx).value(), crate::config::VERTICAL_BITRATE_RANGE);
+            this.errors.vertical_bitrate = parsed.as_ref().err().cloned();
+            if let Ok(kbps) = parsed {
                 this.main.update(cx, |m, cx| {
                     m.config.vertical.bitrate_kbps = kbps;
                     m.settings_changed(cx);
                 });
             }
+            cx.notify();
         }));
         let range = crate::config::UiSettings::ZOOM_RANGE;
         let zoom = cx.new(|_| {
@@ -311,13 +422,15 @@ impl SettingsView {
         let record_dir = cx.new(|cx| InputState::new(window, cx).default_value(config.output.record_dir.clone()));
         subs.push(cx.subscribe(&record_dir, |this: &mut Self, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                let dir = state.read(cx).value().trim().to_string();
-                if !dir.is_empty() {
+                let dir = crate::config::record_dir_input(&state.read(cx).value());
+                this.errors.record_dir = dir.as_ref().err().cloned();
+                if let Ok(dir) = dir {
                     this.main.update(cx, |m, cx| {
                         m.config.output.record_dir = dir;
                         m.settings_changed(cx);
                     });
                 }
+                cx.notify();
             }
         }));
         let saved = &config.youtube_client;
@@ -342,6 +455,42 @@ impl SettingsView {
             }));
             state
         });
+        let kick = &config.kick_client;
+        let set_channel: fn(&mut crate::config::Config, String) = |c, v| c.kick_channel = v;
+        let set_kick_id: fn(&mut crate::config::Config, String) = |c, v| c.kick_client.id = v;
+        let set_kick_secret: fn(&mut crate::config::Config, String) = |c, v| c.kick_client.secret = v;
+        let [channel_placeholder, id_placeholder, kick_secret_placeholder] = kick_placeholders();
+        let kick_fields = [
+            (&config.kick_channel, channel_placeholder, false, set_channel),
+            (&kick.id, id_placeholder, false, set_kick_id),
+            (&kick.secret, kick_secret_placeholder, true, set_kick_secret),
+        ]
+        .map(|(value, placeholder, masked, set)| {
+            let state =
+                cx.new(|cx| InputState::new(window, cx).default_value(value.clone()).placeholder(placeholder).masked(masked));
+            subs.push(cx.subscribe(&state, move |this: &mut Self, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let value = state.read(cx).value().trim().to_string();
+                    this.main.update(cx, |m, cx| {
+                        set(&mut m.config, value);
+                        m.settings_changed(cx);
+                    });
+                }
+            }));
+            state
+        });
+        let twitch_client = cx.new(|cx| {
+            InputState::new(window, cx).default_value(config.twitch_client_id.clone()).placeholder(twitch_client_placeholder())
+        });
+        subs.push(cx.subscribe(&twitch_client, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = state.read(cx).value().trim().to_string();
+                this.main.update(cx, |m, cx| {
+                    m.config.twitch_client_id = value;
+                    m.settings_changed(cx);
+                });
+            }
+        }));
         let mut this = Self {
             main,
             tab: 0,
@@ -351,8 +500,11 @@ impl SettingsView {
             vertical_bitrate,
             record_dir,
             youtube_client,
+            kick_fields,
+            twitch_client,
             zoom,
             english: crate::i18n::is_english(),
+            errors: InputErrors::default(),
             _subs: subs,
         };
         for dest in &config.destinations {
@@ -392,7 +544,19 @@ impl SettingsView {
         let [name_placeholder, server_placeholder, key_placeholder] = dest_placeholders();
         let name = field(&dest.name, name_placeholder, false, |d, v| d.name = if v.is_empty() { d.platform.label().into() } else { v }, cx);
         let server = field(&dest.server, server_placeholder, false, |d, v| d.server = v, cx);
-        let key = field(&dest.key, key_placeholder, true, |d, v| d.key = v, cx);
+        let key = field(
+            &dest.key,
+            key_placeholder,
+            true,
+            |d, v| {
+                // Una clave nueva vale para el próximo directo.
+                if d.key != v {
+                    d.key_used = false;
+                }
+                d.key = v
+            },
+            cx,
+        );
         self.dests.push(DestInputs { id, name, server, key });
     }
 
@@ -412,6 +576,10 @@ impl SettingsView {
             }
         }
         for (input, text) in self.youtube_client.iter().zip(youtube_client_placeholders()) {
+            set(input, text);
+        }
+        set(&self.twitch_client, twitch_client_placeholder());
+        for (input, text) in self.kick_fields.iter().zip(kick_placeholders()) {
             set(input, text);
         }
     }
@@ -487,6 +655,10 @@ impl SettingsView {
 /// Textos de ejemplo de los campos de un destino: nombre, servidor y clave.
 fn dest_placeholders() -> [&'static str; 3] {
     [tr("Nombre", "Name"), tr("rtmps://servidor/app", "rtmps://server/app"), tr("Clave de emisión", "Stream key")]
+}
+
+fn twitch_client_placeholder() -> &'static str {
+    tr("Client ID de tu app de Twitch", "Your Twitch app's Client ID")
 }
 
 /// Textos de ejemplo del cliente OAuth de YouTube: Client ID y secreto.
@@ -607,7 +779,11 @@ fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
 
 /// Estado de un destino: listo, le falta la clave o está sin configurar.
 fn dest_status(dest: &Destination, cx: &App) -> (&'static str, Hsla) {
-    if dest.is_configured() {
+    // Twitch con Enhanced Broadcasting usa el servidor que le da Twitch.
+    let bad_url = !dest.enhanced && !dest.server.trim().is_empty() && crate::engine::rtmp::parse_url(&dest.server).is_err();
+    if bad_url {
+        (tr("URL no válida: debe empezar por rtmp:// o rtmps://", "Invalid URL: it must start with rtmp:// or rtmps://"), palette::warn())
+    } else if dest.is_configured() {
         (tr("Listo", "Ready"), palette::ok())
     } else if dest.server.trim().is_empty() {
         (tr("Sin configurar", "Not set up"), cx.theme().muted_foreground)
@@ -699,11 +875,19 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 .child(div().flex_1().text_sm().child("Enhanced Broadcasting"))
                 .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
         )
-        .child(hint(tr(
-            concat!(app_name!(), " codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
-             tus espectadores eligen calidad sin depender de la transcodificación de Twitch."),
-            concat!(app_name!(), " encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
-             together: your viewers pick a quality without relying on Twitch transcoding."),
+        .child(hint(tr_os(
+            [
+                concat!(app_name!(), " codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+                 tus espectadores eligen calidad sin depender de la transcodificación de Twitch."),
+                concat!(app_name!(), " encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+                 together: your viewers pick a quality without relying on Twitch transcoding."),
+            ],
+            [
+                concat!(app_name!(), " codifica aquí las calidades que pide Twitch (con la tarjeta gráfica) y las envía juntas: \
+                 tus espectadores eligen calidad sin depender de la transcodificación de Twitch."),
+                concat!(app_name!(), " encodes the qualities Twitch asks for here (on the graphics card) and sends them \
+                 together: your viewers pick a quality without relying on Twitch transcoding."),
+            ],
         )))
         .when(dest.enhanced, |el| {
             el.child(
@@ -837,8 +1021,8 @@ impl SettingsView {
                     [row(
                         tr("Reconexión automática", "Auto reconnect"),
                         Some(tr(
-                            "Si un destino se cae, se reintenta sin detener los demás.",
-                            "If a destination drops, it retries without stopping the others.",
+                            "Si un destino se cae, se reintenta sin detener los demás. Un cambio se aplica desde el próximo directo.",
+                            "If a destination drops, it retries without stopping the others. A change applies from the next stream.",
                         )),
                         Switch::new("auto-reconnect").checked(auto_reconnect).on_change(on(&main, |m, on: &bool, _, cx| {
                             m.config.output.auto_reconnect = *on;
@@ -849,16 +1033,23 @@ impl SettingsView {
                     cx,
                 )
                 .child(footnote(
-                    tr_os(
-                        [
-                            "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                            "Keys are stored only on this Mac (file with 600 permissions).",
-                        ],
-                        [
-                            "Las claves se guardan sólo en este ordenador (archivo con permisos 600).",
-                            "Keys are stored only on this computer (file with 600 permissions).",
-                        ],
-                    ),
+                    if cfg!(windows) {
+                        tr(
+                            "Las claves se guardan sólo en este ordenador, en tu carpeta de usuario.",
+                            "Keys are stored only on this computer, in your user folder.",
+                        )
+                    } else {
+                        tr_os(
+                            [
+                                "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
+                                "Keys are stored only on this Mac (file with 600 permissions).",
+                            ],
+                            [
+                                "Las claves se guardan sólo en este ordenador (archivo con permisos 600).",
+                                "Keys are stored only on this computer (file with 600 permissions).",
+                            ],
+                        )
+                    },
                     cx,
                 )),
             )
@@ -892,10 +1083,16 @@ impl SettingsView {
         let primary = m.config.primary_destination(dest.platform).map(|d| d.id) == Some(id);
         let linked = primary && dest.platform == Platform::Twitch;
         let linked_youtube = primary && dest.platform == Platform::YouTube;
+        let linked_kick = primary && dest.platform == Platform::Kick;
         // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
         let extra = !custom && !primary;
         let named = custom || extra;
         let twitch_options = dest.platform == Platform::Twitch && !extra;
+        // Lo que se emite ya salió con su servidor, clave y lienzo: para
+        // cambiarlos o quitar el destino, antes se apaga.
+        let on_air = m.stats.dests.iter().any(|d| {
+            d.id == id && !matches!(d.state, Some(crate::engine::DestState::Failed(_) | crate::engine::DestState::Stopped))
+        });
         // En YouTube la clave elige el directo programado: se puede cambiar siempre.
         let key_from_account = linked && m.config.twitch.is_some();
         let vertical_on = m.config.vertical.enabled;
@@ -964,6 +1161,13 @@ impl SettingsView {
                 .pr_4()
                 .pt_1()
                 .pb_4()
+                .when(linked && twitch.read(cx).asks_client(), |el| {
+                    el.child(labeled(
+                        tr("Client ID de Twitch", "Twitch Client ID"),
+                        div().debug_selector(|| "twitch-client-id".into()).child(Input::new(&self.twitch_client).small()),
+                        cx,
+                    ))
+                })
                 .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
                 .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
                     let [client_id, secret] = &self.youtube_client;
@@ -977,10 +1181,42 @@ impl SettingsView {
                     ))
                 })
                 .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
+                .when(linked_kick, |el| {
+                    let [channel, client_id, secret] = &self.kick_fields;
+                    let fields = super::kick::Fields { channel, client_id, secret };
+                    el.child(super::kick::settings_block(&m.kick, &main, fields, cx))
+                })
                 .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
-                .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
+                .when(on_air, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(palette::warn())
+                            .child(lucide("info").size(px(12.)).flex_none().text_color(palette::warn()))
+                            .child(tr(
+                                "Está en directo: para cambiar el servidor, la clave o el lienzo, apágalo antes.",
+                                "It's live: to change the server, key or canvas, turn it off first.",
+                            )),
+                    )
+                })
+                .when_some(bitrate_cap_note(&m.config, dest), |el, note| {
+                    el.child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(lucide("info").size(px(12.)).flex_none().text_color(muted))
+                            .child(note),
+                    )
+                })
+                .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small().disabled(on_air), cx))
                 .when(!key_from_account, |el| {
-                    el.child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).small().mask_toggle(), cx))
+                    el.child(labeled(
+                        tr("Clave de emisión", "Stream key"),
+                        Input::new(&inputs.key).small().mask_toggle().disabled(on_air),
+                        cx,
+                    ))
                         .child(
                             h_flex()
                                 .gap_1p5()
@@ -999,6 +1235,7 @@ impl SettingsView {
                             Button::new(("settings-dest-canvas", ix))
                                 .outline()
                                 .small()
+                                .disabled(on_air)
                                 .label(current.label())
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu, _, _| {
@@ -1039,6 +1276,7 @@ impl SettingsView {
                                 .small()
                                 .icon(IconName::Delete)
                                 .label(tr("Eliminar destino", "Remove destination"))
+                                .disabled(on_air)
                                 .on_click(remove),
                         ),
                     )
@@ -1070,8 +1308,8 @@ impl SettingsView {
                     row(
                         tr("Codificador", "Encoder"),
                         Some(tr(
-                            "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube).",
-                            "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube).",
+                            "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube y servidores propios que lo admitan).",
+                            "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube and custom servers that support it).",
                         )),
                         choice(
                             "encoder",
@@ -1105,7 +1343,7 @@ impl SettingsView {
                     row(
                         tr("Bitrate (kbps)", "Bitrate (kbps)"),
                         Some("1080p30: 4500–6000 · 1080p60: 6000–9000 · 720p30: 2500–4000"),
-                        Input::new(&self.bitrate).small().w(px(120.)),
+                        with_error(Input::new(&self.bitrate).small().w(px(120.)), &self.errors.bitrate),
                         cx,
                     ),
                     row(
@@ -1133,7 +1371,7 @@ impl SettingsView {
                         choice(
                             "keyframe",
                             main,
-                            (1..=4u32).map(|s| (format!("{s} s"), s)).collect(),
+                            keyframe_options(out.keyframe_interval_sec),
                             out.keyframe_interval_sec,
                             false,
                             |m, v, cx| {
@@ -1226,11 +1464,18 @@ impl SettingsView {
             ));
             vertical_rows.push(row(
                 tr("Bitrate (kbps)", "Bitrate (kbps)"),
-                Some(tr(
-                    "Se suma al del lienzo principal: asegúrate de que tu subida aguanta los dos.",
-                    "Adds to the main canvas bitrate: make sure your upload can handle both.",
-                )),
-                Input::new(&self.vertical_bitrate).small().w(px(120.)),
+                Some(if live {
+                    tr(
+                        "Se suma al del lienzo principal. Un cambio se aplica desde el próximo directo.",
+                        "Adds to the main canvas bitrate. A change applies from the next stream.",
+                    )
+                } else {
+                    tr(
+                        "Se suma al del lienzo principal: asegúrate de que tu subida aguanta los dos.",
+                        "Adds to the main canvas bitrate: make sure your upload can handle both.",
+                    )
+                }),
+                with_error(Input::new(&self.vertical_bitrate).small().w(px(120.)), &self.errors.vertical_bitrate),
                 cx,
             ));
         }
@@ -1286,13 +1531,31 @@ impl SettingsView {
                 [row(
                     tr("Modo ahorro", "Eco mode"),
                     Some(tr(
-                        "Limita el preview a 30 fps mientras no emites ni grabas.",
-                        "Limits the preview to 30 fps while you're not streaming or recording.",
+                        "Limita el preview a 30 fps (también en directo). La emisión y la grabación no cambian.",
+                        "Limits the preview to 30 fps (while live too). The stream and the recording don't change.",
                     )),
                     Switch::new("eco").checked(video.eco_preview).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.video.eco_preview = *on;
                         m.video_changed(cx);
                     })),
+                    cx,
+                )],
+                cx,
+            ))
+            .child(group(
+                tr("Rendimiento", "Performance"),
+                [row(
+                    tr("Equipo modesto", "Modest computer"),
+                    Some(tr(
+                        "Para equipos sin codificador en la gráfica o con pocos núcleos: vista previa más pequeña y a 30 fps, cámara a 720p y, si grabas mientras emites, una sola codificación (la grabación sale con la calidad del directo). La calidad del directo no cambia. La cámara cambia al terminar el directo.",
+                        "For computers without a graphics card encoder or with few cores: smaller 30 fps preview, camera at 720p and, if you record while streaming, a single encode (the recording gets the stream's quality). Stream quality doesn't change. The camera switches once the stream ends.",
+                    )),
+                    div().debug_selector(|| "settings-light-mode".into()).child(
+                        Switch::new("light-mode").checked(video.light_mode).on_change(on(main, |m, on: &bool, _, cx| {
+                            m.config.video.light_mode = *on;
+                            m.video_changed(cx);
+                        })),
+                    ),
                     cx,
                 )],
                 cx,
@@ -1344,6 +1607,25 @@ impl SettingsView {
                         ),
                         cx,
                     ),
+                    row(
+                        tr("Retraso del micrófono", "Microphone delay"),
+                        Some(tr(
+                            "Si tu voz se oye antes de que se mueva tu boca en la cámara, retrásala hasta que vayan a la par.",
+                            "If your voice is heard before your lips move on camera, delay it until they match.",
+                        )),
+                        choice(
+                            "mic-delay",
+                            main,
+                            mic_delay_options(audio.mic_delay_ms),
+                            audio.mic_delay_ms,
+                            !audio.mic_enabled,
+                            |m, v, cx| {
+                                m.config.audio.mic_delay_ms = v;
+                                m.audio_changed(cx);
+                            },
+                        ),
+                        cx,
+                    ),
                 ],
                 cx,
             ))
@@ -1376,6 +1658,8 @@ impl SettingsView {
         let m = main.read(cx);
         let quality = m.config.output.record_quality;
         let codec = m.config.output.record_codec;
+        let record_tracks = m.config.output.record_tracks;
+        let record_with_stream = m.config.output.record_with_stream;
         let recording = m.stats.recording;
         let dir_state = self.record_dir.clone();
         let browse = Button::new("browse-dir").outline().small().label(tr("Elegir…", "Choose…")).on_click(cx.listener(
@@ -1443,7 +1727,10 @@ impl SettingsView {
                 [row_stacked(
                     tr("Carpeta de grabaciones", "Recordings folder"),
                     None,
-                    h_flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.record_dir).small())).child(browse).child(reveal),
+                    with_error(
+                        h_flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.record_dir).small())).child(browse).child(reveal),
+                        &self.errors.record_dir,
+                    ),
                     app,
                 )],
                 app,
@@ -1488,6 +1775,30 @@ impl SettingsView {
                                     m.settings_changed(cx);
                                 },
                             ),
+                            app,
+                        ),
+                        row(
+                            tr("Pistas separadas", "Separate tracks"),
+                            Some(tr(
+                                "Guarda cada canal del mezclador en su propia pista (para editar). La primera pista es la mezcla y es la que suena en cualquier reproductor.",
+                                "Saves each mixer channel on its own track (for editing). The first track is the mix, which is what any player plays.",
+                            )),
+                            Switch::new("record-tracks").checked(record_tracks).on_change(on(&main, |m, on: &bool, _, cx| {
+                                m.config.output.record_tracks = *on;
+                                m.settings_changed(cx);
+                            })),
+                            app,
+                        ),
+                        row(
+                            tr("Grabar también cada directo", "Also record every stream"),
+                            Some(tr(
+                                "La grabación empieza al iniciar la transmisión y se guarda al terminarla, con el audio de la grabación. Un cambio se aplica desde el próximo directo.",
+                                "Recording starts when the stream starts and is saved when it ends, with the recording's audio. A change applies from the next stream.",
+                            )),
+                            Switch::new("record-with-stream").checked(record_with_stream).on_change(on(&main, |m, on: &bool, _, cx| {
+                                m.config.output.record_with_stream = *on;
+                                m.settings_changed(cx);
+                            })),
                             app,
                         ),
                     ],
@@ -1585,8 +1896,8 @@ impl SettingsView {
                     row(
                         tr("Tamaño de la interfaz", "Interface size"),
                         Some(tr(
-                            "Agranda o reduce botones, iconos y textos. Se aplica al soltar.",
-                            "Makes buttons, icons and text bigger or smaller. Applies when you let go.",
+                            "Agranda o reduce botones, iconos y textos. Se aplica al soltar. Si la ventana es pequeña para ese tamaño, se usa el mayor que cabe hasta que la agrandes.",
+                            "Makes buttons, icons and text bigger or smaller. Applies when you let go. If the window is too small for that size, the biggest that fits is used until you enlarge it.",
                         )),
                         h_flex()
                             .gap_3()
@@ -1700,6 +2011,8 @@ fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
             MouseAction::ToggleCountdowns,
         ),
         (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), MouseAction::ClearChatHighlight),
+        (tr("Guardar un clip del último minuto", "Save a clip of the last minute").into(), MouseAction::SaveClip),
+        (tr("Guardar un short del último minuto", "Save a short of the last minute").into(), MouseAction::SaveShort),
     ]);
     out
 }

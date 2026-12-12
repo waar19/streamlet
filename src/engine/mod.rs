@@ -3,6 +3,7 @@ pub mod audio;
 #[cfg_attr(not(target_os = "macos"), path = "linux/browser.rs")]
 pub mod browser;
 pub mod capture;
+pub mod clip;
 #[cfg_attr(not(target_os = "macos"), path = "linux/compositor.rs")]
 pub mod compositor;
 pub mod core;
@@ -23,7 +24,7 @@ pub mod sys;
 pub mod video_encoder;
 pub mod voice;
 
-pub use self::core::{DestStats, Engine, FrameHealth, Stats};
+pub use self::core::{ClipState, DestStats, Engine, FrameHealth, Stats};
 pub use self::output::DestState;
 
 use self::audio::AudioInput;
@@ -58,7 +59,7 @@ pub fn start_capture(
             Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
         }
         CaptureKey::Camera(device) => {
-            Arc::new(AvCapture::camera(device, slot, (video.height.min(video.width), video.fps), consuming.clone()))
+            Arc::new(AvCapture::camera(device, slot, (video.camera_height(), video.fps), consuming.clone()))
         }
         CaptureKey::Video(path) => {
             Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
@@ -69,6 +70,20 @@ pub fn start_capture(
 
 pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
+}
+
+/// ¿Se puede usar Enhanced Broadcasting? Pide varias calidades a la vez: sin
+/// codificador por hardware serían varios x264 y el directo se cortaría, así
+/// que Twitch recibe entonces la emisión normal.
+#[cfg(target_os = "macos")]
+pub fn enhanced_supported() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn enhanced_supported() -> bool {
+    use platform::video_encode::{self as ve, Codec};
+    ve::candidates(Codec::H264, true).into_iter().filter(|b| b.is_hardware()).any(|b| ve::works(b, Codec::H264))
 }
 
 pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {

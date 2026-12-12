@@ -15,6 +15,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SAMPLE_RATE: i32 = 48_000;
@@ -237,7 +238,7 @@ impl AudioCapture {
     /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
     /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
     #[cfg(target_os = "linux")]
-    pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let mut src = gst::ElementFactory::make("pipewiresrc").property("client-name", client_name());
         if let Some(id) = id.filter(|id| !id.is_empty()) {
@@ -250,7 +251,7 @@ impl AudioCapture {
 
     /// Lo que suena en la salida predeterminada.
     #[cfg(target_os = "linux")]
-    pub fn system(on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn system(on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let src = gst::ElementFactory::make("pulsesrc")
             .property("device", "@DEFAULT_MONITOR@")
@@ -263,7 +264,7 @@ impl AudioCapture {
     /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
     /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
     #[cfg(windows)]
-    pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let mut src = gst::ElementFactory::make("wasapi2src").property("low-latency", true);
         if let Some(id) = id.filter(|id| !id.is_empty()) {
@@ -275,7 +276,7 @@ impl AudioCapture {
 
     /// Lo que suena en la salida predeterminada (captura en *loopback*).
     #[cfg(windows)]
-    pub fn system(on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn system(on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let src = gst::ElementFactory::make("wasapi2src")
             .property("loopback", true)
@@ -287,7 +288,7 @@ impl AudioCapture {
 
     /// Sólo el audio de una aplicación (ver [`app_streams`]).
     #[cfg(target_os = "linux")]
-    pub fn app(stream: &AppStream, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn app(stream: &AppStream, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         // Un flujo de salida como destino: PipeWire conecta sólo esa app a la captura.
         let src = gst::ElementFactory::make("pipewiresrc")
@@ -302,19 +303,19 @@ impl AudioCapture {
     /// navegador reproduce en un proceso hijo): *process loopback* de WASAPI,
     /// Windows 10 2004 o posterior.
     #[cfg(windows)]
-    pub fn app(stream: &AppStream, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn app(stream: &AppStream, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         Self::process_loopback(Some(stream.id), "include-process-tree", &format!("Audio de {}", stream.name), on_samples)
     }
 
     /// Todo lo que suena salvo una aplicación (y sus procesos hijos). Windows
     /// sólo deja excluir una.
     #[cfg(windows)]
-    pub fn system_except(pid: u32, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn system_except(pid: u32, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         Self::process_loopback(Some(pid), "exclude-process-tree", "Audio del sistema", on_samples)
     }
 
     #[cfg(windows)]
-    fn process_loopback(pid: Option<u32>, mode: &str, what: &str, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    fn process_loopback(pid: Option<u32>, mode: &str, what: &str, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
         let src = gst::ElementFactory::make("wasapi2src")
             .property("loopback", true)
@@ -331,7 +332,7 @@ impl AudioCapture {
         Self::start(src, what, on_samples)
     }
 
-    fn start(src: gst::Element, what: &str, on_samples: impl Fn(&[f32]) + Send + Sync + 'static) -> Result<Self, String> {
+    fn start(src: gst::Element, what: &str, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("falta el elemento {name} de GStreamer"));
         // Estéreo ya desde la fuente: sin esto, PipeWire puede conectar sólo el
         // canal izquierdo de una app.
@@ -353,7 +354,9 @@ impl AudioCapture {
                     let Some(buffer) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
                     let Ok(map) = buffer.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
                     let samples: Vec<f32> = map.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                    on_samples(&samples);
+                    // La marca de la captura, no la hora de llegada: con el equipo
+                    // cargado los bloques llegan a trompicones.
+                    on_samples(&samples, buffer.pts().map(|t| Duration::from_nanos(t.nseconds())));
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -453,7 +456,7 @@ mod tests {
     #[test]
     #[ignore = "necesita PipeWire y un micrófono"]
     fn toggling_system_audio_with_the_mic_open() {
-        let mic = AudioCapture::microphone(None, |_| {}).unwrap();
+        let mic = AudioCapture::microphone(None, |_, _| {}).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let lister = {
             let stop = stop.clone();
@@ -467,7 +470,7 @@ mod tests {
             })
         };
         for i in 0..40 {
-            let system = AudioCapture::system(|_| {}).unwrap();
+            let system = AudioCapture::system(|_, _| {}).unwrap();
             std::thread::sleep(Duration::from_millis(150 + (i % 4) * 50));
             // Como la app: se suelta en otro hilo.
             std::thread::spawn(move || drop(system)).join().unwrap();
@@ -484,7 +487,7 @@ mod tests {
         for system in [false, true] {
             let got = Arc::new(Mutex::new((0usize, 0f32)));
             let sink = got.clone();
-            let push = move |s: &[f32]| {
+            let push = move |s: &[f32], _: Option<Duration>| {
                 let mut g = sink.lock().unwrap();
                 g.0 += s.len() / 2;
                 g.1 = s.iter().fold(g.1, |m, v| m.max(v.abs()));

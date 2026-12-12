@@ -20,6 +20,7 @@ mod gst_util;
 pub mod gpu_monitor;
 pub mod hw;
 pub mod input;
+pub mod net;
 #[cfg_attr(windows, path = "../windows/process.rs")]
 pub mod process;
 #[cfg_attr(windows, path = "../windows/screencast.rs")]

@@ -152,6 +152,12 @@ impl Platform {
         matches!(self, Platform::YouTube | Platform::Custom)
     }
 
+    /// La clave de emisión vale para un solo directo: Instagram (Live
+    /// Producer) y TikTok dan una nueva cada vez.
+    pub fn key_per_session(self) -> bool {
+        matches!(self, Platform::Instagram | Platform::TikTok)
+    }
+
     /// Plataformas pensadas para vídeo vertical.
     pub fn is_vertical(self) -> bool {
         matches!(self, Platform::Instagram | Platform::TikTok)
@@ -200,6 +206,10 @@ pub struct Destination {
     /// la publica ni avisa a los seguidores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bandwidth_test: bool,
+    /// La clave ya se usó en un directo y su plataforma da una por directo
+    /// (`Platform::key_per_session`): se pide otra antes de emitir.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_used: bool,
 }
 
 impl Destination {
@@ -215,6 +225,7 @@ impl Destination {
             enhanced: false,
             enhanced_vertical: false,
             bandwidth_test: false,
+            key_used: false,
         }
     }
 
@@ -269,6 +280,7 @@ impl EncoderKind {
     #[cfg(not(target_os = "macos"))]
     pub fn label(self) -> &'static str {
         match self {
+            EncoderKind::H264Hardware if cfg!(windows) => "H.264 (hardware: NVENC / AMF / Quick Sync)",
             EncoderKind::H264Hardware => "H.264 (hardware: NVENC / VA-API)",
             EncoderKind::H264Software => "H.264 (software: x264)",
             EncoderKind::HevcHardware => "HEVC (hardware, Enhanced RTMP)",
@@ -409,11 +421,44 @@ pub struct VideoSettings {
     pub fps: u32,
     /// Limita el preview a 30 fps cuando no se emite ni se graba.
     pub eco_preview: bool,
+    /// Modo «equipo modesto»: vista previa más pequeña y a 30 fps, cámara a
+    /// 720p y una sola codificación al grabar en directo. No cambia la
+    /// calidad del directo.
+    pub light_mode: bool,
 }
 
 impl Default for VideoSettings {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, fps: 30, eco_preview: true }
+        Self { width: 1920, height: 1080, fps: 30, eco_preview: true, light_mode: false }
+    }
+}
+
+/// El lado largo de la vista previa en modo «equipo modesto».
+const LIGHT_PREVIEW_LONG_SIDE: u32 = 960;
+/// El alto de la cámara en modo «equipo modesto».
+const LIGHT_CAMERA_HEIGHT: u32 = 720;
+
+impl VideoSettings {
+    /// ¿Vista previa a 30 fps? (el ahorro o el modo «equipo modesto»).
+    pub fn eco(&self) -> bool {
+        self.eco_preview || self.light_mode
+    }
+
+    /// El alto con el que abrir la cámara: el lado corto del lienzo.
+    pub fn camera_height(&self) -> u32 {
+        let short = self.height.min(self.width);
+        if self.light_mode { short.min(LIGHT_CAMERA_HEIGHT) } else { short }
+    }
+
+    /// El tamaño de la vista previa que pide la ventana, reducido en modo
+    /// «equipo modesto» (escalar y copiar menos píxeles por frame).
+    pub fn preview_size(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        let long = w.max(h);
+        if !self.light_mode || long <= LIGHT_PREVIEW_LONG_SIDE {
+            return (w, h);
+        }
+        let scale = |v: u32| (v as u64 * LIGHT_PREVIEW_LONG_SIDE as u64 / long as u64).max(1) as u32;
+        (scale(w), scale(h))
     }
 }
 
@@ -530,6 +575,11 @@ pub struct OutputSettings {
     /// Baja el bitrate de vídeo mientras algún destino está saturado y lo
     /// recupera poco a poco cuando la red se normaliza.
     pub dynamic_bitrate: bool,
+    /// La grabación lleva, además de su mezcla, una pista por canal del
+    /// mezclador (para ajustarlas por separado al editar).
+    pub record_tracks: bool,
+    /// Grabar también cada directo: la grabación empieza y termina con la emisión.
+    pub record_with_stream: bool,
 }
 
 impl Default for OutputSettings {
@@ -553,6 +603,8 @@ impl Default for OutputSettings {
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
             dynamic_bitrate: true,
+            record_tracks: false,
+            record_with_stream: false,
         }
     }
 }
@@ -570,12 +622,41 @@ pub struct AudioSettings {
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
+    /// Retraso del micrófono (ms) para que la voz vaya a la par que una
+    /// cámara que llega tarde. 0 = sin retraso.
+    pub mic_delay_ms: u32,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
     /// Aplicaciones con canal propio en el mezclador (el navegador, un
     /// juego…). Su audio deja de oírse en «Audio del sistema».
     pub apps: Vec<AppAudio>,
+    pub mic_routes: Routes,
+    pub system_routes: Routes,
+}
+
+/// A qué salidas va un canal del mezclador: el directo, la grabación o las dos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Routes {
+    pub stream: bool,
+    pub record: bool,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self { stream: true, record: true }
+    }
+}
+
+impl AudioSettings {
+    /// ¿Algún canal en uso no va a las dos salidas? Entonces la grabación no
+    /// suena como el directo.
+    pub fn split_mixes(&self) -> bool {
+        let mic = self.mic_enabled.then_some(self.mic_routes);
+        let system = self.system_enabled.then_some(self.system_routes);
+        mic.into_iter().chain(system).chain(self.apps.iter().map(|a| a.routes)).any(|r| r != Routes::default())
+    }
 }
 
 /// Como mucho, tantas aplicaciones con canal propio.
@@ -592,11 +673,12 @@ pub struct AppAudio {
     pub name: String,
     pub volume: f32,
     pub muted: bool,
+    pub routes: Routes,
 }
 
 impl Default for AppAudio {
     fn default() -> Self {
-        Self { id: 0, app: String::new(), name: String::new(), volume: 1.0, muted: false }
+        Self { id: 0, app: String::new(), name: String::new(), volume: 1.0, muted: false, routes: Routes::default() }
     }
 }
 
@@ -608,12 +690,15 @@ impl Default for AudioSettings {
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,
+            mic_delay_ms: 0,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
             apps: Vec::new(),
+            mic_routes: Routes::default(),
+            system_routes: Routes::default(),
         }
     }
 }
@@ -1215,6 +1300,8 @@ pub enum TwitchAlertEvent {
     Resubscription,
     /// Regala una o varias suscripciones.
     Gift,
+    /// Empieza a seguir el canal.
+    Follow,
 }
 
 /// Fuente «Alertas de Twitch»: las suscripciones y los regalos, sólo en la
@@ -1235,6 +1322,7 @@ pub struct TwitchAlertStyle {
     pub subscriptions: bool,
     pub resubscriptions: bool,
     pub gifts: bool,
+    pub follows: bool,
 }
 
 impl Default for TwitchAlertStyle {
@@ -1250,6 +1338,7 @@ impl Default for TwitchAlertStyle {
             subscriptions: true,
             resubscriptions: true,
             gifts: true,
+            follows: true,
         }
     }
 }
@@ -1262,6 +1351,7 @@ impl TwitchAlertStyle {
             TwitchAlertEvent::Subscription => self.subscriptions,
             TwitchAlertEvent::Resubscription => self.resubscriptions,
             TwitchAlertEvent::Gift => self.gifts,
+            TwitchAlertEvent::Follow => self.follows,
         }
     }
 }
@@ -1731,12 +1821,27 @@ pub struct Config {
     pub youtube: Option<YouTubeAccount>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
+    /// Client ID de una app de Twitch pegado en Ajustes (si la build no trae uno).
+    pub twitch_client_id: String,
+    /// App de Kick (Client ID y secreto) pegada en Ajustes → Emisión.
+    pub kick_client: KickClient,
+    /// Canal de Kick cuyo chat se lee (sin cuenta). Con cuenta, es el suyo.
+    pub kick_channel: String,
+    /// Cuenta de Kick conectada con «Conectar»: para escribir y cambiar el canal.
+    pub kick: Option<KickAccount>,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
     /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
     /// del sistema (Ajustes → General). Activado por defecto.
     pub hide_notifications: bool,
+    /// No había configuración guardada: es la primera vez que se abre la app
+    /// (se abre el asistente de configuración). No se guarda.
+    #[serde(skip)]
+    pub fresh: bool,
+    /// El archivo de ajustes no se pudo leer entero: qué pasó, para avisar.
+    #[serde(skip)]
+    pub load_problem: Option<String>,
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1761,6 +1866,10 @@ pub enum MouseAction {
     /// Inicia o pausa las cuentas atrás de la escena activa.
     ToggleCountdowns,
     ClearChatHighlight,
+    /// Guarda el último minuto del lienzo principal (en directo).
+    SaveClip,
+    /// Guarda el último minuto del lienzo vertical (en directo).
+    SaveShort,
 }
 
 /// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
@@ -1769,6 +1878,51 @@ pub enum MouseAction {
 pub struct YouTubeClient {
     pub id: String,
     pub secret: String,
+}
+
+/// App de Kick (kick.com → Ajustes → Desarrollador). El secreto no sale en
+/// los registros.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KickClient {
+    pub id: String,
+    pub secret: String,
+    /// Servidor que canjea con el secreto de la app integrada en la build
+    /// (`server/kick-token`). Vacío: canje directo con Kick y el secreto propio.
+    #[serde(skip)]
+    pub token_url: String,
+}
+
+impl std::fmt::Debug for KickClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KickClient").field("id", &self.id).field("secret", &"…").finish()
+    }
+}
+
+/// Sesión de Kick (OAuth). Se guarda con el resto, con permisos 600.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct KickAccount {
+    pub slug: String,
+    pub broadcaster_user_id: u64,
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Segundos desde 1970 en que caduca `access_token` (0: no se sabe).
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+impl Config {
+    /// El canal de Kick cuyo chat se lee: el de la cuenta o, sin ella, el de Ajustes.
+    pub fn kick_reading_channel(&self) -> Option<String> {
+        let slug = self.kick.as_ref().map_or(self.kick_channel.as_str(), |a| a.slug.as_str()).trim();
+        (!slug.is_empty()).then(|| slug.to_lowercase())
+    }
+}
+
+impl std::fmt::Debug for KickAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KickAccount").field("slug", &self.slug).field("broadcaster_user_id", &self.broadcaster_user_id).finish_non_exhaustive()
+    }
 }
 
 /// Sesión de YouTube (OAuth de Google). Se guarda con permisos 600, como el resto.
@@ -1826,12 +1980,25 @@ pub struct UiSettings {
     /// desde ellas se enseñan; una instalación nueva empieza con la versión actual.
     #[serde(default)]
     pub seen_version: String,
+    /// Mezclador en columnas (vúmetro y volumen en vertical, canales uno al lado del otro).
+    pub mixer_vertical: bool,
 }
 
 impl UiSettings {
     /// Zoom mínimo y máximo del ajuste. Por encima de 1,5 la interfaz ya no
     /// cabe en una ventana maximizada de 1920×1080 (su mínimo es 1040×640).
     pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=1.5;
+
+    /// El tamaño mínimo de la ventana: la interfaz está pensada para caber en él.
+    pub const MIN_WINDOW: (f32, f32) = (1040., 640.);
+
+    /// El zoom que cabe en una ventana de `content` (sin zoom): el elegido, o
+    /// menos si con él la interfaz quedaría por debajo de `MIN_WINDOW`.
+    pub fn zoom_for(&self, (width, height): (f32, f32)) -> f32 {
+        let fit = (width / Self::MIN_WINDOW.0).min(height / Self::MIN_WINDOW.1);
+        let fit = if fit.is_finite() { fit } else { 1.0 };
+        self.zoom().min(fit.max(*Self::ZOOM_RANGE.start()))
+    }
 
     /// El zoom de la interfaz que se aplica (ver `zoom`).
     pub fn zoom(&self) -> f32 {
@@ -1864,6 +2031,12 @@ impl Default for Config {
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
+            twitch_client_id: String::new(),
+            kick_client: KickClient::default(),
+            kick_channel: String::new(),
+            kick: None,
+            fresh: false,
+            load_problem: None,
             mouse_buttons: Vec::new(),
             hide_notifications: true,
         }
@@ -1890,6 +2063,82 @@ pub fn use_test_dir(dir: PathBuf) {
     let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
     THREAD_TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.join(thread)));
     *TEST_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// Bitrates (kbps) que se aceptan para el lienzo principal y el vertical.
+pub const VIDEO_BITRATE_RANGE: std::ops::RangeInclusive<u32> = 200..=150_000;
+pub const VERTICAL_BITRATE_RANGE: std::ops::RangeInclusive<u32> = 200..=100_000;
+
+/// Un bitrate escrito en Ajustes, o por qué no vale.
+pub fn parse_bitrate(text: &str, range: std::ops::RangeInclusive<u32>) -> Result<u32, String> {
+    match text.trim().parse::<u32>() {
+        Ok(kbps) if range.contains(&kbps) => Ok(kbps),
+        _ => Err(trf!(
+            "Escribe un número entre {} y {} (kbps).",
+            "Type a number between {} and {} (kbps).",
+            range.start(),
+            range.end()
+        )),
+    }
+}
+
+/// La carpeta de grabación escrita en Ajustes, como ruta completa (`~` es la
+/// carpeta personal), o por qué no vale. Si no existe se creará al grabar.
+pub fn record_dir_input(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(tr("Elige una carpeta.", "Choose a folder.").into());
+    }
+    let path = match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let Some(home) = dirs::home_dir() else { return Err(tr("No se encontró tu carpeta personal.", "Your home folder wasn't found.").into()) };
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(text),
+    };
+    if !path.is_absolute() {
+        return Err(tr("Escribe la ruta completa de la carpeta.", "Type the folder's full path.").into());
+    }
+    if path.exists() && !path.is_dir() {
+        return Err(tr("Eso es un archivo, no una carpeta.", "That's a file, not a folder.").into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Recupera lo que se pueda de un archivo de ajustes que no se lee entero (un
+/// valor de una versión más nueva, un dato roto): cada apartado que se entienda
+/// solo se conserva y, en las listas, cada elemento que se entienda. Devuelve
+/// también los apartados que se perdieron, del todo o en parte.
+fn salvage(bytes: &[u8]) -> Option<(Config, Vec<String>)> {
+    use serde_json::Value;
+    let Value::Object(file) = serde_json::from_slice(bytes).ok()? else { return None };
+    let mut base = serde_json::to_value(Config::default()).ok()?;
+    let parses = |v: &Value| serde_json::from_value::<Config>(v.clone()).is_ok();
+    let mut lost = Vec::new();
+    for (key, value) in file {
+        let mut candidate = base.clone();
+        candidate[&key] = value.clone();
+        if parses(&candidate) {
+            base = candidate;
+            continue;
+        }
+        lost.push(key.clone());
+        if let Value::Array(items) = value {
+            let mut kept = Vec::new();
+            for item in items {
+                kept.push(item);
+                let mut candidate = base.clone();
+                candidate[&key] = Value::Array(kept.clone());
+                if !parses(&candidate) {
+                    kept.pop();
+                }
+            }
+            if !kept.is_empty() {
+                base[&key] = Value::Array(kept);
+            }
+        }
+    }
+    Some((serde_json::from_value(base).ok()?, lost))
 }
 
 /// Una versión con marca propia guarda los ajustes en su carpeta
@@ -1951,23 +2200,36 @@ impl Config {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    // Se arranca con la configuración por defecto, pero el primer
-                    // guardado sobrescribiría escenas, destinos y claves: se aparta
-                    // antes una copia del archivo que no se pudo leer.
+                    // El primer guardado sobrescribiría escenas, destinos y claves:
+                    // se aparta antes una copia del archivo que no se pudo leer.
                     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
                     let backup = path.with_extension(format!("json.unreadable-{stamp}"));
                     match std::fs::copy(&path, &backup) {
                         Ok(_) => log::error!("No se pudo leer {} ({e}); copia en {}", path.display(), backup.display()),
                         Err(copy) => log::error!("No se pudo leer {} ({e}) ni copiarlo: {copy}", path.display()),
                     }
-                    Config::default()
+                    // Lo que se entiende se conserva; lo demás vuelve a sus valores de serie.
+                    let (cfg, lost) = salvage(&bytes).unwrap_or_else(|| (Config::default(), Vec::new()));
+                    let what = if lost.is_empty() {
+                        tr("No se pudo leer y se empezó de cero.", "It couldn't be read, so it started from scratch.").to_string()
+                    } else {
+                        trf!("Se recuperó todo menos: {}.", "Everything was recovered except: {}.", lost.join(", "))
+                    };
+                    Config {
+                        load_problem: Some(trf!(
+                            "{what} La copia del archivo original está en {}",
+                            "{what} A copy of the original file is at {}",
+                            backup.display()
+                        )),
+                        ..cfg
+                    }
                 }
             },
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     log::error!("No se pudo abrir {}: {e}", path.display());
                 }
-                Config::default()
+                Config { fresh: e.kind() == std::io::ErrorKind::NotFound, ..Config::default() }
             }
         };
         cfg.normalize();
@@ -1993,9 +2255,10 @@ impl Config {
         self.video.height = self.video.height.clamp(90, 4320) & !1;
         self.vertical.width = self.vertical.width.clamp(160, 4320) & !1;
         self.vertical.height = self.vertical.height.clamp(160, 7680) & !1;
-        self.vertical.bitrate_kbps = self.vertical.bitrate_kbps.clamp(200, 100_000);
-        self.output.video_bitrate_kbps = self.output.video_bitrate_kbps.clamp(200, 150_000);
+        self.vertical.bitrate_kbps = self.vertical.bitrate_kbps.clamp(*VERTICAL_BITRATE_RANGE.start(), *VERTICAL_BITRATE_RANGE.end());
+        self.output.video_bitrate_kbps = self.output.video_bitrate_kbps.clamp(*VIDEO_BITRATE_RANGE.start(), *VIDEO_BITRATE_RANGE.end());
         self.output.keyframe_interval_sec = self.output.keyframe_interval_sec.clamp(1, 30);
+        self.audio.mic_delay_ms = self.audio.mic_delay_ms.min(crate::engine::audio::MAX_DELAY.as_millis() as u32);
         if !AUDIO_BITRATES.contains(&self.output.audio_bitrate_kbps) {
             self.output.audio_bitrate_kbps = 160;
         }
@@ -2188,6 +2451,30 @@ impl Config {
         let at = self.destinations.iter().rposition(|d| d.platform == platform).map_or(self.destinations.len(), |ix| ix + 1);
         self.destinations.insert(at, dest.clone());
         dest
+    }
+
+    /// Destinos activos cuya clave de un solo directo ya se usó.
+    pub fn stale_session_keys(&self) -> Vec<u64> {
+        self.destinations
+            .iter()
+            .filter(|d| d.enabled && d.is_configured() && d.platform.key_per_session() && d.key_used)
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Al empezar un directo: las claves de un solo uso que van en él quedan gastadas.
+    pub fn mark_session_keys_used(&mut self) {
+        for d in self.destinations.iter_mut().filter(|d| d.enabled && d.is_configured() && d.platform.key_per_session()) {
+            d.key_used = true;
+        }
+    }
+
+    /// Pone una clave nueva (vale para el próximo directo).
+    pub fn set_session_key(&mut self, id: u64, key: &str) {
+        if let Some(d) = self.destinations.iter_mut().find(|d| d.id == id) {
+            d.key = key.trim().to_string();
+            d.key_used = false;
+        }
     }
 
     pub fn dest_canvas(&self, dest: &Destination) -> Canvas {
@@ -2637,6 +2924,31 @@ mod canvas_tests {
     }
 
     #[test]
+    fn old_config_routes_everything_everywhere() {
+        let config: Config =
+            serde_json::from_str(r#"{"audio":{"mic_enabled":true,"apps":[{"id":7,"app":"firefox","name":"Firefox"}]}}"#).unwrap();
+        assert_eq!(config.audio.mic_routes, Routes::default());
+        assert_eq!(config.audio.system_routes, Routes::default());
+        assert_eq!(config.audio.apps[0].routes, Routes::default());
+        assert_eq!(Routes::default(), Routes { stream: true, record: true });
+        assert!(!config.output.record_tracks && !config.output.record_with_stream);
+        assert!(!config.audio.split_mixes());
+    }
+
+    #[test]
+    fn split_mixes_ignores_disabled_channels() {
+        let mut audio = AudioSettings { mic_enabled: false, ..AudioSettings::default() };
+        audio.mic_routes.record = false;
+        assert!(!audio.split_mixes(), "un micrófono apagado no cuenta");
+        audio.mic_enabled = true;
+        assert!(audio.split_mixes());
+        let mut audio = AudioSettings::default();
+        audio.apps.push(AppAudio { id: 1, app: "spotify".into(), name: "Spotify".into(), ..AppAudio::default() });
+        audio.apps[0].routes.stream = false;
+        assert!(audio.split_mixes());
+    }
+
+    #[test]
     fn browser_urls_are_normalized() {
         let url = |u: &str| BrowserSource { url: u.into(), ..BrowserSource::default() }.resolved_url();
         assert_eq!(url(""), None);
@@ -2770,5 +3082,225 @@ mod countdown_tests {
         old.save_seq(old_seq).unwrap();
         let loaded = Config::load();
         assert_eq!(loaded.scenes[0].name, "Nueva");
+    }
+}
+
+#[cfg(test)]
+mod kick_tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_kick_loads() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(c.kick.is_none() && c.kick_channel.is_empty() && c.kick_client.id.is_empty());
+    }
+
+    #[test]
+    fn kick_secret_and_tokens_are_not_in_debug_output() {
+        let client = KickClient { id: "c".into(), secret: "supersecreto".into(), ..Default::default() };
+        assert!(!format!("{client:?}").contains("supersecreto"));
+        let account = KickAccount {
+            slug: "brako".into(),
+            broadcaster_user_id: 1,
+            access_token: "tokenacceso".into(),
+            refresh_token: "tokenrefresco".into(),
+            expires_at: 0,
+        };
+        let debug = format!("{account:?}");
+        assert!(debug.contains("brako") && !debug.contains("tokenacceso") && !debug.contains("tokenrefresco"));
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+
+    #[test]
+    fn old_alert_sources_show_follows() {
+        let s: TwitchAlertStyle = serde_json::from_str(r#"{"size":40.0}"#).unwrap();
+        assert!(s.follows && s.shows(TwitchAlertEvent::Follow));
+        let off = TwitchAlertStyle { follows: false, ..Default::default() };
+        assert!(!off.shows(TwitchAlertEvent::Follow));
+    }
+}
+
+#[cfg(test)]
+mod session_key_tests {
+    use super::*;
+
+    fn ready(config: &mut Config, platform: Platform) -> u64 {
+        let d = config.destinations.iter_mut().find(|d| d.platform == platform).unwrap();
+        d.server = "rtmps://example/app".into();
+        d.key = "k1".into();
+        d.enabled = true;
+        d.id
+    }
+
+    #[test]
+    fn instagram_and_tiktok_keys_last_one_stream() {
+        assert!(Platform::Instagram.key_per_session() && Platform::TikTok.key_per_session());
+        assert!(!Platform::Twitch.key_per_session() && !Platform::Facebook.key_per_session());
+    }
+
+    #[test]
+    fn a_used_session_key_is_asked_again_next_time() {
+        let mut c = Config::default();
+        let ig = ready(&mut c, Platform::Instagram);
+        ready(&mut c, Platform::Twitch);
+        assert!(c.stale_session_keys().is_empty(), "una clave recién pegada vale");
+        c.mark_session_keys_used();
+        assert_eq!(c.stale_session_keys(), vec![ig], "sólo Instagram, no Twitch");
+        c.set_session_key(ig, " k2 ");
+        assert!(c.stale_session_keys().is_empty());
+        assert_eq!(c.destinations.iter().find(|d| d.id == ig).unwrap().key, "k2");
+    }
+
+    #[test]
+    fn disabled_destinations_are_not_asked() {
+        let mut c = Config::default();
+        let ig = ready(&mut c, Platform::Instagram);
+        c.mark_session_keys_used();
+        c.destinations.iter_mut().find(|d| d.id == ig).unwrap().enabled = false;
+        assert!(c.stale_session_keys().is_empty());
+    }
+
+    #[test]
+    fn the_used_mark_survives_a_restart_and_old_configs_load() {
+        let mut c = Config::default();
+        ready(&mut c, Platform::TikTok);
+        c.mark_session_keys_used();
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.stale_session_keys().len(), 1);
+        let old: Destination = serde_json::from_str(
+            r#"{"id":1,"platform":"Instagram","name":"Instagram","enabled":true,"server":"s","key":"k"}"#,
+        )
+        .unwrap();
+        assert!(!old.key_used);
+    }
+}
+
+#[cfg(test)]
+mod salvage_tests {
+    use super::*;
+
+    fn saved() -> serde_json::Value {
+        let mut config = Config::default();
+        config.scenes[0].name = "Juego".into();
+        let mut custom = Destination::new(Platform::Custom);
+        custom.name = "Mi servidor".into();
+        config.destinations.push(custom);
+        serde_json::to_value(&config).unwrap()
+    }
+
+    #[test]
+    fn one_unknown_value_keeps_the_rest() {
+        let mut json = saved();
+        // Un destino de una plataforma que esta versión no conoce.
+        json["destinations"][0]["platform"] = "Futura".into();
+        let bytes = serde_json::to_vec(&json).unwrap();
+        assert!(serde_json::from_slice::<Config>(&bytes).is_err());
+        let (config, lost) = salvage(&bytes).unwrap();
+        assert_eq!(config.scenes[0].name, "Juego");
+        assert!(config.destinations.iter().any(|d| d.name == "Mi servidor"));
+        assert_eq!(config.destinations.len(), Config::default().destinations.len(), "sólo falta el destino ilegible (vuelve el de serie)");
+        assert_eq!(lost, ["destinations"]);
+    }
+
+    #[test]
+    fn a_broken_section_falls_back_to_its_default() {
+        let mut json = saved();
+        json["video"] = "nada".into();
+        let (config, lost) = salvage(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(config.video, Config::default().video);
+        assert_eq!(config.scenes[0].name, "Juego");
+        assert_eq!(lost, ["video"]);
+    }
+
+    #[test]
+    fn garbage_cannot_be_salvaged() {
+        assert!(salvage(b"{ esto no es json").is_none());
+        assert!(salvage(b"[1, 2]").is_none());
+    }
+}
+
+#[cfg(test)]
+mod settings_input_tests {
+    use super::*;
+
+    #[test]
+    fn bitrates_outside_the_range_say_why() {
+        assert_eq!(parse_bitrate("6000", VIDEO_BITRATE_RANGE), Ok(6000));
+        assert_eq!(parse_bitrate(" 8000 ", VIDEO_BITRATE_RANGE), Ok(8000));
+        assert!(parse_bitrate("50", VIDEO_BITRATE_RANGE).unwrap_err().contains("200"));
+        assert!(parse_bitrate("999999", VIDEO_BITRATE_RANGE).is_err());
+        assert!(parse_bitrate("6k", VIDEO_BITRATE_RANGE).is_err());
+        assert!(parse_bitrate("", VIDEO_BITRATE_RANGE).is_err());
+        assert_eq!(parse_bitrate("150000", VIDEO_BITRATE_RANGE), Ok(150_000));
+        assert!(parse_bitrate("150000", VERTICAL_BITRATE_RANGE).is_err());
+    }
+
+    #[test]
+    fn record_folders_are_full_paths() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(record_dir_input("~/Vídeos").unwrap(), home.join("Vídeos").to_string_lossy());
+        assert!(record_dir_input("Vídeos").is_err(), "relativa");
+        assert!(record_dir_input("  ").is_err(), "vacía");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(record_dir_input(file.path().to_str().unwrap()).is_err(), "un archivo no es una carpeta");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(record_dir_input(dir.path().to_str().unwrap()).unwrap(), dir.path().to_string_lossy());
+    }
+}
+
+#[cfg(test)]
+mod light_mode_tests {
+    use super::VideoSettings;
+
+    #[test]
+    fn the_modest_mode_is_off_by_default_and_changes_nothing() {
+        let video = VideoSettings::default();
+        assert!(!video.light_mode);
+        assert_eq!(video.camera_height(), 1080);
+        assert_eq!(video.preview_size((1920, 1080)), (1920, 1080));
+        let no_eco = VideoSettings { eco_preview: false, ..video };
+        assert!(!no_eco.eco());
+    }
+
+    #[test]
+    fn the_modest_mode_lightens_the_preview_and_the_camera() {
+        let video = VideoSettings { light_mode: true, eco_preview: false, ..Default::default() };
+        assert!(video.eco(), "vista previa a 30 fps aunque el ahorro esté apagado");
+        assert_eq!(video.camera_height(), 720);
+        assert_eq!(video.preview_size((1920, 1080)), (960, 540));
+        assert_eq!(video.preview_size((540, 960)), (540, 960), "ya cabe");
+        assert_eq!(video.preview_size((1080, 1920)), (540, 960));
+        let small = VideoSettings { light_mode: true, width: 1280, height: 720, ..Default::default() };
+        assert_eq!(small.camera_height(), 720);
+        let vertical = VideoSettings { light_mode: true, width: 1080, height: 1920, ..Default::default() };
+        assert_eq!(vertical.camera_height(), 720, "el lado corto del lienzo");
+    }
+
+    #[test]
+    fn old_configs_load_without_the_modest_mode() {
+        let video: VideoSettings = serde_json::from_str(r#"{"width":1280,"height":720,"fps":60,"eco_preview":true}"#).unwrap();
+        assert!(!video.light_mode);
+    }
+}
+
+#[cfg(test)]
+mod zoom_fit_tests {
+    use super::UiSettings;
+
+    fn ui(zoom: f32) -> UiSettings {
+        UiSettings { zoom, ..UiSettings::default() }
+    }
+
+    #[test]
+    fn the_zoom_shrinks_only_when_the_window_is_too_small_for_it() {
+        assert_eq!(ui(1.5).zoom_for((1920., 1080.)), 1.5, "cabe: el elegido");
+        assert_eq!(ui(1.5).zoom_for((1040., 640.)), 1.0, "en la ventana mínima, el que cabe");
+        assert!((ui(1.5).zoom_for((1366., 768.)) - 1.2).abs() < 0.001, "{}", ui(1.5).zoom_for((1366., 768.)));
+        assert_eq!(ui(0.8).zoom_for((1040., 640.)), 0.8, "nunca lo agranda");
+        assert_eq!(ui(1.25).zoom_for((500., 300.)), UiSettings::ZOOM_RANGE.start().to_owned(), "ni baja del mínimo");
     }
 }

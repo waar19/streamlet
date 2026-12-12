@@ -120,6 +120,17 @@ impl KeyframeClock {
 
 /// Entre dos intentos de recrear el codificador.
 const REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+/// Tantas recreaciones en `REBUILD_WINDOW`: el codificador de la gráfica no
+/// aguanta y se pasa al del procesador (sólo H.264: HEVC no tiene).
+const REBUILDS_BEFORE_CPU: usize = 3;
+const REBUILD_WINDOW: Duration = Duration::from_secs(60);
+
+/// Anota una recreación en `now`; ¿toca dejar la gráfica?
+fn too_many_rebuilds(recent: &mut Vec<Instant>, now: Instant) -> bool {
+    recent.retain(|at| now.duration_since(*at) < REBUILD_WINDOW);
+    recent.push(now);
+    recent.len() >= REBUILDS_BEFORE_CPU
+}
 
 /// Lo que comparte la salida del codificador con `VideoEncoder`.
 struct Output {
@@ -140,6 +151,10 @@ pub struct VideoEncoder {
     bitrate_kbps: AtomicU32,
     failed: AtomicU64,
     last_rebuild: Mutex<Option<Instant>>,
+    /// Recreaciones recientes (ver `too_many_rebuilds`).
+    rebuilds: Mutex<Vec<Instant>>,
+    /// Frames perdidos por codificadores ya sustituidos.
+    dropped_before: AtomicU64,
 }
 
 impl VideoEncoder {
@@ -194,6 +209,8 @@ impl VideoEncoder {
             bitrate_kbps: AtomicU32::new(kbps),
             failed: AtomicU64::new(0),
             last_rebuild: Mutex::new(None),
+            rebuilds: Mutex::default(),
+            dropped_before: AtomicU64::new(0),
         })
     }
 
@@ -254,10 +271,24 @@ impl VideoEncoder {
             }
             *last = Some(Instant::now());
         }
-        let settings = self.settings.lock().clone();
+        // Antes que `settings`: `set_bitrate` los toma en este orden.
+        let hardware = self.encoder.lock().backend().is_hardware();
+        let settings = {
+            let mut settings = self.settings.lock();
+            if hardware
+                && settings.codec == Codec::H264
+                && settings.prefer_hardware
+                && too_many_rebuilds(&mut self.rebuilds.lock(), Instant::now())
+            {
+                log::warn!("El codificador de la gráfica falla una y otra vez: se pasa al del procesador (x264)");
+                settings.prefer_hardware = false;
+            }
+            settings.clone()
+        };
         match open(&settings, &self.out) {
             Ok(fresh) => {
-                *self.encoder.lock() = fresh;
+                let old = std::mem::replace(&mut *self.encoder.lock(), fresh);
+                self.dropped_before.fetch_add(old.frames_dropped(), Ordering::Relaxed);
                 self.keyframes.request(KeyframeNeed::Now);
                 log::info!("Codificador de vídeo recreado");
             }
@@ -267,6 +298,11 @@ impl VideoEncoder {
 
     pub fn frames_encoded(&self) -> u64 {
         self.out.encoded.load(Ordering::Relaxed)
+    }
+
+    /// Frames que el codificador no llegó a procesar a tiempo.
+    pub fn frames_dropped(&self) -> u64 {
+        self.dropped_before.load(Ordering::Relaxed) + self.encoder.lock().frames_dropped()
     }
 
     pub fn frames_failed(&self) -> u64 {
@@ -461,6 +497,23 @@ fn unescape(nal: &[u8]) -> Vec<u8> {
         out.push(b);
     }
     out
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+
+    #[test]
+    fn three_rebuilds_in_a_minute_leave_the_gpu() {
+        let start = Instant::now();
+        let mut recent = Vec::new();
+        assert!(!too_many_rebuilds(&mut recent, start));
+        assert!(!too_many_rebuilds(&mut recent, start + Duration::from_secs(10)));
+        assert!(too_many_rebuilds(&mut recent, start + Duration::from_secs(20)));
+        // Espaciadas, nunca.
+        let mut recent = Vec::new();
+        assert!((0..10).all(|i| !too_many_rebuilds(&mut recent, start + Duration::from_secs(i * 40))));
+    }
 }
 
 #[cfg(test)]

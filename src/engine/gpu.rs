@@ -203,19 +203,17 @@ fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding
             level: Level::Warn,
             title: trf!("Ninguna GPU codifica {} por hardware", "No GPU encodes {} in hardware", codec.label()),
             why: if notes.is_empty() {
-                if cfg!(windows) {
-                    trf!(
-                        "Ninguna tarjeta gráfica ofrece {} por hardware (NVENC, AMF, Quick Sync ni Media Foundation): se codificaría en la CPU.",
-                        "No graphics card offers {} in hardware (NVENC, AMF, Quick Sync or Media Foundation): it would be encoded on the CPU.",
-                        codec.label()
-                    )
+                let apis = if cfg!(windows) { "NVENC, AMF, Quick Sync / Media Foundation" } else { "NVENC / VA-API" };
+                let result = if codec == platform::hw::Codec::Hevc {
+                    tr("HEVC no se puede codificar en la CPU: elige H.264.", "HEVC can't be encoded on the CPU: choose H.264.")
                 } else {
-                    trf!(
-                        "Ni NVENC ni VA-API ofrecen {} en este equipo: se codificaría en la CPU.",
-                        "Neither NVENC nor VA-API offer {} on this computer: it would be encoded on the CPU.",
-                        codec.label()
-                    )
-                }
+                    tr("se codificaría en la CPU.", "it would be encoded on the CPU.")
+                };
+                trf!(
+                    "Ninguna tarjeta gráfica ofrece {} por hardware ({apis}): {result}",
+                    "No graphics card offers {} in hardware ({apis}): {result}",
+                    codec.label()
+                )
             } else {
                 notes.join(". ")
             },
@@ -252,7 +250,15 @@ fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding
         return;
     }
     let package = if backend == Backend::Nvenc { "gstreamer1.0-plugins-bad" } else { "gstreamer1.0-plugins-extra" };
-    let fallback = [Backend::Nvenc, Backend::VaApi].into_iter().find(|b| *b != backend && ve::installed(*b, ve_codec));
+    let fallback = ve::candidates(ve_codec, true)
+        .into_iter()
+        .filter(|b| b.is_hardware())
+        .find(|b| *b != backend && ve::installed(*b, ve_codec));
+    let on_cpu = if ve_codec == ve::Codec::Hevc {
+        tr("HEVC no funcionará", "HEVC won't work")
+    } else {
+        tr("se codificaría en la CPU", "it would be encoded on the CPU")
+    };
     out.push(Finding {
         level: Level::Warn,
         title: trf!(
@@ -270,17 +276,26 @@ fn linux_findings(gpu: &GpuStats, configured: EncoderKind, out: &mut Vec<Finding
                 other.label()
             ),
             None => trf!(
-                "{} puede codificar {} con {}, pero la app lo usa a través de GStreamer y falta su plugin: se codificaría en la CPU.",
-                "{} can encode {} with {}, but the app drives it through GStreamer and its plugin is missing: it would be encoded on the CPU.",
+                "{} puede codificar {} con {}, pero la app lo usa a través de GStreamer y falta su plugin: {on_cpu}.",
+                "{} can encode {} with {}, but the app drives it through GStreamer and its plugin is missing: {on_cpu}.",
                 gpu.name,
                 codec.label(),
                 backend.label()
             ),
         },
-        fix: trf!(
-            "Instálalo con «sudo apt install {package}» y vuelve a abrir la app.",
-            "Install it with “sudo apt install {package}” and reopen the app."
-        ),
+        fix: if cfg!(windows) {
+            // En Windows GStreamer va dentro de la app: falta en esta instalación.
+            tr(
+                "Vuelve a instalar la app con el instalador oficial y actualiza el driver de la tarjeta gráfica.",
+                "Reinstall the app with the official installer and update your graphics card's driver.",
+            )
+            .to_string()
+        } else {
+            trf!(
+                "Instálalo con «sudo apt install {package}» y vuelve a abrir la app.",
+                "Install it with “sudo apt install {package}” and reopen the app."
+            )
+        },
         action: None,
     });
 }

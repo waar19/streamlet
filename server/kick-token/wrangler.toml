@@ -1,0 +1,11 @@
+# Servidor de canje de Kick para Streamlet (ver README.md).
+name = "streamlet-kick-token"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# Sólo en su subdominio (Cloudflare crea el registro DNS al desplegar).
+workers_dev = false
+routes = [{ pattern = "streamlet-kick.brk718.com", custom_domain = true }]
+
+# Sin registros de peticiones: los cuerpos llevan códigos y tokens.
+[observability]
+enabled = false

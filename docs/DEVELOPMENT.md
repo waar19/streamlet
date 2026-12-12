@@ -89,23 +89,28 @@ The name, the identifier and the source repository the app is built with come fr
 - The binary needs no files next to it: icons, fonts and the emoji table are built in. The package adds the launcher and the AppStream data (`packaging/linux/<APP_ID>.desktop` and `.metainfo.xml`), the icon in the hicolor sizes and the license files. The icon is `packaging/linux/<APP_ID>.png` if it exists (Streamlet's comes from `scripts/make-linux-icon.py`), otherwise Midulive's `resources/AppIcon.icns`.
 - The main window's `app_id` (`APP_ID`) has to match the launcher's file name. That is how GNOME shows the icon in the dock and groups the window with its launcher. On X11 it is also the `WM_CLASS`.
 - `Depends` is the libraries `dpkg-shlibdeps` finds plus what is loaded at run time (the plugins in the table above, `libvulkan1`, `xdg-desktop-portal`). NVENC and VA-API are `Recommends`: x264 covers a machine without them.
-- The Twitch Client ID is built in from the environment or `.env.local`, as on macOS. Without it the package still works, but can't sign in to Twitch.
+- The Twitch Client ID is built in from the environment or `.env.local`, as on macOS. Without it the package still works: each user pastes the Client ID of their own Twitch app in Settings → Stream → Twitch.
 
 Next steps: zero-copy encoding from the GPU, browser sources and background removal.
 
 ## Platform credentials
 
-Twitch and YouTube sign-in need OAuth apps of your own. They are not in the code, so a fork can't present itself as this app. Put them in `.env.local` (ignored by git); `build.rs` embeds them at compile time:
+Twitch, YouTube and Kick sign-in need OAuth apps of your own, registered once by whoever publishes the build: with them built in, users only click **Connect**. They are not in the code, so a fork can't present itself as this app. Put them in `.env.local` (ignored by git); `build.rs` embeds them at compile time:
 
 ```sh
 MIDULIVE_TWITCH_CLIENT_ID=...
 MIDULIVE_YOUTUBE_CLIENT_ID=...
 MIDULIVE_YOUTUBE_CLIENT_SECRET=...
+MIDULIVE_KICK_CLIENT_ID=...
+MIDULIVE_KICK_TOKEN_URL=https://<your-worker>.workers.dev/token
 ```
 
 Environment variables with the same names work too, at build time or at run time. If you create `.env.local` after a build, `touch build.rs`.
 
+A build without them still signs in: Settings → Stream asks for the Twitch Client ID (an app of type “Public”, category “Broadcasting Suite”, redirect `http://localhost`) and for the YouTube OAuth client. A built-in value always wins over a pasted one.
+
 - **Twitch**: register an app at [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) with client type **Public** (`http://localhost` works as redirect URL). Sign-in uses the OAuth device code flow.
+- **Kick**: register an app at kick.com → Settings → Developer with redirect URL `http://localhost:51847/callback` and the scopes `user:read channel:read channel:write chat:write`. Kick needs the app's secret to sign in, so the secret never goes in the build: deploy the small token server in [`server/kick-token`](../server/kick-token/README.md) (a Cloudflare Worker that holds it) and set `MIDULIVE_KICK_TOKEN_URL` to it. Without both Kick values, users paste their own Kick app (ID and secret) in Settings → Stream.
 - **YouTube**: create an OAuth client of type **Desktop app** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable **YouTube Data API v3** and add your account as a test user. The secret of a desktop client is not confidential. It can also be set in **Settings → Stream**. The live chat is polled (5 quota units per request, 10,000 a day by default): every 4 s while busy, up to 12 s when quiet.
 
 ## Releases

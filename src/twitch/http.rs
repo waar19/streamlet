@@ -121,6 +121,26 @@ pub enum Body<'a> {
     Json(&'a serde_json::Value),
 }
 
+/// Primera línea y cabeceras de una petición, sin la línea en blanco final.
+/// Un `User-Agent` o un `Accept` en `headers` sustituye al de la app (Kick
+/// sólo responde a un navegador).
+pub fn request_head(method: &str, host: &str, path: &str, headers: &[(&str, &str)]) -> String {
+    let given = |wanted: &str| headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(wanted));
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !given("user-agent") {
+        head.push_str(&format!("User-Agent: {APP_NAME}/{}\r\n", env!("CARGO_PKG_VERSION")));
+    }
+    if !given("accept") {
+        head.push_str("Accept: application/json\r\n");
+    }
+    for (name, value) in headers {
+        let clean_name: String = name.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        let clean_val: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        head.push_str(&format!("{clean_name}: {clean_val}\r\n"));
+    }
+    head
+}
+
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
     let (content_type, payload) = match body {
         Body::None => (None, Vec::new()),
@@ -132,18 +152,11 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
     for _ in 0..=5 {
         let (host, port, path) = split_url(&current_url)?;
         let same_host = host.eq_ignore_ascii_case(&origin_host);
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {APP_NAME}/{}\r\nAccept: application/json\r\nConnection: close\r\n",
-            env!("CARGO_PKG_VERSION")
-        );
-        for (name, value) in headers {
-            if !same_host && name.eq_ignore_ascii_case("authorization") {
-                continue;
-            }
-            let clean_name: String = name.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-            let clean_val: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-            head.push_str(&format!("{clean_name}: {clean_val}\r\n"));
-        }
+        // La autorización no sigue a una redirección a otro servidor.
+        let kept: Vec<(&str, &str)> =
+            headers.iter().copied().filter(|(name, _)| same_host || !name.eq_ignore_ascii_case("authorization")).collect();
+        let mut head = request_head(method, host, path, &kept);
+        head.push_str("Connection: close\r\n");
         if let Some(content_type) = content_type {
             head.push_str(&format!("Content-Type: {content_type}\r\n"));
         }
@@ -386,5 +399,57 @@ mod network_tests {
         let png = download("https://static-cdn.jtvnw.net/badges/v1/5527c58c-fb7d-422d-b71b-f309dcb85cc1/2").unwrap();
         println!("badge: {} bytes", png.len());
         assert!(png.starts_with(b"\x89PNG"));
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    #[test]
+    fn custom_user_agent_replaces_the_apps() {
+        let head = request_head("GET", "kick.com", "/api/v2/channels/x", &[("User-Agent", "Mozilla/5.0 X")]);
+        assert_eq!(head.matches("User-Agent:").count(), 1);
+        assert!(head.contains("User-Agent: Mozilla/5.0 X\r\n"));
+    }
+
+    #[test]
+    fn default_user_agent_stays() {
+        let head = request_head("GET", "api.twitch.tv", "/helix/users", &[]);
+        assert!(head.contains(&format!("User-Agent: {APP_NAME}/")));
+        assert!(head.starts_with("GET /helix/users HTTP/1.1\r\nHost: api.twitch.tv\r\n"));
+    }
+
+    #[test]
+    fn custom_accept_replaces_the_default_and_headers_lose_line_breaks() {
+        let head = request_head("GET", "h", "/", &[("Accept", "text/html"), ("X-A", "b\r\nEvil: 1")]);
+        assert_eq!(head.matches("Accept:").count(), 1);
+        assert!(head.contains("Accept: text/html\r\n"));
+        assert!(head.contains("X-A: bEvil: 1\r\n"));
+    }
+}
+
+#[cfg(test)]
+mod kick_network_tests {
+    use super::*;
+
+    /// `cargo test -- --ignored kick_feed_is_reachable` (necesita red): el
+    /// primer paso del chat de Kick con este cliente.
+    #[test]
+    #[ignore]
+    fn kick_feed_is_reachable_with_the_apps_client() {
+        let ua = ("User-Agent", crate::kick::BROWSER_UA);
+        let origin = ("Origin", "https://kick.com");
+        let r = request("GET", "https://kick.com/api/v2/channels/xqc", &[ua], Body::None).unwrap();
+        assert_eq!(r.status, 200, "{}", r.error_message());
+        let id = r.json::<serde_json::Value>().unwrap()["id"].as_u64().unwrap();
+        let caps = serde_json::json!({"client": {"id": "00000000-0000-4000-8000-000000000001", "type": "web"},
+            "capabilities": {"accepted_providers": [{"provider": "centrifugo"}]}});
+        let url = format!("https://web.kick.com/api/v1/realtime/channels/{id}/chat/connection");
+        let r = request("POST", &url, &[ua, origin], Body::Json(&caps)).unwrap();
+        assert_eq!(r.status, 200, "{}", r.error_message());
+        let v: serde_json::Value = r.json().unwrap();
+        let wss = v["data"]["connections"][0]["credentials"]["url"].as_str().unwrap();
+        crate::ws::connect(wss, &[ua, origin], TIMEOUT).unwrap();
     }
 }

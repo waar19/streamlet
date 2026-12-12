@@ -181,6 +181,7 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
     let icon = match alert.event {
         TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
         TwitchAlertEvent::Gift => "🎁",
+        TwitchAlertEvent::Follow => "💜",
     };
     let title = text_block(&format!("{icon} {}", alert.title.trim()), &title_font, style.rgb);
     let dims = |block: &TextBlock| (block.extent.size.width.ceil(), block.extent.size.height.ceil());

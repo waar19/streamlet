@@ -8,11 +8,15 @@ mod history;
 mod main_view;
 mod measured;
 mod meters;
+mod session_keys;
 mod settings;
+mod strain;
+mod setup_wizard;
 mod chat;
 mod live_panel;
 #[cfg(not(target_os = "macos"))]
 mod linux_preview;
+mod kick;
 mod twitch;
 mod whats_new;
 mod youtube;
@@ -33,7 +37,7 @@ actions!(
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         BringToFront, BringForward, SendBackward, SendToBack, FitToCanvas,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel, ChatZoomIn, ChatZoomOut
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut, SaveClip, SaveShort, ToggleMic
     ]
 );
 
@@ -63,6 +67,8 @@ pub enum AppIcon {
     MessagesSquare,
     Send,
     LogIn,
+    SlidersVertical,
+    SlidersHorizontal,
     Wrench,
     BadgeCheck,
     MonitorUp,
@@ -102,6 +108,8 @@ impl AppIcon {
             AppIcon::MessagesSquare => "midulive/messages-square.svg",
             AppIcon::Send => "midulive/send.svg",
             AppIcon::LogIn => "midulive/log-in.svg",
+            AppIcon::SlidersVertical => "midulive/sliders-vertical.svg",
+            AppIcon::SlidersHorizontal => "midulive/sliders-horizontal.svg",
             AppIcon::Wrench => "midulive/wrench.svg",
             AppIcon::BadgeCheck => "midulive/badge-check.svg",
             AppIcon::MonitorUp => "midulive/monitor-up.svg",
@@ -132,7 +140,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "monitor", "window", "camera", "image", "type", "lock", "unlock", "volume", "volume-off", "mic-off",
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
-    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
+    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch", "sliders-vertical", "sliders-horizontal",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
@@ -291,6 +299,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(cmd!(","), OpenSettings, None),
         KeyBinding::new(cmd!("shift-s"), ToggleStream, None),
         KeyBinding::new(cmd!("shift-r"), ToggleRecord, None),
+        KeyBinding::new(cmd!("shift-m"), ToggleMic, None),
+        KeyBinding::new(cmd!("shift-c"), SaveClip, None),
+        // X, junto a la C: Ctrl+Mayús+V es «pegar sin formato» en muchas apps.
+        KeyBinding::new(cmd!("shift-x"), SaveShort, None),
         KeyBinding::new(cmd!("1"), Scene1, None),
         KeyBinding::new(cmd!("2"), Scene2, None),
         KeyBinding::new(cmd!("3"), Scene3, None),
@@ -347,6 +359,9 @@ pub fn set_menus(cx: &mut App) {
         Menu::new(tr("Emisión", "Stream")).items([
             MenuItem::action(tr("Iniciar / detener transmisión", "Start / Stop Streaming"), ToggleStream),
             MenuItem::action(tr("Iniciar / detener grabación", "Start / Stop Recording"), ToggleRecord),
+            MenuItem::action(tr("Guardar clip (último minuto)", "Save Clip (Last Minute)"), SaveClip),
+            MenuItem::action(tr("Guardar short (último minuto)", "Save Short (Last Minute)"), SaveShort),
+            MenuItem::action(tr("Silenciar / activar micrófono", "Mute / Unmute Microphone"), ToggleMic),
             MenuItem::separator(),
             MenuItem::action(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"), ToggleChatPanel),
         ]),
@@ -369,7 +384,7 @@ pub fn run() {
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1040.), px(640.))),
+                    window_min_size: Some(size(px(crate::config::UiSettings::MIN_WINDOW.0), px(crate::config::UiSettings::MIN_WINDOW.1))),
                     app_id: Some(crate::APP_ID.into()),
                     titlebar: Some(TitlebarOptions {
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
@@ -456,4 +471,13 @@ mod tests {
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("zzzzzz"), None);
     }
+}
+
+/// Aplica el zoom de la interfaz que cabe en la ventana tal como está (ver
+/// `UiSettings::zoom_for`).
+pub fn apply_zoom(ui: &crate::config::UiSettings, window: &mut Window, cx: &mut App) {
+    let view = window.viewport_size();
+    let current = window.ui_zoom();
+    let content = (f32::from(view.width) * current, f32::from(view.height) * current);
+    window.set_ui_zoom(ui.zoom_for(content), cx);
 }
