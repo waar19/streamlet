@@ -13,8 +13,8 @@ use std::sync::Arc;
 type Painted = Option<(usize, Arc<RenderImage>)>;
 
 thread_local! {
-    /// Por lienzo.
-    static IMAGES: RefCell<[Painted; 2]> = const { RefCell::new([None, None]) };
+    /// Por lienzo: vista previa (0 y 1) y, en modo estudio, programa (2 y 3).
+    static IMAGES: RefCell<[Painted; 4]> = const { RefCell::new([None, None, None, None]) };
 }
 
 /// Radio de las esquinas del lienzo en el preview.

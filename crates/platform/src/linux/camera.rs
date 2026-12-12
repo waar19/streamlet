@@ -296,7 +296,7 @@ impl CameraCapture {
             .property("n-threads", 0u32)
             .build()
             .map_err(|_| "falta el elemento videoconvert de GStreamer".to_string())?;
-        let sink = gst_util::frame_sink(gst_util::Output::Nv12, on_frame);
+        let sink = gst_util::frame_sink(gst_util::Output::Nv12, None, on_frame);
 
         let pipeline = gst::Pipeline::new();
         let mut chain: Vec<gst::Element> = vec![src, filter];

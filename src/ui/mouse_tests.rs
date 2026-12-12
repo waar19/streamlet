@@ -581,3 +581,70 @@ fn handles_of_a_huge_source_stay_inside_the_preview() {
     assert_eq!(handles_within((10., 20., 100., 50.), area)[3].0, (110., 70.), "uno que cabe no se mueve");
     assert_eq!(handles_within((10., 20., 100., 50.), None)[0].0, (10., 20.));
 }
+
+/// Un atajo cambiado en Ajustes responde con sus teclas nuevas y ya no con
+/// las de siempre; los demás siguen igual.
+#[gpui_kit::test]
+fn a_changed_shortcut_takes_effect_at_once(cx: &mut TestAppContext) {
+    use crate::shortcuts::ShortcutAction;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (config, _) = config_with_box();
+    cx.update(|cx| super::bind_keys(cx, &config.ui.shortcuts));
+    let (handle, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Shell::new(config, window, cx))
+            })
+        })
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let muted = main.read_with(&cx, |m, _| m.config.audio.mic_muted);
+    main.update(&mut cx, |m, cx| m.set_shortcut(ShortcutAction::ToggleMic, Some("alt-m"), cx)).unwrap();
+    cx.simulate_keystrokes("ctrl-shift-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, muted, "las teclas de antes ya no"));
+    cx.simulate_keystrokes("alt-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted, "las nuevas sí"));
+    main.update(&mut cx, |m, cx| m.set_shortcut(ShortcutAction::ToggleMic, None, cx)).unwrap();
+    cx.simulate_keystrokes("alt-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted, "sin atajo no hace nada"));
+    let taken = main.update(&mut cx, |m, cx| m.set_shortcut(ShortcutAction::SaveClip, Some("ctrl-z"), cx));
+    assert!(taken.is_err(), "deshacer es de la app");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Modo estudio: la vista previa a la izquierda (la que se edita) y el
+/// programa a la derecha, sin solaparse, dentro del escenario y con sitio
+/// encima para su rótulo. Sin modo estudio, todo es vista previa.
+#[test]
+fn studio_mode_puts_the_program_next_to_the_preview() {
+    use super::main_view::{CANVAS_LABEL, stage_layout};
+    use crate::config::Canvas;
+    use gpui_kit::{Bounds, point, px, size};
+    let stage = Bounds { origin: point(px(10.), px(20.)), size: size(px(1200.), px(500.)) };
+    let one = [(Canvas::Main, (1920, 1080))];
+    let (preview, program) = stage_layout(stage, &one, false);
+    assert_eq!((preview.len(), program.len()), (1, 0));
+    let (preview, program) = stage_layout(stage, &one, true);
+    assert_eq!((preview.len(), program.len()), (1, 1));
+    let (p, q) = (preview[0].1, program[0].1);
+    assert!(p.right() <= q.left(), "la vista previa queda a la izquierda: {p:?} {q:?}");
+    assert!(p.size.width > q.size.width, "y es la más grande");
+    for r in [p, q] {
+        assert!(r.left() >= stage.left() && r.right() <= stage.right() && r.bottom() <= stage.bottom(), "{r:?}");
+        assert!(r.top() >= stage.top() + px(CANVAS_LABEL), "sitio para el rótulo: {r:?}");
+    }
+    let two = [(Canvas::Main, (1920, 1080)), (Canvas::Vertical, (1080, 1920))];
+    let (preview, program) = stage_layout(stage, &two, true);
+    assert_eq!((preview.len(), program.len()), (2, 2));
+    let rightmost_preview = preview.iter().map(|(_, r)| r.right()).fold(px(0.), |a, b| a.max(b));
+    assert!(program.iter().all(|(_, r)| r.left() >= rightmost_preview));
+}

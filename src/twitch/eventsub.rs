@@ -93,6 +93,7 @@ const POLL: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(120);
 
 /// Cómo terminó una conexión.
+#[derive(Debug, PartialEq)]
 enum End {
     Stop,
     /// Pasar a esta URL sin volver a suscribirse.
@@ -132,6 +133,16 @@ fn run(client: &api::Client, user_id: &str, tx: &async_channel::Sender<EventSubS
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+}
+
+/// Cómo sigue tras anular Twitch la suscripción. Sólo `moderator_removed` es
+/// cosa de permisos; las caídas de entrega y lo desconocido se reintentan.
+fn revocation_end(reason: &str) -> Result<End> {
+    match reason {
+        "moderator_removed" => Ok(End::Forbidden),
+        "authorization_revoked" | "user_removed" | "version_removed" => Ok(End::Stop),
+        _ => Err(anyhow!("{}", trf!("Twitch anuló la suscripción ({reason})", "Twitch revoked the subscription ({reason})"))),
     }
 }
 
@@ -181,7 +192,7 @@ fn session(
             Ok(EventSubMessage::Reconnect { url }) if !url.is_empty() => return Ok(End::Reconnect(url)),
             Ok(EventSubMessage::Revocation(reason)) => {
                 log::warn!("EventSub: suscripción anulada ({reason})");
-                return Ok(if reason == "authorization_revoked" { End::Stop } else { End::Forbidden });
+                return revocation_end(&reason);
             }
             Ok(_) => {}
             Err(e) => log::debug!("EventSub: mensaje inesperado: {e:#}"),
@@ -191,6 +202,17 @@ fn session(
 
 #[cfg(test)]
 mod tests {
+    /// Sólo una anulación por permisos pide volver a conectar para seguidores.
+    #[test]
+    fn each_revocation_reason_ends_as_it_should() {
+        assert_eq!(revocation_end("moderator_removed").unwrap(), End::Forbidden);
+        assert_eq!(revocation_end("authorization_revoked").unwrap(), End::Stop);
+        assert_eq!(revocation_end("user_removed").unwrap(), End::Stop);
+        assert_eq!(revocation_end("version_removed").unwrap(), End::Stop);
+        assert!(revocation_end("notification_failures_exceeded").is_err(), "se reintenta");
+        assert!(revocation_end("algo_nuevo").is_err(), "lo desconocido se reintenta, sin culpar a los permisos");
+    }
+
     #[test]
     fn an_expired_session_ends_eventsub_instead_of_retrying() {
         let (status, stop) = after_error(api::NeedsLogin.into());

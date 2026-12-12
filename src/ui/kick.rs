@@ -18,6 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum KickStatus {
@@ -54,6 +55,8 @@ pub struct Kick {
     pub status: KickStatus,
     /// Ya se avisó en el chat de que no se puede leer (hasta que vuelva).
     error_shown: bool,
+    /// El canal escrito en Ajustes que espera a dejar de cambiar (`settled`).
+    pending: Option<(String, Instant)>,
 }
 
 impl Kick {
@@ -72,6 +75,7 @@ impl Kick {
             feed_session: 0,
             status: KickStatus::Off,
             error_shown: false,
+            pending: None,
         }
     }
 
@@ -149,6 +153,28 @@ impl Kick {
 
     /// Lee el chat de `wanted` (o deja de leer con `None`). Lo decide la
     /// ventana según los destinos activos.
+    /// Lo que pide `sync_chats` cada segundo. El canal de la cuenta y dejar de
+    /// leer se aplican ya; uno escrito a mano, cuando deja de cambiar.
+    /// `account` es el canal de la cuenta conectada (lo pasa `MainView`, que
+    /// está ocupado mientras llama).
+    pub fn want_reading(&mut self, wanted: Option<String>, account: Option<&str>, cx: &mut Context<Self>) {
+        if self.feed.as_ref().map(|(slug, _)| slug) == wanted.as_ref() {
+            self.pending = None;
+            return;
+        }
+        match wanted {
+            Some(slug) if account != Some(slug.as_str()) => {
+                if settled(&mut self.pending, &slug, Instant::now()) {
+                    self.set_reading(Some(slug), cx);
+                }
+            }
+            wanted => {
+                self.pending = None;
+                self.set_reading(wanted, cx);
+            }
+        }
+    }
+
     pub fn set_reading(&mut self, wanted: Option<String>, cx: &mut Context<Self>) {
         if self.feed.as_ref().map(|(slug, _)| slug) == wanted.as_ref() {
             return;
@@ -174,13 +200,15 @@ impl Kick {
         self.status = KickStatus::Connecting;
         let feed_session = self.feed_session;
         cx.spawn(async move |this, cx| {
-            while let Ok(status) = rx.recv().await {
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                batch.extend((1..combined::EVENT_BATCH).map_while(|_| rx.try_recv().ok()));
                 let alive = this
                     .update(cx, |this, cx| {
                         if this.feed_session != feed_session {
                             return false;
                         }
-                        this.on_feed(status, cx);
+                        this.on_feed_batch(batch, cx);
                         true
                     })
                     .unwrap_or(false);
@@ -191,6 +219,26 @@ impl Kick {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Lo que llegó junto: los mensajes seguidos entran en el chat de una vez
+    /// (como los de Twitch), sin cambiar el orden con borrados y estados.
+    pub fn on_feed_batch(&mut self, statuses: Vec<FeedStatus>, cx: &mut Context<Self>) {
+        let mut lines = Vec::new();
+        for status in statuses {
+            match status {
+                FeedStatus::Event(FeedEvent::Message(message)) => lines.push(Line::Message(to_message(message))),
+                other => {
+                    if !lines.is_empty() {
+                        self.chat.update(cx, |c, cx| c.push_batch(std::mem::take(&mut lines), cx));
+                    }
+                    self.on_feed(other, cx);
+                }
+            }
+        }
+        if !lines.is_empty() {
+            self.chat.update(cx, |c, cx| c.push_batch(lines, cx));
+        }
     }
 
     pub fn on_feed(&mut self, status: FeedStatus, cx: &mut Context<Self>) {
@@ -458,7 +506,7 @@ pub fn settings_block(kick: &Entity<Kick>, main: &Entity<MainView>, fields: Fiel
     let muted = cx.theme().muted_foreground;
     let act = |f: fn(&mut Kick, &mut Context<Kick>)| {
         let kick = kick.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| kick.update(cx, |k, cx| f(k, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| kick.update(cx, f)
     };
     let label = |text: &'static str| div().text_xs().text_color(muted).child(text);
     let waiting = matches!(k.login, Login::Waiting { .. } | Login::Finishing);
@@ -582,4 +630,42 @@ pub fn settings_block(kick: &Entity<Kick>, main: &Entity<MainView>, fields: Fiel
         )
         .map(progress)
         .into_any_element()
+}
+
+/// Cuánto tiene que quedarse quieto un canal escrito antes de leerlo.
+const SETTLE: Duration = Duration::from_millis(900);
+
+/// `wanted` lleva `SETTLE` sin cambiar (y se olvida); si no, se apunta.
+fn settled(pending: &mut Option<(String, Instant)>, wanted: &str, now: Instant) -> bool {
+    match pending {
+        Some((slug, since)) if slug == wanted => {
+            if now.saturating_duration_since(*since) >= SETTLE {
+                *pending = None;
+                return true;
+            }
+            false
+        }
+        _ => {
+            *pending = Some((wanted.to_string(), now));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Escribir «brako» no abre una conexión con «b», «br», «bra»…
+    #[core::prelude::v1::test]
+    fn a_typed_channel_is_read_once_it_stops_changing() {
+        let t0 = Instant::now();
+        let mut pending = None;
+        assert!(!settled(&mut pending, "b", t0), "la primera vez sólo se apunta");
+        assert!(!settled(&mut pending, "bra", t0 + Duration::from_millis(1000)), "cambió: vuelve a esperar");
+        assert!(!settled(&mut pending, "brako", t0 + Duration::from_millis(2000)));
+        assert!(!settled(&mut pending, "brako", t0 + Duration::from_millis(2500)), "aún no ha pasado SETTLE");
+        assert!(settled(&mut pending, "brako", t0 + Duration::from_millis(3000)), "un segundo quieto: se lee");
+        assert!(pending.is_none(), "y se olvida");
+    }
 }

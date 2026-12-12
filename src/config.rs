@@ -387,6 +387,33 @@ impl RecordQuality {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordFormat {
+    /// Se abre en cualquier reproductor, móvil o editor.
+    #[default]
+    Mp4,
+    /// Si la app se cierra de golpe o se va la luz, se conserva todo lo grabado.
+    Mkv,
+}
+
+impl RecordFormat {
+    pub const ALL: [RecordFormat; 2] = [RecordFormat::Mp4, RecordFormat::Mkv];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RecordFormat::Mp4 => tr("MP4 (se abre en todas partes)", "MP4 (opens everywhere)"),
+            RecordFormat::Mkv => tr("MKV (aguanta un corte de luz)", "MKV (survives a power cut)"),
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            RecordFormat::Mp4 => "mp4",
+            RecordFormat::Mkv => "mkv",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordCodec {
     /// HEVC (H.265) por hardware: mejor definición en texto y archivos más pequeños.
     #[default]
@@ -580,6 +607,8 @@ pub struct OutputSettings {
     pub record_tracks: bool,
     /// Grabar también cada directo: la grabación empieza y termina con la emisión.
     pub record_with_stream: bool,
+    /// MP4 (se abre en todas partes) o MKV (aguanta un corte de luz).
+    pub record_format: RecordFormat,
 }
 
 impl Default for OutputSettings {
@@ -605,6 +634,7 @@ impl Default for OutputSettings {
             dynamic_bitrate: true,
             record_tracks: false,
             record_with_stream: false,
+            record_format: RecordFormat::Mp4,
         }
     }
 }
@@ -1982,6 +2012,8 @@ pub struct UiSettings {
     pub seen_version: String,
     /// Mezclador en columnas (vúmetro y volumen en vertical, canales uno al lado del otro).
     pub mixer_vertical: bool,
+    /// Atajos de emitir, grabar, micrófono y clips (Ajustes → General).
+    pub shortcuts: crate::shortcuts::Shortcuts,
 }
 
 impl UiSettings {
@@ -2690,6 +2722,24 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), broken);
+    }
+
+    /// El asistente se abre sólo en una instalación nueva: sin archivo. Uno
+    /// guardado o uno roto (que se recupera) no cuentan como nueva.
+    #[test]
+    fn only_a_missing_config_file_is_a_fresh_install() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+        let path = Config::path();
+        assert!(Config::load().fresh, "sin archivo");
+        Config::default().save().unwrap();
+        assert!(!Config::load().fresh, "ya guardado");
+        std::fs::write(&path, b"{ roto").unwrap();
+        assert!(!Config::load().fresh, "roto: se recupera, no es nueva");
+        // Existe pero no se puede abrir (aquí, una carpeta): tampoco es nueva.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!Config::load().fresh, "no se pudo abrir, pero existe");
     }
 
     #[test]

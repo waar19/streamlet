@@ -50,6 +50,8 @@ jobs:
         shell: pwsh
         env:
           MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          MIDULIVE_KICK_CLIENT_ID: ${{ secrets.MIDULIVE_KICK_CLIENT_ID }}
+          MIDULIVE_KICK_TOKEN_URL: https://streamlet-kick.brk718.com/token
           REQUIRE_INSTALLER: "1"
         run: ./scripts/package-windows.ps1
 

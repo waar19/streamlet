@@ -241,6 +241,11 @@ struct CaptureEntry {
     video: Option<Arc<VideoControl>>,
     /// Sólo mientras alguna fuente visible de esta captura quita el fondo.
     segmenter: Option<Segmenter>,
+    /// La necesita la escena (o la saliente): si no, está en espera (directo).
+    in_scene: bool,
+    /// `in_scene` y alguien usa los frames: las pantallas en espera sólo dan
+    /// una imagen por segundo.
+    shown: Arc<AtomicBool>,
     _session: Arc<dyn Any + Send + Sync>,
 }
 
@@ -359,6 +364,9 @@ struct Inner {
     #[cfg(not(target_os = "macos"))]
     compositor_done: crossbeam_channel::Receiver<()>,
     scene: Mutex<Arc<Scene>>,
+    /// Modo estudio: la escena que se prepara en el preview mientras la salida
+    /// sigue con `scene`. `None` (o la misma escena): el preview es la salida.
+    staged: Mutex<Option<Arc<Scene>>>,
     scene_version: AtomicU64,
     video: Mutex<VideoSettings>,
     /// Tamaño del lienzo vertical (`None`: desactivado).
@@ -379,6 +387,9 @@ struct Inner {
     system_audio_retry: Mutex<Option<Instant>>,
     /// Último preview de cada lienzo.
     preview: Mutex<[Option<PixelBuffer>; 2]>,
+    /// Modo estudio: lo que sale en directo, mientras el preview enseña la
+    /// escena preparada. `None` fuera del modo estudio.
+    program_preview: Mutex<[Option<PixelBuffer>; 2]>,
     /// Tamaño en pantalla del preview de cada lienzo.
     preview_size: Mutex<[(u32, u32); 2]>,
     /// Mensaje del chat que muestran las fuentes «Chat individual».
@@ -444,9 +455,16 @@ pub struct Engine {
 /// ¿Se ve la fuente en algún lienzo activo?
 /// ¿Toca refrescar el preview en este tick? Con el modo ahorro, en directo,
 /// como mucho 30 veces por segundo (sin emitir, el lienzo ya va a 30).
+/// Fuentes que el compositor pinta él mismo (y guarda en imágenes).
+fn rasterized(kind: &SourceKind) -> bool {
+    matches!(kind, SourceKind::Image { .. } | SourceKind::Text { .. }
+        | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
+        | SourceKind::TwitchAlerts(_))
+}
+
 fn preview_due(live: bool, eco: bool, fps: u32, frame_index: u64) -> bool {
     let every = if live && eco { u64::from(fps.div_ceil(30).max(1)) } else { 1 };
-    frame_index % every == 0
+    frame_index.is_multiple_of(every)
 }
 
 #[cfg(test)]
@@ -515,8 +533,19 @@ impl Inner {
             if entry._session.downcast_ref::<Reopening>().is_none() {
                 return;
             }
-            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming);
+            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming, &entry.shown);
         });
+    }
+
+    /// Si alguien usa los frames (preview pintándose o en directo). Al cambiar,
+    /// las capturas a la vista se despiertan o pasan a una imagen por segundo.
+    fn set_consuming(&self, consuming: bool) {
+        if self.consuming.swap(consuming, Ordering::Relaxed) == consuming {
+            return;
+        }
+        for entry in self.captures.lock().values() {
+            entry.shown.store(consuming && entry.in_scene, Ordering::Relaxed);
+        }
     }
 
     /// Arranca las capturas que necesitan la escena (y la saliente, durante una
@@ -524,15 +553,18 @@ impl Inner {
     fn sync_captures(&self) {
         let scene = self.scene.lock().clone();
         let from = self.active_transition.lock().as_ref().map(|t| t.from.clone());
+        let staged = self.staged.lock().clone();
         let video = self.video.lock().clone();
         let vertical = self.vertical.lock().is_some();
         let sources: Vec<&Source> = scene
             .sources
             .iter()
             .chain(from.iter().flat_map(|s| s.sources.iter()))
+            .chain(staged.iter().flat_map(|s| s.sources.iter()))
             .filter(|s| shown(s, vertical))
             .collect();
         let mut needed: Vec<CaptureKey> = sources.iter().filter_map(|s| CaptureKey::for_source(&s.kind)).collect();
+        let in_scene = needed.clone();
         if self.stream_started.lock().is_some() || self.record_started.lock().is_some() {
             for key in self.standby.lock().iter() {
                 if !needed.contains(key) {
@@ -566,8 +598,14 @@ impl Inner {
                 self.mixer.add_input(&control.audio);
                 control
             });
-            let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming);
-            captures.insert(key, CaptureEntry { slot, video: control, segmenter: None, _session: session });
+            let shown = Arc::new(AtomicBool::new(false));
+            let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming, &shown);
+            captures.insert(key, CaptureEntry { slot, video: control, segmenter: None, in_scene: false, shown, _session: session });
+        }
+        let consuming = self.consuming.load(Ordering::Relaxed);
+        for (key, entry) in captures.iter_mut() {
+            entry.in_scene = in_scene.contains(key);
+            entry.shown.store(consuming && entry.in_scene, Ordering::Relaxed);
         }
         for (key, entry) in captures.iter_mut() {
             let wanted = segmented.get(key).copied();
@@ -628,6 +666,7 @@ impl Engine {
             #[cfg(not(target_os = "macos"))]
             compositor_done,
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
+            staged: Mutex::new(None),
             scene_version: AtomicU64::new(1),
             video: Mutex::new(config.video.clone()),
             vertical: Mutex::new(vertical),
@@ -641,6 +680,7 @@ impl Engine {
             audio_sessions: Mutex::new(AudioSessions::default()),
             system_audio_retry: Mutex::new(None),
             preview: Mutex::new([None, None]),
+            program_preview: Mutex::new([None, None]),
             preview_size: Mutex::new([(960, 540), (540, 960)]),
             chat_highlight: Mutex::new(None),
             twitch_alert: Mutex::new(None),
@@ -758,6 +798,26 @@ impl Engine {
         self.inner.sync_captures();
     }
 
+    /// La escena que sale en directo (el programa).
+    pub fn program_scene(&self) -> u64 {
+        self.inner.scene.lock().id
+    }
+
+    /// Modo estudio: la escena que se ve en el preview (y se edita) sin salir
+    /// en directo; `None` vuelve a enseñar la salida. Se pasa al programa con
+    /// `set_scene`.
+    pub fn set_preview_scene(&self, scene: Option<&Scene>) {
+        {
+            let mut staged = self.inner.staged.lock();
+            if scene.is_none() && staged.is_none() {
+                return;
+            }
+            *staged = scene.map(|s| Arc::new(s.clone()));
+        }
+        self.inner.scene_version.fetch_add(1, Ordering::Release);
+        self.inner.sync_captures();
+    }
+
     /// Todas las escenas. En directo, sus pantallas, ventanas y cámaras siguen
     /// abiertas (ver `standby_captures`); se aplica en el siguiente `set_scene`.
     pub fn set_scenes(&self, scenes: &[Scene]) {
@@ -768,6 +828,13 @@ impl Engine {
     /// Un arrastre sólo cambia la geometría. Los lectores conservan su escena
     /// y varios movimientos entre dos fotogramas pueden editar la misma copia.
     pub fn set_source_geometry(&self, id: u64, canvas: Canvas, rect: crate::config::Rect, crop: crate::config::Crop) {
+        // En modo estudio se edita la escena preparada.
+        if let Some(staged) = self.inner.staged.lock().as_mut() {
+            if let Some(source) = Arc::make_mut(staged).sources.iter_mut().find(|s| s.id == id) {
+                source.set_geometry(canvas, rect, crop);
+            }
+            return;
+        }
         let mut scene = self.inner.scene.lock();
         if let Some(source) = Arc::make_mut(&mut scene).sources.iter_mut().find(|s| s.id == id) {
             source.set_geometry(canvas, rect, crop);
@@ -1005,6 +1072,12 @@ impl Engine {
 
     pub fn preview_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
         self.inner.preview.lock()[ix(canvas)].clone()
+    }
+
+    /// Modo estudio: lo que sale en directo en `canvas` (el preview enseña la
+    /// escena preparada). `None` fuera del modo estudio.
+    pub fn program_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
+        self.inner.program_preview.lock()[ix(canvas)].clone()
     }
 
     pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
@@ -1673,6 +1746,7 @@ impl Engine {
         let (names, _) = self.record_tracks(config);
         let result = Recorder::start(
             &config.output.record_dir, info, headers, requester.clone(), &self.inner.output_workers, &names,
+            config.output.record_format,
         );
         match result {
             Ok(recorder) => {
@@ -2308,14 +2382,20 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = platform::autoreleasepool(|| MetalResources::prepare()) {
+        if let Some(metal) = platform::autoreleasepool(MetalResources::prepare) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;
         drop(inner);
         std::thread::sleep(Duration::from_millis(500));
     };
-    let mut comps = [Compositor::new(metal.clone()), Compositor::new(metal)];
+    let mut comps = [Compositor::new(metal.clone()), Compositor::new(metal.clone())];
+    // Modo estudio, por lienzo: el preview de la escena preparada (con su
+    // propio compositor, que se crea al usarlo) y la última imagen del programa.
+    let mut studio: [Option<Compositor>; 2] = [None, None];
+    let mut studio_scene: [Option<RenderScene>; 2] = [None, None];
+    let mut studio_dirty = [false; 2];
+    let mut was_studio = [false; 2];
     let [main_comp, vertical_comp] = &mut comps;
     vertical_comp.share_images(main_comp);
     if let Some(inner) = weak.upgrade() {
@@ -2382,7 +2462,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             last_poke_ns = now_ns;
             let _ = inner.preview_tx.try_send(());
         }
-        inner.consuming.store(any_live || preview_enabled, Ordering::Relaxed);
+        inner.set_consuming(any_live || preview_enabled);
 
         if !any_live && !preview_enabled {
             // Nada que renderizar: ventana oculta y sin emisión.
@@ -2459,6 +2539,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             preview_target[ix(Canvas::Main)] = true;
         }
         let preview_target = preview_target.map(|wanted| wanted && preview_enabled);
+        // Modo estudio: cada preview enseña la escena preparada y el del
+        // programa va aparte (si es la misma escena, no hay modo estudio).
+        let staged = inner.staged.lock().clone().filter(|s| s.id != scene.id);
+        let in_studio = preview_target.map(|shown| shown && staged.is_some());
         let is_live = live.each_ref().map(Option::is_some);
         let settings_changed = version != last_version;
         last_version = version;
@@ -2467,9 +2551,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let mut keep = HashMap::new();
             let sources = scene.sources.iter().chain(transition.iter().flat_map(|(from, _, _)| from.sources.iter()));
             for source in sources {
-                let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
-                    | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
-                    | SourceKind::TwitchAlerts(_));
+                let rasterized = rasterized(&source.kind);
                 let visible = ((is_live[0] || preview_target[0]) && source.visible)
                     || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
                 *keep.entry(source.id).or_default() |= rasterized && visible;
@@ -2673,7 +2755,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     time_stage(profile, &mut submit, || {
                         for (encoder, divisor, for_twitch) in encoders {
                             let divisor = (*divisor).max(1) as u64;
-                            if frame_index % divisor == 0 {
+                            if frame_index.is_multiple_of(divisor) {
                                 let frame = if *for_twitch { twitch } else { out };
                                 encoder.encode_at(frame, pts, 1000 * divisor / fps as u64, tick);
                             }
@@ -2688,6 +2770,82 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 comp.finish_transition();
             }
         }
+        // Modo estudio: lo que pintó el programa va a su sitio y el preview
+        // enseña la escena preparada.
+        let mut new_program: [Option<PixelBuffer>; 2] = [None, None];
+        for canvas in Canvas::ALL {
+            let i = ix(canvas);
+            let Some(staged) = staged.as_ref().filter(|_| in_studio[i]) else {
+                if was_studio[i] {
+                    // Al salir, el preview vuelve a ser el programa (aunque no
+                    // cambie y no se vuelva a pintar) y se suelta lo demás.
+                    let program = inner.program_preview.lock()[i].take();
+                    new_preview[i] = new_preview[i].take().or(program);
+                    studio[i] = None;
+                    studio_scene[i] = None;
+                }
+                continue;
+            };
+            let entered = !was_studio[i];
+            new_program[i] = new_preview[i].take();
+            if entered && new_program[i].is_none() {
+                // El programa puede no volver a pintarse: su último preview.
+                new_program[i] = inner.preview.lock()[i].clone();
+            }
+            let size = match (canvas, &live[i]) {
+                (_, Some((_, size))) => *size,
+                (Canvas::Main, None) => (video.width, video.height),
+                (Canvas::Vertical, None) => match vertical {
+                    Some(size) => size,
+                    None => continue,
+                },
+            };
+            let comp = studio[i].get_or_insert_with(|| Compositor::new(metal.clone()));
+            comp.set_clock(tick);
+            comp.set_canvas(size.0, size.1);
+            if entered || settings_changed {
+                let keep = staged
+                    .sources
+                    .iter()
+                    .map(|source| (source.id, rasterized(&source.kind) && source.layout(canvas).visible))
+                    .collect::<HashMap<_, _>>();
+                comp.retain_sources(&keep, inner.chat_highlight.lock().clone());
+                comp.set_twitch_alert(inner.twitch_alert.lock().clone());
+            }
+            let refresh = slots_changed
+                || studio_scene[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, staged));
+            if refresh {
+                studio_scene[i] = Some(RenderScene::resolve(staged, canvas, size, &last_slots));
+            }
+            let shown = studio_scene[i].as_mut().unwrap();
+            let wall_ms = crate::config::now_ms();
+            let feeds = comp.update_feeds(&chat_messages, any_live);
+            studio_dirty[i] |= shown.changed(wall_ms) || refresh || settings_changed || entered
+                || comp.waiting_for_images() || comp.has_fresh_images() || comp.animating()
+                || comp.needs_chat_settle() || feeds;
+            let resized = preview_size[i] != last_preview_size[i];
+            if (studio_dirty[i] && preview_due(any_live, video.eco(), fps, frame_index)) || resized {
+                studio_dirty[i] = false;
+                let (w, h) = preview_size[i];
+                new_preview[i] = platform::autoreleasepool(|| {
+                    let (pending, _) = submit_scene(comp, shown, None, wall_ms, Target::Preview(w, h), None)?;
+                    comp.complete_render(pending).map(|(frame, _)| frame)
+                });
+            }
+        }
+        // También hay que avisar a la interfaz si sólo cambió lo del programa.
+        let program_updated = new_program.iter().any(Option::is_some) || in_studio != was_studio;
+        {
+            let mut program = inner.program_preview.lock();
+            for i in 0..2 {
+                if !in_studio[i] {
+                    program[i] = None;
+                } else if let Some(frame) = new_program[i].take() {
+                    program[i] = Some(frame);
+                }
+            }
+        }
+        was_studio = in_studio;
         let preview_removed = [0, 1].map(|i| was_preview[i] && !preview_target[i]);
         last_preview_size = preview_size;
         was_preview = preview_target;
@@ -2696,16 +2854,21 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             outgoing = [None, None];
         }
         *inner.chat_rects.lock() = comps.each_ref().map(|comp| comp.chat_rect);
-        let sizes_changed = comps.each_mut().map(Compositor::take_sizes_changed);
-        if sizes_changed.contains(&true) {
+        let mut sizes_changed = comps.each_mut().map(Compositor::take_sizes_changed).contains(&true);
+        sizes_changed |= studio.iter_mut().flatten().any(Compositor::take_sizes_changed);
+        if sizes_changed {
             let mut merged: HashMap<u64, (f32, f32)> = HashMap::new();
-            for comp in comps.iter().rev() {
+            // Las del programa mandan sobre las de la escena preparada.
+            for comp in studio.iter().flatten().chain(comps.iter().rev()) {
                 merged.extend(comp.native_sizes.iter().map(|(k, v)| (*k, *v)));
             }
             let mut sizes = inner.native_sizes.lock();
             if *sizes != merged {
                 *sizes = merged;
             }
+        }
+        if program_updated && !preview_removed.contains(&true) && new_preview.iter().all(Option::is_none) {
+            let _ = inner.preview_tx.try_send(());
         }
         if preview_removed.contains(&true) || new_preview.iter().any(Option::is_some) {
             let mut stored = inner.preview.lock();
@@ -3165,6 +3328,93 @@ fn live_keeps_captures_of_other_scenes_open() {
     engine.shutdown();
 }
 
+/// En directo, la pantalla de otra escena sigue abierta pero no se ve: su
+/// captura da una imagen por segundo hasta que su escena pasa a verse.
+#[cfg(test)]
+#[test]
+fn captures_of_other_scenes_idle_until_shown() {
+    let mut cfg = Config::default();
+    cfg.audio.mic_enabled = false;
+    cfg.audio.system_enabled = false;
+    let window = |id| Source::new("Ventana", SourceKind::Window { window_id: id, title: String::new() }, (1920, 1080));
+    let mut other = Scene::new("Otra");
+    other.sources = vec![window(2)];
+    cfg.scenes[0].sources.push(window(1));
+    cfg.scenes.push(other);
+    let (engine, _preview) = Engine::new(&cfg);
+    let shown = |id| engine.inner.captures.lock().get(&CaptureKey::Window(id)).map(|e| e.shown.load(Ordering::Relaxed));
+    *engine.inner.stream_started.lock() = Some(Instant::now());
+    engine.set_scenes(&cfg.scenes);
+    engine.set_scene(&cfg.scenes[0]);
+    assert_eq!((shown(1), shown(2)), (Some(true), Some(false)), "la de la otra escena, en espera");
+    engine.set_scene(&cfg.scenes[1]);
+    while engine.in_transition() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engine.inner.sync_captures();
+    assert_eq!((shown(1), shown(2)), (Some(false), Some(true)), "al cambiar, se cruzan");
+    // Sin nadie mirando (ventana oculta y sin emitir) tampoco se copian.
+    engine.inner.set_consuming(false);
+    assert_eq!(shown(2), Some(false));
+    engine.inner.set_consuming(true);
+    assert_eq!(shown(2), Some(true));
+    engine.shutdown();
+}
+
+/// Modo estudio: con una escena preparada, el preview la enseña mientras la
+/// salida sigue con la del programa; sin ella, el preview vuelve al programa.
+#[cfg(test)]
+#[test]
+fn the_studio_preview_shows_the_staged_scene() {
+    let mut cfg = Config::default();
+    cfg.audio.mic_enabled = false;
+    cfg.audio.system_enabled = false;
+    cfg.video.width = 640;
+    cfg.video.height = 360;
+    let color = |rgb| Source::new("Color", SourceKind::Color { rgb }, (640, 360));
+    cfg.scenes[0].sources = vec![color(0xFF0000)];
+    let mut staged = Scene::new("Preparada");
+    staged.sources = vec![color(0x0000FF)];
+    let (engine, _preview) = Engine::new(&cfg);
+    engine.set_preview_size(Canvas::Main, 320, 180);
+    engine.set_scene(&cfg.scenes[0]);
+    // El color del centro de la imagen que da `frame` (RGB), cuando llegue a ser `want`.
+    let wait_for = |what: &str, frame: &dyn Fn() -> Option<PixelBuffer>, want: [u8; 3]| {
+        let mut seen = None;
+        for _ in 0..150 {
+            engine.preview_seen();
+            std::thread::sleep(Duration::from_millis(20));
+            let Some(frame) = frame() else { continue };
+            assert!(!frame.is_planar(), "preview en BGRA");
+            let lock = frame.lock_read().unwrap();
+            let plane = lock.plane(0).unwrap();
+            let (x, y) = (frame.width() / 2, frame.height() / 2);
+            let px = &plane.row(y, frame.width() * 4)[x * 4..x * 4 + 4];
+            seen = Some([px[2], px[1], px[0]]);
+            if seen.is_some_and(|c| c.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 40)) {
+                return;
+            }
+        }
+        panic!("{what} no llegó a {want:?}: {seen:?}");
+    };
+    let preview = || engine.preview_frame(Canvas::Main);
+    let program = || engine.program_frame(Canvas::Main);
+    wait_for("el preview", &preview, [255, 0, 0]);
+    assert!(program().is_none(), "sin modo estudio no hay imagen aparte del programa");
+    engine.set_preview_scene(Some(&staged));
+    wait_for("el preview", &preview, [0, 0, 255]);
+    wait_for("el programa", &program, [255, 0, 0]);
+    assert_eq!(engine.inner.scene.lock().id, cfg.scenes[0].id, "el programa no cambia");
+    engine.set_preview_scene(None);
+    wait_for("el preview", &preview, [255, 0, 0]);
+    for _ in 0..50 {
+        engine.preview_seen();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(program().is_none(), "al salir se suelta");
+    engine.shutdown();
+}
+
 /// Pistas de un MP4 terminado, en orden: (tipo de `hdlr`, su nombre, duración del `tkhd` en ms).
 #[cfg(test)]
 fn mp4_tracks(path: &std::path::Path) -> Vec<(String, String, u32)> {
@@ -3207,6 +3457,46 @@ fn record_only_audio_matches_video_length() {
     let (video, audio) = (tracks[0].2, tracks[1].2);
     assert!(video >= 1500, "{video} ms de vídeo");
     assert!(video.abs_diff(audio) <= 100, "vídeo {video} ms, audio {audio} ms");
+}
+
+/// Una grabación MKV de verdad (codificador real) que `ffprobe` lee entera:
+/// vídeo y audio con su duración. Sin `ffprobe` en el equipo, sólo se comprueba
+/// que el archivo existe con su cabecera de Matroska.
+#[cfg(test)]
+#[test]
+fn an_mkv_recording_opens_in_ffprobe() {
+    let files = tempfile::tempdir().unwrap();
+    let mut cfg = record_test_config(&files);
+    cfg.output.record_format = crate::config::RecordFormat::Mkv;
+    let (engine, _preview) = Engine::new(&cfg);
+    let path = engine.start_record(&cfg).unwrap();
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("mkv"));
+    std::thread::sleep(Duration::from_secs(2));
+    engine.stop_record();
+    engine.wait_for_outputs();
+    engine.shutdown();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes[..4], [0x1A, 0x45, 0xDF, 0xA3], "cabecera EBML");
+    let Ok(out) = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name:format=duration", "-of", "default=nw=1"])
+        .arg(&path)
+        .output()
+    else {
+        eprintln!("sin ffprobe: no se comprueba más");
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && errors.trim().is_empty(), "{errors}");
+    assert!(text.contains("codec_type=video") && text.contains("codec_type=audio"), "{text}");
+    assert!(text.contains("codec_name=aac"), "{text}");
+    let duration: f64 = text.lines().find_map(|l| l.strip_prefix("duration=")).and_then(|d| d.parse().ok()).expect("duración");
+    assert!(duration >= 1.5, "{duration} s");
+    // Y se decodifica entero sin un solo error.
+    if let Ok(decoded) = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(["-f", "null", "-"]).output() {
+        let errors = String::from_utf8_lossy(&decoded.stderr);
+        assert!(decoded.status.success() && errors.trim().is_empty(), "{errors}");
+    }
 }
 
 #[cfg(test)]

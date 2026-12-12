@@ -1103,7 +1103,7 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
     let muted = theme.muted_foreground;
     let act = |f: fn(&mut Twitch, &mut Context<Twitch>)| {
         let twitch = twitch.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| twitch.update(cx, |t, cx| f(t, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| twitch.update(cx, f)
     };
     if twitch::client_id(&main.read(cx).config.twitch_client_id).is_none() {
         return div()

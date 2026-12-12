@@ -1,8 +1,9 @@
-# Pendientes de Streamlet 0.5.0
+# Pendientes de Streamlet 0.6.0
 
 Lo que falta para dar el producto por terminado, en orden de prioridad.
-Estado al 12 de diciembre de 2026. **Nada de 0.5.0 está en commit todavía**
-(rama `linux-port-phase0`, último commit b84c934).
+Estado al 12 de diciembre de 2026. 0.5.0 está publicada (commit abb3f42,
+release `streamlet-v0.5.0`). **Lo de 0.6.0 no está en commit todavía**
+(rama `linux-port-phase0`).
 
 ## 1. Cuentas sin crear apps (lo hace quien publica Streamlet)
 
@@ -95,8 +96,8 @@ La app ya emite a los cuatro por RTMP; falta la clave de cada cuenta y
 - Coste por repintado medido en Linux (release): frame del preview 0,28 ms,
   vúmetros 0,26 ms, tick de 1 s en directo 1,2 ms, repintado completo
   2,2 ms (≈1 vez por segundo). Sin cuellos de botella en la interfaz.
-- Windows: compila sin avisos; clippy da 65 avisos de estilo (ninguno de
-  corrección). **Nunca se ha ejecutado en un Windows real**: falta probarlo
+- Windows: compila sin avisos; clippy da 61 avisos de estilo (ninguno de
+  corrección; casi todos en pruebas de interfaz y tipos largos). **Nunca se ha ejecutado en un Windows real**: falta probarlo
   en un equipo con Windows (captura, audio por aplicación, codificador).
 - Linux: falta medir el motor con captura de pantalla real (el selftest
   pide permiso al portal), en una sesión preparada para ello.
@@ -128,7 +129,9 @@ La app ya emite a los cuatro por RTMP; falta la clave de cada cuenta y
     GetSystemPowerStatus); sólo está compilada en cruzado.
 - La cámara se elige por la altura del lienzo y se decodifica MJPEG en la
   CPU; el compositor espera a la GPU (`poll(Wait)`) en cada frame.
-- La captura de pantalla no se pausa cuando su fuente no se ve.
+- ~~La captura de pantalla no se pausa cuando su fuente no se ve~~: hecho
+  (1 imagen por segundo mientras su escena no sale). Falta medirlo con una
+  captura real (pide permiso al portal).
 - Windows: no se limita el búfer de envío (se ajusta solo al retardo);
   probar en un Windows real con un juego abierto.
 
@@ -162,40 +165,54 @@ GPU); audio del sistema que se reabre; tope de memoria de la grabación;
 textos de Windows; validación de bitrate y carpeta; errores de YouTube
 visibles; atajo del micrófono y retraso del micrófono.
 
+### Ronda 0.6.0 (hecho, sin probar a mano en la app instalada)
+- Grabación en MKV (Ajustes → Grabación → Formato), comprobada con
+  `ffprobe` y decodificando con `ffmpeg` sin errores. Los clips siguen en MP4.
+- Atajos editables (Ajustes → General → Atajos de teclado) y atajos con la
+  app en segundo plano: portal GlobalShortcuts en Linux, `RegisterHotKey` en
+  Windows. **Sin probar en un escritorio real**: el portal abre un diálogo
+  la primera vez (GNOME 48+ o KDE; en otros escritorios dirá que no lo
+  ofrece). En macOS no hay atajos globales todavía.
+- Modo estudio: botón de dos columnas en el panel de escenas, «Pasar a
+  directo» (atajo Ctrl+Mayús+T) y marca «PROGRAMA». La vista previa (que se
+  edita) a la izquierda y el programa, más pequeño, a la derecha, con su
+  rótulo; en los dos lienzos. No se ha mirado en la app instalada.
+- Rendimiento medido (Linux, release de pruebas): componer 1080p con un
+  vídeo y 7 fuentes, 2,4 ms de mediana (4,6 ms máx.) de 33 ms; decodificar
+  MJPEG 1080p de la cámara, ~2 ms por imagen. No compensa solapar la GPU
+  con la siguiente imagen ni tocar la cámara. En Windows no se fija el
+  búfer de envío: se ajusta solo al retardo y fijarlo limitaría la subida.
+- Chat de YouTube: `liveChatMessages.streamList` cuesta lo mismo (5
+  unidades) y el servidor corta cada ~10 s, así que no ahorra cuota frente
+  al sondeo adaptativo actual (4–12 s). Se queda el sondeo.
+- Con Ajustes abierto, los atajos de la ventana principal no responden (ya
+  era así).
+
 ### Pendientes de la ronda de ajustes
-- Atajos globales (con la ventana sin foco) y atajos editables.
-- Modo estudio (vista previa y programa) y más formatos de grabación (MKV).
 - El asistente sólo activa el bitrate dinámico, nunca lo apaga (a
   propósito: es la red de seguridad).
 
 ### Asistente de configuración
-- El ping sólo prueba la primera dirección del servidor (con IPv6 roto
-  puede decir que no hay conexión).
-- El tiempo de subida incluye el saludo TLS (unos pocos % de menos en
-  conexiones rápidas).
-- La cifra de subida en vivo puede salir alta en los primeros segundos.
-- La bajada ignora `Content-Length` (depende de `Connection: close`).
-- Falta una prueba de que `Config::load` marca la instalación nueva sólo
-  cuando no existe el archivo.
+- Arreglados en 0.6.0: el ping prueba cada dirección (IPv6 roto → IPv4),
+  la subida no cuenta el saludo TLS y limita lo pendiente de enviar, la
+  bajada respeta `Content-Length`, y hay prueba de `Config::load` con
+  instalación nueva. No se ha repetido una prueba real de red.
+- La cifra de subida en vivo descuenta lo que sigue en la cola del
+  sistema (`TIOCOUTQ`; en Windows no se descuenta).
 - Los límites de Cloudflare para la prueba (40 MB de subida, protección
   anti-bots) sólo se probaron con 1–2 MB.
 
 ### Kick y seguidores de Twitch
-- Las revocaciones que no son de permisos muestran el aviso de «vuelve a
-  conectar para seguidores».
-- El canal de Kick en Ajustes no se refresca tras conectar/desconectar en
-  la misma ventana.
-- Al escribir el canal de Kick se leen nombres a medias (sin espera).
+- Arreglados en 0.6.0: revocaciones según su motivo, canal de Kick que se
+  refresca, espera al escribir el canal, errores de suscripción de Kick,
+  mensajes de Kick agrupados, comentario de `youtube/api.rs`, /comando con
+  un solo error y aviso de la categoría vacía en Kick.
 - El resultado de Twitch en la línea de informe sale del estado en vivo; un
   error posterior al recargar puede cambiarlo.
-- Errores de suscripción de Kick ignorados (dice «Conectado» sin mensajes).
-- Los mensajes de Kick no se agrupan como los de Twitch.
-- Un comentario de `youtube/api.rs` quedó sobre `update_title`.
-- Un /comando sin destino muestra dos líneas de error.
-- Una categoría vacía borra la de Twitch pero deja la de Kick.
-- La búsqueda de categorías de Kick sin Twitch usa la API v1, que Kick
-  podría retirar.
+- La búsqueda de categorías de Kick sin Twitch usa la API v1 (obsoleta,
+  sin fecha de retirada); si falla, prueba el nombre exacto en la v2
+  (`/public/v2/categories?name=`). No probado contra Kick de verdad.
 
 ### Clips
-- Activar/parar «Pistas separadas» en directo puede dejar un hueco de
-  20–60 ms de audio en un clip.
+- Arreglado en 0.6.0: activar/parar «Pistas separadas» en directo ya no
+  rehace la mezcla, así que los clips no tienen hueco de audio.

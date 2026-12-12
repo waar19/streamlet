@@ -191,7 +191,7 @@ impl ScreenCapture {
         slot: Option<Arc<FrameSlot>>,
         audio: Option<Arc<AudioInput>>,
         video: &VideoSettings,
-        _active: Option<Arc<AtomicBool>>,
+        active: Option<Arc<AtomicBool>>,
     ) -> Self {
         let capture = Arc::new(Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -221,12 +221,12 @@ impl ScreenCapture {
         #[cfg(windows)]
         {
             let _ = (kind, key);
-            Self::open_windows(&target, cursor, slot, video.fps, capture.clone(), cancelled.clone());
+            Self::open_windows(&target, cursor, slot, video.fps, active, capture.clone(), cancelled.clone());
             Self { capture, cancelled, audio: None }
         }
         #[cfg(not(windows))]
         {
-            Self::open_portal(kind, cursor, key, slot, video.fps, capture.clone(), cancelled.clone());
+            Self::open_portal(kind, cursor, key, slot, video.fps, active, capture.clone(), cancelled.clone());
             Self { capture, cancelled, audio: None }
         }
     }
@@ -238,6 +238,7 @@ impl ScreenCapture {
         cursor: bool,
         slot: Arc<FrameSlot>,
         fps: u32,
+        active: Option<Arc<AtomicBool>>,
         capture: Arc<Mutex<Option<screencast::ScreenCapture>>>,
         cancelled: Arc<AtomicBool>,
     ) {
@@ -259,7 +260,7 @@ impl ScreenCapture {
         let Some(open) = open else { return };
         platform::process::spawn_detached("midulive-screen", move || {
             let sink = slot.clone();
-            match screencast::ScreenCapture::open(open.clone(), cursor, fps, move |frame| sink.publish(frame)) {
+            match screencast::ScreenCapture::open(open.clone(), cursor, fps, active, move |frame| sink.publish(frame)) {
                 Ok(opened) if !cancelled.load(Ordering::Relaxed) => *capture.lock() = Some(opened),
                 Ok(_) => {}
                 Err(e) => log::warn!("No se pudo abrir la captura ({open:?}): {e}"),
@@ -275,6 +276,7 @@ impl ScreenCapture {
         key: String,
         slot: Arc<FrameSlot>,
         fps: u32,
+        active: Option<Arc<AtomicBool>>,
         capture: Arc<Mutex<Option<screencast::ScreenCapture>>>,
         cancelled: Arc<AtomicBool>,
     ) {
@@ -283,7 +285,7 @@ impl ScreenCapture {
         platform::process::spawn_detached("midulive-screen", move || {
             let token = portal_tokens::get(&key);
             let sink = slot.clone();
-            match screencast::ScreenCapture::start(kind, cursor, token.as_deref(), fps, move |frame| sink.publish(frame)) {
+            match screencast::ScreenCapture::start(kind, cursor, token.as_deref(), fps, active, move |frame| sink.publish(frame)) {
                 Ok(opened) => {
                     if let Some(token) = &opened.restore_token {
                         portal_tokens::set(&key, token);

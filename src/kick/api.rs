@@ -15,6 +15,8 @@ const AUTHORIZE: &str = "https://id.kick.com/oauth/authorize";
 const TOKEN: &str = "https://id.kick.com/oauth/token";
 const REVOKE: &str = "https://id.kick.com/oauth/revoke";
 const API: &str = "https://api.kick.com/public/v1";
+/// La v2: sin búsqueda por texto, sólo por nombre exacto (de 3 a 100 letras).
+const API_V2: &str = "https://api.kick.com/public/v2";
 /// Kick admite como mucho 10 etiquetas.
 const MAX_TAGS: usize = 10;
 
@@ -205,6 +207,14 @@ fn login_rejection(status: u16, message: &str) -> anyhow::Error {
     }
 }
 
+/// El nombre a buscar o, sin él, el aviso: Kick no deja quitar la categoría
+/// (Twitch sí), así que se queda la que tenía.
+fn category_request(category: Option<&str>) -> std::result::Result<&str, Option<String>> {
+    category.map(str::trim).filter(|c| !c.is_empty()).ok_or_else(|| {
+        Some(tr("Kick no deja quitar la categoría: se queda la que tenía", "Kick doesn't allow removing the category: it keeps the one it had").to_string())
+    })
+}
+
 /// La categoría de Kick para `name` según la búsqueda. Si no la tiene o la
 /// búsqueda falla, se guarda sin categoría y se devuelve el aviso.
 fn category_choice(name: &str, search: Result<Vec<Category>>) -> (Option<u64>, Option<String>) {
@@ -317,7 +327,11 @@ impl Client {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let url = format!("{API}{path}");
+        self.call_url(method, &format!("{API}{path}"), body)
+    }
+
+    fn call_url(&self, method: &str, url: &str, body: Option<&Value>) -> Result<Value> {
+        let url = url.to_string();
         let send = |token: &str| {
             let auth = format!("Bearer {token}");
             http::request(method, &url, &[("Authorization", &auth)], body.map_or(Body::None, Body::Json))
@@ -360,18 +374,52 @@ impl Client {
     /// Cambia título, etiquetas y, si Kick la tiene, la categoría (por nombre).
     /// Devuelve un aviso si la categoría no existe en Kick.
     pub fn apply_info(&self, title: &str, category: Option<&str>, tags: &[String]) -> Result<Option<String>> {
-        let (category_id, warning) = match category.map(str::trim).filter(|c| !c.is_empty()) {
-            None => (None, None),
-            Some(name) => category_choice(name, self.search_categories(name)),
+        let (category_id, warning) = match category_request(category) {
+            Err(warning) => (None, warning),
+            Ok(name) => category_choice(name, self.search_categories(name)),
         };
         self.update_channel(title, category_id, tags)?;
         Ok(warning)
     }
 
-    /// Búsqueda por texto: sólo la ofrece la v1 (marcada como obsoleta; la v2
-    /// busca por nombre exacto).
+    /// Búsqueda por texto: sólo la ofrece la v1 (marcada como obsoleta). Si
+    /// falla, el nombre exacto en la v2.
     pub fn search_categories(&self, query: &str) -> Result<Vec<Category>> {
-        Ok(parse_categories(&self.call("GET", &format!("/categories?q={}", encode(query)), None)?))
+        search_with_fallback(
+            query,
+            || Ok(parse_categories(&self.call("GET", &format!("/categories?q={}", encode(query)), None)?)),
+            |name| Ok(parse_categories(&self.call_url("GET", &v2_category_url(name), None)?)),
+        )
+    }
+}
+
+/// La categoría `name` (nombre exacto) en la v2.
+fn v2_category_url(name: &str) -> String {
+    format!("{API_V2}/categories?name={}", encode(name))
+}
+
+/// Busca con `v1` y, si falla por otra cosa que la sesión, prueba el nombre
+/// exacto con `v2` (Kick podría retirar la v1). Si tampoco sirve, el error de la v1.
+fn search_with_fallback(
+    query: &str,
+    v1: impl FnOnce() -> Result<Vec<Category>>,
+    v2: impl FnOnce(&str) -> Result<Vec<Category>>,
+) -> Result<Vec<Category>> {
+    let error = match v1() {
+        Ok(found) => return Ok(found),
+        Err(e) if e.downcast_ref::<NeedsLogin>().is_some() => return Err(e),
+        Err(e) => e,
+    };
+    let name = query.trim();
+    if !(3..=100).contains(&name.chars().count()) {
+        return Err(error);
+    }
+    match v2(name) {
+        Ok(found) if !found.is_empty() => {
+            log::info!("Búsqueda de categorías de Kick con la v2 (la v1 falló: {error:#})");
+            Ok(found)
+        }
+        _ => Err(error),
     }
 }
 
@@ -539,6 +587,17 @@ mod tests {
         assert_eq!(channel_patch("T", Some(5), &[])["category_id"], 5);
     }
 
+    /// Twitch quita la categoría si se deja vacía; Kick no deja quitarla, así
+    /// que se queda la que tenía y se avisa (en vez de callar).
+    #[test]
+    fn an_empty_category_keeps_kicks_and_says_so() {
+        for empty in [None, Some(""), Some("  ")] {
+            let Err(Some(warning)) = category_request(empty) else { panic!("{empty:?}") };
+            assert!(warning.contains("Kick"), "{warning}");
+        }
+        assert_eq!(category_request(Some(" Just Chatting ")), Ok("Just Chatting"));
+    }
+
     #[test]
     fn own_channel_and_categories_from_responses() {
         let me = parse_me(&json!({"data": [{"broadcaster_user_id": 9, "slug": "brako", "stream_title": "x"}], "message": "OK"})).unwrap();
@@ -546,5 +605,32 @@ mod tests {
         assert!(parse_me(&json!({"data": []})).is_err());
         let cats = parse_categories(&json!({"data": [{"id": 1, "name": "Fortnite", "thumbnail": ""}, {"name": "sin id"}]}));
         assert_eq!(cats, vec![Category { id: 1, name: "Fortnite".into() }]);
+    }
+
+    #[test]
+    fn category_search_falls_back_to_the_exact_name_in_v2() {
+        let found = |name: &str| Ok(vec![Category { id: 7, name: name.into() }]);
+        let fail = || -> Result<Vec<Category>> { Err(anyhow::anyhow!("Kick respondió 410")) };
+        let v2_called = std::cell::Cell::new(None);
+        // Si la v1 funciona, no se toca la v2.
+        let r = search_with_fallback("Just Chatting", || found("Just Chatting"), |q| {
+            v2_called.set(Some(q.to_string()));
+            found(q)
+        });
+        assert_eq!(r.unwrap().len(), 1);
+        assert_eq!(v2_called.take(), None);
+        // Si falla, se busca el nombre exacto en la v2.
+        let r = search_with_fallback("Just Chatting", fail, |q| {
+            v2_called.set(Some(q.to_string()));
+            found(q)
+        });
+        assert_eq!(r.unwrap()[0].name, "Just Chatting");
+        assert_eq!(v2_called.take().as_deref(), Some("Just Chatting"));
+        // La v2 no acepta nombres de menos de 3 letras: queda el error de la v1.
+        assert!(search_with_fallback("ab", fail, found).unwrap_err().to_string().contains("410"));
+        // Sin sesión no se insiste.
+        let r = search_with_fallback("Just Chatting", || Err(NeedsLogin.into()), found);
+        assert!(r.unwrap_err().downcast_ref::<NeedsLogin>().is_some());
+        assert_eq!(v2_category_url("Art & Music"), "https://api.kick.com/public/v2/categories?name=Art%20%26%20Music");
     }
 }

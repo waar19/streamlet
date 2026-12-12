@@ -4,10 +4,11 @@ use super::main_view::{MainView, on};
 use super::twitch::lucide;
 use super::{AppIcon, palette};
 use crate::i18n::{tr, tr_os};
+use crate::shortcuts::ShortcutAction;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl,
-    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
+    RecordCodec, RecordFormat, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -50,6 +51,10 @@ pub struct SettingsView {
     english: bool,
     /// Por qué no vale lo escrito en un campo (no se guarda hasta que valga).
     errors: InputErrors,
+    /// Atajo esperando sus teclas nuevas (las intercepta antes que la app).
+    capturing: Option<(ShortcutAction, Subscription)>,
+    /// Por qué no se pudo poner el último atajo pulsado.
+    shortcut_error: Option<(ShortcutAction, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -504,6 +509,8 @@ impl SettingsView {
             twitch_client,
             zoom,
             english: crate::i18n::is_english(),
+            capturing: None,
+            shortcut_error: None,
             errors: InputErrors::default(),
             _subs: subs,
         };
@@ -603,6 +610,11 @@ impl SettingsView {
         }
         for dest in &missing {
             self.add_dest_inputs(dest, window, cx);
+        }
+        // El canal de Kick cambia al conectar (queda el de la cuenta).
+        let channel = &main.read(cx).config.kick_channel;
+        if self.kick_fields[0].read(cx).value().trim() != channel {
+            updates.push((self.kick_fields[0].clone(), channel.clone()));
         }
         for (input, value) in updates {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
@@ -1660,6 +1672,7 @@ impl SettingsView {
         let codec = m.config.output.record_codec;
         let record_tracks = m.config.output.record_tracks;
         let record_with_stream = m.config.output.record_with_stream;
+        let format = m.config.output.record_format;
         let recording = m.stats.recording;
         let dir_state = self.record_dir.clone();
         let browse = Button::new("browse-dir").outline().small().label(tr("Elegir…", "Choose…")).on_click(cx.listener(
@@ -1724,15 +1737,36 @@ impl SettingsView {
             })
             .child(group(
                 tr("Archivos", "Files"),
-                [row_stacked(
-                    tr("Carpeta de grabaciones", "Recordings folder"),
-                    None,
-                    with_error(
-                        h_flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.record_dir).small())).child(browse).child(reveal),
-                        &self.errors.record_dir,
+                [
+                    row_stacked(
+                        tr("Carpeta de grabaciones", "Recordings folder"),
+                        None,
+                        with_error(
+                            h_flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.record_dir).small())).child(browse).child(reveal),
+                            &self.errors.record_dir,
+                        ),
+                        app,
                     ),
-                    app,
-                )],
+                    row(
+                        tr("Formato", "Format"),
+                        Some(tr(
+                            "MP4 se abre en cualquier reproductor, móvil o editor. MKV conserva todo lo grabado si la app se cierra de golpe o se va la luz; algunos editores lo abren peor.",
+                            "MP4 opens in any player, phone or editor. MKV keeps everything recorded if the app quits suddenly or the power goes out; some editors handle it worse.",
+                        )),
+                        div().debug_selector(|| "record-format".into()).child(choice(
+                            "record-format",
+                            &main,
+                            RecordFormat::ALL.iter().map(|f| (f.label().to_string(), *f)).collect(),
+                            format,
+                            false,
+                            |m, v, cx| {
+                                m.config.output.record_format = v;
+                                m.settings_changed(cx);
+                            },
+                        )),
+                        app,
+                    ),
+                ],
                 app,
             ))
             .child(
@@ -1808,7 +1842,168 @@ impl SettingsView {
             )
     }
 
+    /// «Cambiar»: las siguientes teclas (con Ctrl, Alt o una F) son el atajo.
+    /// Esc lo deja como estaba.
+    fn capture_shortcut(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let sub = cx.intercept_keystrokes(move |event, _, cx| {
+            if event.keystroke.is_modifier_key() {
+                return;
+            }
+            cx.stop_propagation();
+            let keystroke = event.keystroke.clone();
+            if let Some(view) = view.upgrade() {
+                // Después: no se quita el interceptor mientras se ejecuta.
+                cx.defer(move |cx| view.update(cx, |this, cx| this.captured(&keystroke, cx)));
+            }
+        });
+        self.capturing = Some((action, sub));
+        self.shortcut_error = None;
+        cx.notify();
+    }
+
+    fn captured(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let Some((action, _)) = self.capturing.take() else { return };
+        let m = &keystroke.modifiers;
+        if keystroke.key == "escape" && !m.modified() {
+            cx.notify();
+            return;
+        }
+        let mut parts = Vec::new();
+        for (on, name) in [
+            (m.control, "ctrl"),
+            (m.alt, "alt"),
+            (m.shift, "shift"),
+            (m.platform, if cfg!(target_os = "macos") { "cmd" } else { "super" }),
+        ] {
+            if on {
+                parts.push(name);
+            }
+        }
+        parts.push(&keystroke.key);
+        let keys = parts.join("-");
+        if let Err(e) = self.main.update(cx, |m, cx| m.set_shortcut(action, Some(&keys), cx)) {
+            self.shortcut_error = Some((action, e));
+        }
+        cx.notify();
+    }
+
+    fn shortcuts_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let main = self.main.clone();
+        let shortcuts = main.read(cx).config.ui.shortcuts.clone();
+        let global_error = main.read(cx).global_shortcuts_error.clone();
+        let capturing = self.capturing.as_ref().map(|(a, _)| *a);
+        let global = {
+            let theme = cx.theme();
+            let switch = div().debug_selector(|| "shortcuts-global".into()).child(
+                Switch::new("shortcuts-global")
+                    .checked(shortcuts.global)
+                    .on_change(on(&main, |m, on: &bool, _, cx| m.set_global_shortcuts(*on, cx))),
+            );
+            let control = v_flex().items_end().gap_1().child(switch).when_some(global_error, |el, e| {
+                el.child(div().text_xs().text_color(theme.danger).child(e))
+            });
+            row(
+                tr("También con la app en segundo plano", "Also when the app is in the background"),
+                Some(tr_os(
+                    [
+                        "Funcionan aunque estés en otra app (en un juego, por ejemplo).",
+                        "They work even while you're in another app (a game, for example).",
+                    ],
+                    if cfg!(windows) {
+                        [
+                            "Funcionan aunque estés en otra app (en un juego, por ejemplo). Si otra app ya usa unas teclas, ese atajo sólo funciona aquí.",
+                            "They work even while you're in another app (a game, for example). If another app already uses some keys, that shortcut only works here.",
+                        ]
+                    } else {
+                        [
+                            "Funcionan aunque estés en otra app (en un juego, por ejemplo). La primera vez el escritorio pregunta si los permites, y en sus ajustes se pueden cambiar las teclas.",
+                            "They work even while you're in another app (a game, for example). The first time, the desktop asks whether to allow them, and its settings can change the keys.",
+                        ]
+                    },
+                )),
+                control,
+                cx,
+            )
+        };
+        // En macOS todavía no hay atajos globales: no se ofrece.
+        let global = (!cfg!(target_os = "macos")).then_some(global);
+        let rows: Vec<AnyElement> = ShortcutAction::ALL
+            .into_iter()
+            .map(|action| {
+                let id = action.id();
+                let waiting = capturing == Some(action);
+                let current = shortcuts.get(action);
+                let keys: SharedString = if waiting {
+                    tr("Pulsa las teclas… (Esc: cancelar)", "Press the keys… (Esc: cancel)").into()
+                } else {
+                    current.as_deref().map(crate::shortcuts::display).unwrap_or_else(|| tr("Sin atajo", "No shortcut").into()).into()
+                };
+                let is_default = current.as_deref() == Some(action.default_keys().as_str());
+                let error = self.shortcut_error.as_ref().filter(|(a, _)| *a == action).map(|(_, e)| e.clone());
+                let theme = cx.theme();
+                let control = h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w(px(150.))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if waiting { theme.ring } else { theme.border })
+                            .text_sm()
+                            .text_color(if current.is_none() && !waiting { theme.muted_foreground } else { theme.foreground })
+                            .child(keys),
+                    )
+                    .child(
+                        div().debug_selector(move || format!("shortcut-change-{id}")).child(
+                            Button::new(("shortcut-change", action as usize))
+                                .outline()
+                                .small()
+                                .label(tr("Cambiar", "Change"))
+                                .disabled(waiting)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.capture_shortcut(action, cx))),
+                        ),
+                    )
+                    .when(current.is_some(), |el| {
+                        let main = main.clone();
+                        el.child(
+                            Button::new(("shortcut-remove", action as usize))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Delete)
+                                .tooltip(tr("Quitar el atajo", "Remove the shortcut"))
+                                .on_click(on(&main, move |m, _: &ClickEvent, _, cx| {
+                                    let _ = m.set_shortcut(action, None, cx);
+                                })),
+                        )
+                    })
+                    .when(!is_default, |el| {
+                        let main = main.clone();
+                        el.child(
+                            Button::new(("shortcut-reset", action as usize))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Undo2)
+                                .tooltip(trf!("Volver a {}", "Back to {}", crate::shortcuts::display(&action.default_keys())))
+                                .on_click(on(&main, move |m, _: &ClickEvent, _, cx| {
+                                    let _ = m.set_shortcut(action, Some(&action.default_keys()), cx);
+                                })),
+                        )
+                    });
+                let control = v_flex().items_end().gap_1().child(control).when_some(error, |el, e| {
+                    el.child(div().debug_selector(|| "shortcut-error".into()).text_xs().text_color(theme.danger).child(e))
+                });
+                row(action.label(), None, control, cx)
+            })
+            .chain(global)
+            .collect();
+        group(tr("Atajos de teclado", "Keyboard shortcuts"), rows, cx).into_any_element()
+    }
+
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {
+        let shortcuts = self.shortcuts_group(cx);
         let main = &self.main;
         let m = main.read(cx);
         let bindings = m.config.mouse_buttons.clone();
@@ -1931,6 +2126,7 @@ impl SettingsView {
                 })),
                 cx,
             ))
+            .child(shortcuts)
             .when(cfg!(target_os = "macos"), |el| el.child(
                 v_flex()
                     .gap_2()

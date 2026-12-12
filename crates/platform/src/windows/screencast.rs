@@ -205,11 +205,17 @@ impl ScreenCapture {
             return Err("elige la ventana en la lista de la app".into());
         }
         let primary = monitor_list().into_iter().next().ok_or("no hay ninguna pantalla")?;
-        Self::open(Target::Monitor(primary.name), cursor, fps, on_frame)
+        Self::open(Target::Monitor(primary.name), cursor, fps, None, on_frame)
     }
 
     /// Captura `target` y entrega sus frames, como mucho a `fps`, a `on_frame`.
-    pub fn open(target: Target, cursor: bool, fps: u32, on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn open(
+        target: Target,
+        cursor: bool,
+        fps: u32,
+        active: Option<Arc<AtomicBool>>,
+        on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         gst_util::init()?;
         let src = gst::ElementFactory::make("d3d11screencapturesrc")
             .build()
@@ -245,7 +251,7 @@ impl ScreenCapture {
             .property("n-threads", 0u32)
             .build()
             .map_err(|_| "falta el elemento videoconvert de GStreamer".to_string())?;
-        let sink = gst_util::frame_sink(gst_util::Output::Bgra, on_frame);
+        let sink = gst_util::frame_sink(gst_util::Output::Bgra, active, on_frame);
         // La captura sale en memoria de la GPU (D3D11): `d3d11download` la baja.
         let chain = [src, make("d3d11download")?, make("queue")?, rate, convert, sink.upcast()];
         let pipeline = gst::Pipeline::new();

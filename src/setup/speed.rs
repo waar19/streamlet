@@ -65,7 +65,7 @@ fn ping_stats(samples_ms: &[f64]) -> (f64, f64) {
     let mut sorted = samples_ms.to_vec();
     sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
-    let median = if sorted.len() % 2 == 0 { (sorted[mid - 1] + sorted[mid]) / 2.0 } else { sorted[mid] };
+    let median = if sorted.len().is_multiple_of(2) { (sorted[mid - 1] + sorted[mid]) / 2.0 } else { sorted[mid] };
     let jitter = if samples_ms.len() < 2 {
         0.0
     } else {
@@ -169,9 +169,20 @@ fn unreachable_error() -> anyhow::Error {
     ))
 }
 
+/// La primera dirección que responde (con IPv6 roto, la de IPv4).
+fn first_reachable(addrs: &[SocketAddr], answers: impl Fn(&SocketAddr) -> bool) -> Option<SocketAddr> {
+    addrs.iter().find(|addr| answers(addr)).copied()
+}
+
+/// Las direcciones de `host` y la primera que acepta una conexión.
+fn reachable(host: &str, port: u16, timeout: Duration) -> Option<SocketAddr> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+    first_reachable(&addrs, |addr| TcpStream::connect_timeout(addr, timeout).is_ok())
+}
+
 /// Tiempo de abrir `count` conexiones TCP (una ida y vuelta cada una).
 fn ping(count: usize) -> Result<(f64, f64)> {
-    let addr = (HOST, 443).to_socket_addrs().map_err(|_| unreachable_error())?.next().ok_or_else(unreachable_error)?;
+    let addr = reachable(HOST, 443, Duration::from_secs(3)).ok_or_else(unreachable_error)?;
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let start = Instant::now();
@@ -216,6 +227,11 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Lo que trae el cuerpo: `Content-Length` si lo dice, nunca más de lo pedido.
+fn body_bytes(head: &str, max_bytes: u64) -> u64 {
+    header(head, "content-length").and_then(|v| v.parse::<u64>().ok()).map_or(max_bytes, |n| n.min(max_bytes))
+}
+
 /// Descarga hasta `max_bytes` o durante `max_time`. `report` recibe los Mbps
 /// provisionales; si devuelve `false`, se para. Devuelve también la red del
 /// proveedor (ASN) que Cloudflare dice en la respuesta.
@@ -229,11 +245,12 @@ fn download(max_bytes: u64, max_time: Duration, report: &dyn Fn(f64) -> bool) ->
         bail!("{}", trf!("El servidor de la prueba respondió {status}", "The test server answered {status}"));
     }
     let asn = header(&head, "asn").or_else(|| header(&head, "cf-meta-asn")).and_then(|v| v.parse().ok());
+    let expected = body_bytes(&head, max_bytes);
     let start = Instant::now();
     let mut total = rest.len() as u64;
     let mut last = start;
     let mut chunk = vec![0u8; CHUNK];
-    while total < max_bytes && start.elapsed() < max_time {
+    while total < expected && start.elapsed() < max_time {
         let n = stream.read(&mut chunk).map_err(|e| readable(e, tr("La bajada se cortó", "The download was cut off")))?;
         if n == 0 {
             break;
@@ -249,6 +266,12 @@ fn download(max_bytes: u64, max_time: Duration, report: &dyn Fn(f64) -> bool) ->
     Ok((mbps(total, start.elapsed().as_secs_f64()), asn))
 }
 
+/// Mbps de la subida en curso: lo escrito menos lo que sigue en la cola del
+/// sistema (si se sabe), que aún no ha salido y al empezar la inflaría.
+fn live_upload_mbps(written: u64, queued: Option<u64>, secs: f64) -> f64 {
+    mbps(written.saturating_sub(queued.unwrap_or(0)), secs)
+}
+
 /// Sube `bytes` de relleno y mide hasta que el servidor responde (así no
 /// cuenta lo que se queda en el búfer del sistema).
 fn upload(bytes: usize, report: &dyn Fn(f64) -> bool) -> Result<f64> {
@@ -261,6 +284,12 @@ fn upload(bytes: usize, report: &dyn Fn(f64) -> bool) -> Result<f64> {
         &[("Content-Type", "application/octet-stream"), ("Content-Length", length.as_str())],
     );
     head.push_str("Connection: close\r\n\r\n");
+    // El saludo TLS (dos idas y vueltas) no es subida: se termina antes de medir.
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock).map_err(|_| unreachable_error())?;
+    }
+    // Sin un búfer de varios MB, la cifra en vivo no sale alta al empezar.
+    platform::net::limit_unsent(&stream.sock);
     let start = Instant::now();
     stream.write_all(head.as_bytes()).map_err(|_| unreachable_error())?;
     let chunk = vec![0u8; CHUNK];
@@ -272,8 +301,9 @@ fn upload(bytes: usize, report: &dyn Fn(f64) -> bool) -> Result<f64> {
         sent += n;
         if last.elapsed() >= TICK {
             last = Instant::now();
-            if !report(mbps(sent as u64, start.elapsed().as_secs_f64())) {
-                return Ok(mbps(sent as u64, start.elapsed().as_secs_f64()));
+            let live = live_upload_mbps(sent as u64, platform::net::queued_bytes(&stream.sock), start.elapsed().as_secs_f64());
+            if !report(live) {
+                return Ok(live);
             }
         }
     }
@@ -331,7 +361,7 @@ fn probe_latency(addr: SocketAddr, stop: &AtomicBool) -> Vec<Option<f64>> {
 /// pudo enviar cuenta como un segundo parado.
 fn stability(pace_mbps: f64, probe: ProbeTarget, report: &dyn Fn(u32, f64) -> bool) -> Stability {
     let (host, port) = probe.unwrap_or_else(|| (HOST.to_string(), 443));
-    let addr = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next());
+    let addr = reachable(&host, port, Duration::from_secs(2));
     // Latencia sin carga, al mismo servidor, para comparar.
     let idle: Vec<f64> = addr
         .iter()
@@ -437,6 +467,25 @@ mod tests {
         assert_eq!(header(head, "city"), None);
     }
 
+    /// Con IPv6 roto, la primera dirección no responde: se prueba la siguiente
+    /// en vez de decir que no hay conexión.
+    #[test]
+    fn the_ping_uses_the_first_address_that_answers() {
+        let v6: SocketAddr = "[2606:4700::1]:443".parse().unwrap();
+        let v4: SocketAddr = "104.16.0.1:443".parse().unwrap();
+        assert_eq!(first_reachable(&[v6, v4], |a| a.is_ipv4()), Some(v4));
+        assert_eq!(first_reachable(&[v6, v4], |_| true), Some(v6), "si responde, la primera");
+        assert_eq!(first_reachable(&[v6], |_| false), None);
+    }
+
+    /// La bajada termina con lo que dice `Content-Length`, sin esperar al cierre.
+    #[test]
+    fn the_download_ends_at_its_content_length() {
+        assert_eq!(body_bytes("HTTP/1.1 200 OK\r\nContent-Length: 1000", 5000), 1000, "el servidor manda menos");
+        assert_eq!(body_bytes("HTTP/1.1 200 OK\r\ncontent-length: 9000", 5000), 5000, "nunca más de lo pedido");
+        assert_eq!(body_bytes("HTTP/1.1 200 OK", 5000), 5000, "sin cabecera, lo pedido");
+    }
+
     #[test]
     fn the_stability_pace_is_a_demanding_stream() {
         assert_eq!(pace_for(10.0), 8.0);
@@ -504,5 +553,14 @@ mod tests {
         let up = upload(1_000_000, &|_| true).unwrap();
         eprintln!("ping {ping:.0} ms (±{jitter:.0}), bajada {down:.1} Mbps, subida {up:.1} Mbps");
         assert!(ping > 0.0 && down > 0.0 && up > 0.0);
+    }
+
+    #[test]
+    fn the_live_upload_figure_leaves_out_what_is_still_queued() {
+        // 1 MB escrito en 1 s, pero 750 KB siguen en la cola del sistema.
+        assert!((live_upload_mbps(1_000_000, Some(750_000), 1.0) - 2.0).abs() < 1e-9);
+        // Sin saber la cola, lo escrito.
+        assert!((live_upload_mbps(1_000_000, None, 1.0) - 8.0).abs() < 1e-9);
+        assert_eq!(live_upload_mbps(1_000, Some(5_000), 1.0), 0.0);
     }
 }

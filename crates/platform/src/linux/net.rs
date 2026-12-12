@@ -173,6 +173,23 @@ pub fn limit_unsent(_sock: &TcpStream) -> bool {
     true
 }
 
+/// Bytes escritos en el socket que el otro lado aún no ha confirmado (sin
+/// enviar o en camino). `None` si el sistema no lo dice.
+#[cfg(target_os = "linux")]
+pub fn queued_bytes(sock: &TcpStream) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let mut value: libc::c_int = 0;
+    // SAFETY: el descriptor es de un socket abierto que `sock` mantiene vivo
+    // y `value` es el `c_int` que espera `TIOCOUTQ` (`SIOCOUTQ`).
+    let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &raw mut value) };
+    (result == 0 && value >= 0).then_some(value as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn queued_bytes(_sock: &TcpStream) -> Option<u64> {
+    None
+}
+
 /// El límite que tiene ahora el socket (para las pruebas).
 #[cfg(target_os = "linux")]
 pub fn unsent_limit(sock: &TcpStream) -> Option<u32> {
@@ -261,6 +278,28 @@ mod tests {
         make("ACAD", &[("type", "Mains\n"), ("online", "1\n")]);
         assert_eq!(power_from(&dir), Power { has_battery: true, on_battery: false });
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn queued_bytes_are_what_the_other_side_has_not_acknowledged() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        assert_eq!(queued_bytes(&sock), Some(0));
+        // El otro lado no lee: lo escrito se queda en cola en algún sitio.
+        sock.set_nonblocking(true).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut written = 0;
+        while let Ok(n) = sock.write(&chunk) {
+            written += n;
+            if written > 64 * 1024 * 1024 {
+                break;
+            }
+        }
+        let queued = queued_bytes(&sock).unwrap();
+        assert!(queued > 0 && queued as usize <= written, "{queued} de {written}");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::meters::{self, Meters};
 use super::twitch::Twitch;
 use super::youtube::YouTube;
 use super::kick::Kick;
-use super::{CopyItem, PasteItem, Redo, SaveClip, SaveShort, Undo};
+use super::{CopyItem, PasteItem, Redo, SaveClip, SaveShort, StudioGoLive, Undo};
 use super::{
     AppIcon, BringForward, BringToFront, DeleteSelected, FitToCanvas, SendBackward, SendToBack, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenSettings, ShowAbout, ToggleRecord,
     ToggleStream, ToggleMic, ToggleChatPanel, ChatZoomIn, ChatZoomOut, format_bytes, format_clock, steady,
@@ -238,6 +238,13 @@ pub struct MainView {
     strain: super::strain::StrainWatch,
     /// Captura de los botones extra del ratón; se crea al asignar el primero.
     mouse_hook: Option<::platform::input::MouseButtonHook>,
+    /// Modo estudio: la escena en directo (programa). La activa
+    /// (`config.active_scene`) es la que se prepara y edita en el preview.
+    pub studio_program: Option<u64>,
+    /// Atajos con la app en segundo plano (Ajustes → General), si están activados.
+    global_shortcuts: Option<::platform::global_shortcuts::GlobalShortcuts>,
+    /// Por qué no se pudieron poner los atajos globales.
+    pub global_shortcuts_error: Option<String>,
     /// Ajustes → Ratón espera a que se pulse el botón que se va a asignar.
     pub mouse_learning: bool,
     /// Clip y short empezados a mano: desde cuándo, y la tarea que cada
@@ -363,6 +370,9 @@ impl MainView {
             running_countdowns: Vec::new(),
             strain: Default::default(),
             mouse_hook: None,
+            studio_program: None,
+            global_shortcuts: None,
+            global_shortcuts_error: None,
             mouse_learning: false,
             takes: [None, None],
             scene_now: active_scene,
@@ -546,7 +556,7 @@ impl MainView {
         self.engine.set_vertical(vertical.enabled.then_some((vertical.width, vertical.height)));
         if vertical.enabled {
             self.config.ensure_vertical_layouts();
-            self.engine.set_scene(self.config.active_scene());
+            self.send_scene();
         }
         self.engine.set_preview_canvases(self.shown_canvases());
         self.drag = None;
@@ -775,9 +785,47 @@ impl MainView {
         self.countdowns_on_shown();
         self.history.record(&self.config.scenes, self.config.active_scene, true);
         self.engine.set_scenes(&self.config.scenes);
-        self.engine.set_scene(self.config.active_scene());
+        self.send_scene();
         self.dirty = true;
         cx.notify();
+    }
+
+    /// Lleva al motor la escena en directo y, en modo estudio, la que se prepara.
+    fn send_scene(&self) {
+        let program = self.studio_program.and_then(|id| self.config.scenes.iter().find(|s| s.id == id));
+        let Some(program) = program else {
+            self.engine.set_scene(self.config.active_scene());
+            self.engine.set_preview_scene(None);
+            return;
+        };
+        self.engine.set_scene(program);
+        let edited = self.config.active_scene();
+        self.engine.set_preview_scene((edited.id != program.id).then_some(edited));
+    }
+
+    /// Activa o quita el modo estudio. Al quitarlo se queda la escena que
+    /// está en directo.
+    pub fn toggle_studio(&mut self, cx: &mut Context<Self>) {
+        match self.studio_program.take() {
+            None => self.studio_program = Some(self.config.active_scene),
+            Some(program) if self.config.scenes.iter().any(|s| s.id == program) => {
+                self.config.active_scene = program;
+                self.selected = None;
+            }
+            Some(_) => {}
+        }
+        self.send_scene();
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// Modo estudio: la escena preparada pasa a directo, con la transición.
+    pub fn studio_go_live(&mut self, cx: &mut Context<Self>) {
+        if self.studio_program.is_some() {
+            self.studio_program = Some(self.config.active_scene);
+            self.send_scene();
+            cx.notify();
+        }
     }
 
     /// Al cambiar las pantallas conectadas, pone al día las capturas: macOS da
@@ -800,7 +848,7 @@ impl MainView {
         }
         self.history.patch(|source| source.sync_display(&displays));
         self.engine.set_scenes(&self.config.scenes);
-        self.engine.set_scene(self.config.active_scene());
+        self.send_scene();
         self.dirty = true;
         cx.notify();
     }
@@ -901,7 +949,7 @@ impl MainView {
     }
 
     /// Clic en una fila de escena: la activa y hace que ⌘C copie escenas.
-    fn focus_scene(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn focus_scene(&mut self, id: u64, cx: &mut Context<Self>) {
         self.target = EditTarget::Scenes;
         self.select_scene(id, cx);
         cx.notify();
@@ -1039,7 +1087,8 @@ impl MainView {
             c.set_mentions(mentions);
             c.set_hidden(hidden, cx);
         });
-        self.kick.update(cx, |k, cx| k.set_reading(kick_channel, cx));
+        let account = self.config.kick.as_ref().map(|a| a.slug.clone());
+        self.kick.update(cx, |k, cx| k.want_reading(kick_channel, account.as_deref(), cx));
     }
 
     pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -1279,6 +1328,112 @@ impl MainView {
         self.mouse_learning = on;
         self.apply_mouse_buttons(cx);
         cx.notify();
+    }
+
+    /// Ajustes → General: cambia (o quita, con `None`) el atajo de `action`.
+    /// Vale en el momento, también fuera de la ventana si están activados.
+    pub fn set_shortcut(
+        &mut self,
+        action: crate::shortcuts::ShortcutAction,
+        keys: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.config.ui.shortcuts.set(action, keys)?;
+        self.shortcuts_changed(cx);
+        Ok(())
+    }
+
+    /// Los atajos cambiaron: teclas de la app, menús y atajos globales.
+    pub fn shortcuts_changed(&mut self, cx: &mut Context<Self>) {
+        super::rebind_shortcuts(cx, &self.config.ui.shortcuts);
+        super::set_menus(cx);
+        self.apply_global_shortcuts(cx);
+        self.settings_changed(cx);
+    }
+
+    /// Ajustes → General: que los atajos funcionen también fuera de la app.
+    pub fn set_global_shortcuts(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.ui.shortcuts.global = on;
+        self.apply_global_shortcuts(cx);
+        self.settings_changed(cx);
+    }
+
+    /// Pone (o quita) los atajos globales según la configuración.
+    pub fn apply_global_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.global_shortcuts = None;
+        self.global_shortcuts_error = None;
+        // En los tests no se tocan los atajos del sistema.
+        if !self.config.ui.shortcuts.global || cfg!(test) {
+            return;
+        }
+        let shortcuts: Vec<::platform::global_shortcuts::Shortcut> = self
+            .config
+            .ui
+            .shortcuts
+            .active()
+            .into_iter()
+            .map(|(action, keys)| ::platform::global_shortcuts::Shortcut {
+                id: action.id().into(),
+                description: action.label().into(),
+                keys,
+            })
+            .collect();
+        enum Global {
+            Pressed(String),
+            Failed(String),
+        }
+        let (tx, rx) = async_channel::unbounded::<Global>();
+        let failed = tx.clone();
+        self.global_shortcuts = Some(::platform::global_shortcuts::GlobalShortcuts::start(
+            crate::APP_ID,
+            shortcuts,
+            move |id| {
+                let _ = tx.try_send(Global::Pressed(id.to_string()));
+            },
+            move |e| {
+                let _ = failed.try_send(Global::Failed(e));
+            },
+        ));
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let ok = match event {
+                    Global::Pressed(id) => {
+                        let Some(action) = crate::shortcuts::ShortcutAction::from_id(&id) else { continue };
+                        let Ok(Some(handle)) = this.read_with(cx, |m, _| m.window) else { break };
+                        let this = this.clone();
+                        cx.update_window(handle, |_, window, cx| {
+                            this.update(cx, |m, cx| m.run_shortcut(action, window, cx)).is_ok()
+                        })
+                        .unwrap_or(false)
+                    }
+                    Global::Failed(e) => {
+                        log::warn!("Atajos globales: {e}");
+                        this.update(cx, |m, cx| {
+                            m.global_shortcuts_error = Some(e);
+                            cx.notify();
+                        })
+                        .is_ok()
+                    }
+                };
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Lo que hace un atajo (de la app o global).
+    pub fn run_shortcut(&mut self, action: crate::shortcuts::ShortcutAction, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::shortcuts::ShortcutAction as A;
+        match action {
+            A::ToggleStream => self.stream_shortcut(window, cx),
+            A::ToggleRecord => self.toggle_record(window, cx),
+            A::ToggleMic => self.run_mouse_action(MouseAction::ToggleMic, cx),
+            A::SaveClip => self.save_clip(ClipKind::Clip, cx),
+            A::SaveShort => self.save_clip(ClipKind::Short, cx),
+            A::StudioGoLive => self.studio_go_live(cx),
+        }
     }
 
     /// Cambia el idioma de la interfaz: menús y ventanas salen ya en el nuevo.
@@ -1709,8 +1864,8 @@ impl MainView {
     fn preview_mouse_down(&mut self, pos: (f32, f32), handle_radius: f32, area: Option<Rect>, crop_modifier: bool, cx: &mut Context<Self>) {
         self.target = EditTarget::Sources;
         // 1) Tiradores de la fuente seleccionada.
-        if let Some(source) = self.selected.and_then(|id| self.source(id)).filter(|s| !s.locked && s.visible) {
-            if let Some(edges) = self.handle_at(pos, handle_radius, area) {
+        if let Some(source) = self.selected.and_then(|id| self.source(id)).filter(|s| !s.locked && s.visible)
+            && let Some(edges) = self.handle_at(pos, handle_radius, area) {
                 let corner = edges.count_ones() == 2;
                 // Sin un frame todavía no se conoce el tamaño original y no se puede recortar.
                 let native = self.engine.native_size(source.id).filter(|_| source.kind.supports_crop());
@@ -1727,7 +1882,6 @@ impl MainView {
                 });
                 return;
             }
-        }
         // 2) Fuente bajo el cursor, de delante hacia atrás.
         let canvas = self.editing_canvas();
         let hit = self.config.active_scene().sources.iter().rev().find_map(|source| {
@@ -2116,7 +2270,10 @@ impl Shell {
             (config.twitch.clone(), config.youtube.clone(), config.kick.clone())
         };
         let handle = window.window_handle();
-        main.update(cx, |m, _| m.window = Some(handle));
+        main.update(cx, |m, cx| {
+            m.window = Some(handle);
+            m.apply_global_shortcuts(cx);
+        });
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
         let kick = main.read(cx).kick.clone();
@@ -2424,6 +2581,7 @@ impl Render for Shell {
             .on_action(on(main, |m, _: &ToggleRecord, window, cx| m.toggle_record(window, cx)))
             .on_action(on(main, |m, _: &SaveClip, _, cx| m.save_clip(ClipKind::Clip, cx)))
             .on_action(on(main, |m, _: &SaveShort, _, cx| m.save_clip(ClipKind::Short, cx)))
+            .on_action(on(main, |m, _: &StudioGoLive, _, cx| m.studio_go_live(cx)))
             .on_action(on(main, |m, _: &DeleteSelected, _, cx| m.delete_selected(cx)))
             .on_action(on(main, |m, _: &BringToFront, _, cx| m.arrange_selected(Arrange::ToFront, cx)))
             .on_action(on(main, |m, _: &BringForward, _, cx| m.arrange_selected(Arrange::Forward, cx)))
@@ -2770,7 +2928,7 @@ struct PreviewView {
 }
 
 /// Alto reservado sobre cada lienzo para su nombre cuando se ven los dos.
-const CANVAS_LABEL: f32 = 22.;
+pub(super) const CANVAS_LABEL: f32 = 22.;
 /// Separación entre lienzos cuando se ven los dos.
 const CANVAS_GAP: f32 = 16.;
 
@@ -2805,9 +2963,44 @@ fn canvas_rects(container: Bounds<Pixels>, canvases: &[(Canvas, (u32, u32))]) ->
         .collect()
 }
 
+/// Parte del escenario que ocupa el programa en modo estudio.
+const PROGRAM_SHARE: f32 = 0.38;
+
+/// Reparto del escenario: los lienzos de la vista previa (los que se editan)
+/// y, en modo estudio, los del programa a su derecha, más pequeños. Siempre
+/// con sitio encima para el rótulo cuando hay que distinguirlos.
+pub(super) fn stage_layout(
+    container: Bounds<Pixels>,
+    canvases: &[(Canvas, (u32, u32))],
+    studio: bool,
+) -> (CanvasRects, CanvasRects) {
+    if !studio {
+        return (canvas_rects(container, canvases), CanvasRects::new());
+    }
+    let labeled = |area: Bounds<Pixels>| {
+        if canvases.len() > 1 {
+            return canvas_rects(area, canvases);
+        }
+        let inset = Bounds {
+            origin: point(area.origin.x, area.origin.y + px(CANVAS_LABEL)),
+            size: size(area.size.width, (area.size.height - px(CANVAS_LABEL)).max(px(1.))),
+        };
+        canvas_rects(inset, canvases)
+    };
+    let width: f32 = container.size.width.into();
+    let program_w = ((width - CANVAS_GAP) * PROGRAM_SHARE).max(1.);
+    let preview_w = (width - CANVAS_GAP - program_w).max(1.);
+    let left = Bounds { origin: container.origin, size: size(px(preview_w), container.size.height) };
+    let right = Bounds {
+        origin: point(container.origin.x + px(preview_w + CANVAS_GAP), container.origin.y),
+        size: size(px(program_w), container.size.height),
+    };
+    (labeled(left), labeled(right))
+}
+
 /// Nombre del lienzo encima de él; el que se edita, resaltado y con un punto de acento.
 fn paint_canvas_label(
-    canvas: Canvas,
+    text: SharedString,
     rect: Bounds<Pixels>,
     active: bool,
     foreground: Hsla,
@@ -2819,7 +3012,6 @@ fn paint_canvas_label(
     if active {
         font.weight = FontWeight::SEMIBOLD;
     }
-    let text: SharedString = canvas.label().into();
     let run = TextRun {
         len: text.len(),
         font,
@@ -2869,7 +3061,7 @@ impl PreviewView {
             let mut n = 0u64;
             while frames.recv().await.is_ok() {
                 n += 1;
-                if n % 30 == 0 && debug_ui() {
+                if n.is_multiple_of(30) && debug_ui() {
                     eprintln!("[ui] preview frame {n}");
                 }
                 // Los vúmetros se leen en el mismo repintado que el frame.
@@ -2900,7 +3092,8 @@ impl PreviewView {
     /// Rectángulos en pantalla de los lienzos visibles según el último frame pintado.
     fn rects(&self, cx: &App) -> CanvasRects {
         let Some(container) = self.bounds.get() else { return CanvasRects::new() };
-        canvas_rects(container, &self.main.read(cx).shown_canvas_sizes())
+        let m = self.main.read(cx);
+        stage_layout(container, &m.shown_canvas_sizes(), m.studio_program.is_some()).0
     }
 
     /// X para quitar el mensaje del chat, en su esquina. Es de la interfaz: no sale en el directo.
@@ -3034,7 +3227,7 @@ impl Render for PreviewView {
         if debug_ui() {
             static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n % 30 == 0 {
+            if n.is_multiple_of(30) {
                 eprintln!("[ui] preview render {n}");
             }
         }
@@ -3050,6 +3243,21 @@ impl Render for PreviewView {
         self.engine.preview_seen();
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
             canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_frame(*c)?))).collect();
+        // Modo estudio: lo que sale en directo, a la derecha. Si la escena
+        // preparada es la de directo, es la misma imagen.
+        let studio = m.studio_program.is_some();
+        let program_frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> = if studio {
+            canvases
+                .iter()
+                .filter_map(|(c, _)| {
+                    let frame = self.engine.program_frame(*c).or_else(|| frames.iter().find(|(f, _)| f == c).map(|(_, f)| f.clone()))?;
+                    Some((*c, frame))
+                })
+                .collect()
+        } else {
+            ArrayVec::new()
+        };
+        let live_color = palette::live();
         let hide_chat = self.hide_chat_buttons(cx);
         let twitch_marks = self.twitch_marks(cx);
         let muted = cx.theme().muted_foreground;
@@ -3124,31 +3332,55 @@ impl Render for PreviewView {
                         canvas(
                             move |bounds, window, _| {
                                 bounds_cell.set(Some(bounds));
-                                let rects = canvas_rects(bounds, &canvases);
+                                let (rects, program_rects) = stage_layout(bounds, &canvases, studio);
                                 let scale = window.scale_factor();
                                 for ((canvas, rect), (_, size)) in rects.iter().zip(&canvases) {
                                     let pw = (f32::from(rect.size.width) * scale) as u32;
                                     let ph = (f32::from(rect.size.height) * scale) as u32;
                                     engine.set_preview_size(*canvas, pw.min(size.0), ph.min(size.1));
                                 }
-                                rects
+                                (rects, program_rects)
                             },
-                            move |_, rects, window, cx| {
+                            move |_, (rects, program_rects), window, cx| {
+                                // Vista previa en los huecos 0 y 1; programa en el 2 y el 3.
+                                let panes = [(&rects, &frames, 0usize), (&program_rects, &program_frames, 2)];
                                 #[cfg(target_os = "macos")]
-                                for (canvas, rect) in &rects {
-                                    if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
-                                        window.paint_surface(*rect, frame.0.clone());
+                                for (pane_rects, pane_frames, _) in panes {
+                                    for (canvas, rect) in pane_rects.iter() {
+                                        if let Some((_, frame)) = pane_frames.iter().find(|(c, _)| c == canvas) {
+                                            window.paint_surface(*rect, frame.0.clone());
+                                        }
                                     }
                                 }
                                 #[cfg(not(target_os = "macos"))]
-                                for (slot, (canvas, rect)) in rects.iter().enumerate() {
-                                    if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
-                                        super::linux_preview::paint(slot, frame, *rect, window);
+                                for (pane_rects, pane_frames, first) in panes {
+                                    for (slot, (canvas, rect)) in pane_rects.iter().enumerate() {
+                                        if let Some((_, frame)) = pane_frames.iter().find(|(c, _)| c == canvas) {
+                                            super::linux_preview::paint(first + slot, frame, *rect, window);
+                                        }
                                     }
                                 }
-                                if rects.len() > 1 {
+                                let two = rects.len() > 1;
+                                if studio {
                                     for (canvas, rect) in &rects {
-                                        paint_canvas_label(*canvas, *rect, *canvas == editing, foreground, muted, window, cx);
+                                        let text: SharedString = if two {
+                                            trf!("Vista previa: {}", "Preview: {}", canvas.label()).into()
+                                        } else {
+                                            tr("Vista previa", "Preview").into()
+                                        };
+                                        paint_canvas_label(text, *rect, *canvas == editing, foreground, muted, window, cx);
+                                    }
+                                    for (canvas, rect) in &program_rects {
+                                        let text: SharedString = if two {
+                                            trf!("Programa: {}", "Program: {}", canvas.label()).into()
+                                        } else {
+                                            tr("Programa (en directo)", "Program (live)").into()
+                                        };
+                                        paint_canvas_label(text, *rect, true, live_color, muted, window, cx);
+                                    }
+                                } else if two {
+                                    for (canvas, rect) in &rects {
+                                        paint_canvas_label(canvas.label().into(), *rect, *canvas == editing, foreground, muted, window, cx);
                                     }
                                 }
                             },
@@ -3179,7 +3411,7 @@ impl Render for PreviewView {
                             move |bounds, _, window, _| {
                                 let Some(((x, y, w, h), crop, locked)) = selection else { return };
                                 let Some((_, rect)) =
-                                    canvas_rects(bounds, &canvases).into_iter().find(|(c, _)| *c == editing)
+                                    stage_layout(bounds, &canvases, studio).0.into_iter().find(|(c, _)| *c == editing)
                                 else {
                                     return;
                                 };
@@ -3939,7 +4171,7 @@ pub fn format_count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(separator);
         }
         out.push(c);
@@ -4023,11 +4255,28 @@ impl Dock {
                         let id = m.config.active_scene;
                         m.delete_scene(id, window, cx);
                     })),
+            )
+            .child(
+                div().debug_selector(|| "studio-toggle".into()).child(
+                    tool(
+                        "studio-toggle",
+                        lucide("columns-2"),
+                        if m.studio_program.is_some() {
+                            tr("Salir del modo estudio", "Leave studio mode")
+                        } else {
+                            tr("Modo estudio: prepara una escena antes de que salga en directo", "Studio mode: prepare a scene before it goes live")
+                        },
+                    )
+                    .when(m.studio_program.is_some(), |b| b.text_color(palette::accent()))
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.toggle_studio(cx))),
+                ),
             );
+        let program = m.studio_program;
         let can_paste = m.has_clip();
         let can_delete = m.config.scenes.len() > 1;
         let rows = m.config.scenes.iter().enumerate().map(|(ix, scene)| {
             let active = scene.id == m.config.active_scene;
+            let on_air = program == Some(scene.id);
             let id = scene.id;
             h_flex()
                 .id(("scene", ix))
@@ -4051,6 +4300,18 @@ impl Dock {
                         .bg(if active { palette::accent() } else { theme.border }),
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
+                .when(on_air, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(4.))
+                            .bg(super::palette::live())
+                            .text_xs()
+                            .text_color(gpui_kit::white())
+                            .child(tr("PROGRAMA", "PROGRAM")),
+                    )
+                })
                 .when(self.scene_hints && ix < 9, |el| {
                     el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{}{}", if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }, ix + 1)))
                 })
@@ -4060,6 +4321,20 @@ impl Dock {
                 })
         });
         let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
+        // Modo estudio: la escena preparada (la elegida) pasa a directo.
+        let go_live = program.filter(|p| *p != m.config.active_scene).map(|_| {
+            div().p_1().debug_selector(|| "studio-go-live".into()).child(
+                Button::new("studio-go-live")
+                    .primary()
+                    .small()
+                    .w_full()
+                    .icon(lucide("arrow-big-right"))
+                    .label(tr("Pasar a directo", "Go live with it"))
+                    .tooltip(tr("Con la transición de la barra inferior", "With the transition set in the bottom bar"))
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.studio_go_live(cx))),
+            )
+        });
+        let list = v_flex().size_full().child(div().flex_1().min_h_0().child(list)).children(go_live);
         let body = div().id("scenes-list").size_full().child(list).context_menu({
             let weak = main.downgrade();
             move |menu, _, _| {

@@ -52,9 +52,92 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.6.0", items: release_0_6_0 },
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_6_0() -> Vec<Item> {
+    use Kind::{Fixed, Improved, New};
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = vec![
+        item(
+            New,
+            || AppIcon::Layers.icon(),
+            ["Modo estudio", "Studio mode"],
+            "Con el botón de dos columnas del panel de escenas, la escena que eliges se prepara en la vista previa sin salir en directo, con lo que está en directo al lado (también en el lienzo vertical). «Pasar a directo» o Ctrl+Mayús+T la llevan al directo con la transición de la barra inferior.",
+            "With the two-column button in the scenes panel, the scene you pick is prepared in the preview without going live, with what's on air beside it (on the vertical canvas too). “Go live with it” or Ctrl+Shift+T takes it live with the transition from the bottom bar.",
+        ),
+        item(
+            New,
+            || AppIcon::Record.icon(),
+            ["Grabar en MKV", "Record to MKV"],
+            "En Ajustes → Grabación → Formato. Si la app se cierra de golpe o se va la luz, el MKV conserva todo lo grabado hasta unos segundos antes. El MP4 sigue siendo el que se abre en todas partes. Si importas de OBS y grababas en MKV, se mantiene.",
+            "In Settings → Recording → Format. If the app quits suddenly or the power goes out, the MKV keeps everything recorded up to a few seconds before. MP4 is still the one that opens everywhere. If you import from OBS and recorded to MKV, that is kept.",
+        ),
+        item(
+            New,
+            || AppIcon::SlidersHorizontal.icon(),
+            ["Atajos a tu gusto", "Shortcuts your way"],
+            "En Ajustes → General → Atajos de teclado: pulsa «Cambiar» y las teclas que quieras para emitir, grabar, silenciar el micrófono y guardar clips. Se puede quitar un atajo o volver al de siempre.",
+            "In Settings → General → Keyboard shortcuts: press “Change” and the keys you want to go live, record, mute the microphone and save clips. A shortcut can be removed or set back to the usual one.",
+        ),
+    ];
+    if !cfg!(target_os = "macos") {
+        items.push(item(
+            New,
+            || AppIcon::SlidersHorizontal.icon(),
+            ["Atajos con la app en segundo plano", "Shortcuts with the app in the background"],
+            "Actívalo en la misma sección y los atajos funcionan aunque estés en un juego u otra app. En Linux, la primera vez el escritorio pregunta si los permites.",
+            "Turn it on in the same section and the shortcuts work even while you're in a game or another app. On Linux, the desktop asks the first time whether to allow them.",
+        ));
+    }
+    items.extend([
+        item(
+            Improved,
+            || AppIcon::Monitor.icon(),
+            ["Capturas que no se ven, en reposo", "Captures you can't see, at rest"],
+            "Las pantallas y ventanas de otras escenas siguen abiertas en directo (para cambiar al instante) pero sólo copian una imagen por segundo hasta que su escena sale: menos trabajo para el procesador.",
+            "Screens and windows from other scenes stay open while live (to switch instantly) but copy only one frame per second until their scene is shown: less work for the processor.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::MessageSquare.icon(),
+            ["Chat de Kick", "Kick chat"],
+            "Si Kick rechaza el chat, se dice en vez de quedarse en «Conectado»; al escribir el canal se espera a que termines; los mensajes llegan agrupados como los de Twitch; y el campo del canal se pone al día al conectar o desconectar.",
+            "If Kick refuses the chat, it says so instead of staying on “Connected”; typing the channel waits until you finish; messages arrive grouped like Twitch's; and the channel field updates when you connect or disconnect.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["Categoría vacía en Kick", "Empty category on Kick"],
+            "Kick no deja quitar la categoría: ahora se avisa de que se queda la que tenía.",
+            "Kick doesn't let you clear the category: now it tells you the old one stays.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Wrench.icon(),
+            ["Prueba de conexión más fiable", "More reliable connection test"],
+            "Si el IPv6 de tu red falla, prueba el IPv4; la subida ya no cuenta el saludo cifrado ni sale alta al empezar, y la bajada termina al llegar todo.",
+            "If your network's IPv6 fails it tries IPv4; the upload no longer counts the encryption handshake nor reads high at the start, and the download ends once everything arrives.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Send.icon(),
+            ["Un solo aviso para los comandos sin chat", "One notice for commands without chat"],
+            "Un /comando sin chat de Twitch conectado muestra un único aviso.",
+            "A /command without Twitch chat connected shows a single notice.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Record.icon(),
+            ["Clips sin cortes de audio", "Clips without audio gaps"],
+            "Activar o parar «Pistas separadas» en directo ya no deja un hueco de audio en los clips.",
+            "Turning “Separate tracks” on or off while live no longer leaves an audio gap in clips.",
+        ),
+    ]);
+    items
+}
 
 fn release_0_5_0() -> Vec<Item> {
     use Kind::{Fixed, Improved, New};
@@ -462,9 +545,22 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_5_0_tell_about_audio_outputs() {
-        assert_eq!(RELEASES[0].version, "0.5.0", "la más nueva, primero");
+    fn news_for_0_6_0_tell_about_mkv_shortcuts_and_studio_mode() {
+        assert_eq!(RELEASES[0].version, "0.6.0", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.0", "y es la de la app");
         let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        assert!(titles.iter().any(|t| t.contains("mkv")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("atajo")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("modo estudio")), "{titles:?}");
+    }
+
+    fn release(version: &str) -> &'static super::Release {
+        RELEASES.iter().find(|r| r.version == version).unwrap()
+    }
+
+    #[test]
+    fn news_for_0_5_0_tell_about_audio_outputs() {
+        let titles: Vec<String> = (release("0.5.0").items)().iter().map(|i| i.title[0].to_lowercase()).collect();
         assert!(titles.iter().any(|t| t.contains("grab")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("pista")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("directo")), "{titles:?}");
@@ -472,7 +568,7 @@ mod tests {
 
     #[test]
     fn news_for_0_5_0_tell_about_kick_and_followers() {
-        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        let titles: Vec<String> = (release("0.5.0").items)().iter().map(|i| i.title[0].to_lowercase()).collect();
         assert!(titles.iter().any(|t| t.contains("seguidores")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("kick")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("título") && t.contains("plataformas")), "{titles:?}");
@@ -481,19 +577,19 @@ mod tests {
 
     #[test]
     fn news_for_0_5_0_tell_about_instagram_and_tiktok_keys() {
-        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        let titles: Vec<String> = (release("0.5.0").items)().iter().map(|i| i.title[0].to_lowercase()).collect();
         assert!(titles.iter().any(|t| t.contains("instagram") && t.contains("tiktok")), "{titles:?}");
     }
 
     #[test]
     fn news_for_0_5_0_tell_about_the_setup_assistant() {
-        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        let titles: Vec<String> = (release("0.5.0").items)().iter().map(|i| i.title[0].to_lowercase()).collect();
         assert!(titles.iter().any(|t| t.contains("asistente")), "{titles:?}");
     }
 
     #[test]
     fn news_are_split_into_new_features_improvements_and_fixes() {
-        let items = (RELEASES[0].items)();
+        let items = (release("0.5.0").items)();
         let kind_of = |needle: &str| {
             items.iter().find(|i| i.title[0].to_lowercase().contains(needle)).map(|i| i.kind).unwrap_or_else(|| panic!("falta «{needle}»"))
         };
@@ -509,7 +605,7 @@ mod tests {
 
     #[test]
     fn news_for_0_5_0_tell_about_clips() {
-        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        let titles: Vec<String> = (release("0.5.0").items)().iter().map(|i| i.title[0].to_lowercase()).collect();
         assert!(titles.iter().any(|t| t.contains("short")), "{titles:?}");
     }
 }

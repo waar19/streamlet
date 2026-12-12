@@ -8,7 +8,7 @@
 
 use crate::config::{
     AUDIO_BITRATES, COUNTDOWN_MAX_SECS, Config, Countdown, CountdownFont, CountdownFormat, CountdownWeight,
-    Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, Rect, Scene, Source,
+    Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, RecordFormat, Rect, Scene, Source,
     SourceKind,
 };
 use anyhow::{Context, Result};
@@ -553,10 +553,12 @@ impl Importer<'_> {
         if let Some(dir) = dir {
             out.record_dir = dir;
         }
-        if let Some(format) = format
-            && format != "mp4"
-        {
-            self.notes.push(format!("Grabación en «{format}» de OBS: {APP_NAME} graba en MP4"));
+        if let Some(format) = format {
+            let (ours, exact) = record_format(&format);
+            out.record_format = ours;
+            if !exact {
+                self.notes.push(format!("Grabación en «{format}» de OBS: {APP_NAME} graba en MP4 o MKV (se usa MP4)"));
+            }
         }
         if let Some(reconnect) = ini.flag("Output", "Reconnect") {
             out.auto_reconnect = reconnect;
@@ -960,11 +962,10 @@ impl Importer<'_> {
                 out.locked = item_value["locked"].as_bool().unwrap_or(false);
                 scene.sources.push(out);
             }
-            if has_mic {
-                if let Some((_, count)) = mic.as_mut() {
+            if has_mic
+                && let Some((_, count)) = mic.as_mut() {
                     *count += 1;
                 }
-            }
             if Some(scene_name) == active {
                 active_id = Some(scene.id);
             }
@@ -1204,7 +1205,7 @@ fn print_report(result: &Import) {
         c.output.keyframe_interval_sec,
         c.output.audio_bitrate_kbps
     );
-    println!("Grabación: MP4 en {}", c.output.record_dir);
+    println!("Grabación: {} en {}", c.output.record_format.extension().to_uppercase(), c.output.record_dir);
     let a = &c.audio;
     println!(
         "Micro:     {} · volumen {:.0} %{}",
@@ -1246,6 +1247,15 @@ fn print_report(result: &Import) {
         for note in &result.notes {
             println!("  · {note}");
         }
+    }
+}
+
+/// El formato de grabación de OBS en los nuestros, y si es el mismo.
+fn record_format(obs: &str) -> (RecordFormat, bool) {
+    match obs {
+        "mkv" => (RecordFormat::Mkv, true),
+        "mp4" | "fragmented_mp4" | "hybrid_mp4" => (RecordFormat::Mp4, true),
+        _ => (RecordFormat::Mp4, false),
     }
 }
 
@@ -1297,6 +1307,18 @@ mod tests {
             v[k] = x.clone();
         }
         v
+    }
+
+    /// MKV de OBS se mantiene; MP4 y sus variantes son MP4; lo demás avisa.
+    #[test]
+    fn obs_recording_formats_map_to_ours() {
+        assert_eq!(record_format("mkv"), (RecordFormat::Mkv, true));
+        for mp4 in ["mp4", "fragmented_mp4", "hybrid_mp4"] {
+            assert_eq!(record_format(mp4), (RecordFormat::Mp4, true), "{mp4}");
+        }
+        for other in ["mov", "fragmented_mov", "flv", "ts"] {
+            assert_eq!(record_format(other), (RecordFormat::Mp4, false), "{other}");
+        }
     }
 
     /// Instalación de OBS de prueba parecida a una real (claves inventadas).

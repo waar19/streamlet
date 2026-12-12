@@ -536,8 +536,6 @@ impl Client {
         })
     }
 
-    /// Directos activos del canal con chat: puede haber varios a la vez (por
-    /// ejemplo, uno horizontal y otro vertical con otra clave).
     /// Cambia el título de un directo, sin tocar lo demás de su `snippet`.
     pub fn update_title(&self, broadcast_id: &str, title: &str) -> Result<()> {
         let data = self.call("GET", &format!("/liveBroadcasts?part=snippet&id={}", encode(broadcast_id)), None)?;
@@ -561,6 +559,8 @@ impl Client {
         Ok(broadcasts.len())
     }
 
+    /// Directos activos del canal con chat: puede haber varios a la vez (por
+    /// ejemplo, uno horizontal y otro vertical con otra clave).
     pub fn active_broadcasts(&self) -> Result<Vec<Broadcast>> {
         let data = self.call("GET", "/liveBroadcasts?part=snippet&broadcastStatus=active&broadcastType=all&maxResults=5", None)?;
         Ok(parse_broadcasts(&data))

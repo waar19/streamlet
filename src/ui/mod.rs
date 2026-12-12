@@ -37,7 +37,7 @@ actions!(
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         BringToFront, BringForward, SendBackward, SendToBack, FitToCanvas,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel, ChatZoomIn, ChatZoomOut, SaveClip, SaveShort, ToggleMic
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut, SaveClip, SaveShort, ToggleMic, StudioGoLive
     ]
 );
 
@@ -293,16 +293,47 @@ macro_rules! cmd {
     };
 }
 
-fn bind_keys(cx: &mut App) {
+/// El atajo de la app para una acción que se puede cambiar; `None` si las
+/// teclas guardadas no se entienden (se avisa en el registro).
+fn shortcut_binding(action: crate::shortcuts::ShortcutAction, keys: &str, cx: &App) -> Option<KeyBinding> {
+    use crate::shortcuts::ShortcutAction as A;
+    let boxed: Box<dyn gpui_kit::Action> = match action {
+        A::ToggleStream => Box::new(ToggleStream),
+        A::ToggleRecord => Box::new(ToggleRecord),
+        A::ToggleMic => Box::new(ToggleMic),
+        A::SaveClip => Box::new(SaveClip),
+        // X, junto a la C: Ctrl+Mayús+V es «pegar sin formato» en muchas apps.
+        A::SaveShort => Box::new(SaveShort),
+        A::StudioGoLive => Box::new(StudioGoLive),
+    };
+    KeyBinding::load(keys, boxed, None, false, None, cx)
+        .map_err(|e| log::warn!("Atajo «{keys}» no válido: {e}"))
+        .ok()
+}
+
+fn is_shortcut_action(action: &dyn gpui_kit::Action) -> bool {
+    let any = action.as_any();
+    any.is::<ToggleStream>() || any.is::<ToggleRecord>() || any.is::<ToggleMic>() || any.is::<SaveClip>() || any.is::<SaveShort>()
+        || any.is::<StudioGoLive>()
+}
+
+/// Pone los atajos que se pueden cambiar (Ajustes → General), quitando los
+/// que hubiera: el resto (los de la app y los de los campos de texto) siguen.
+pub fn rebind_shortcuts(cx: &mut App, shortcuts: &crate::shortcuts::Shortcuts) {
+    let kept: Vec<KeyBinding> =
+        cx.key_bindings().borrow().bindings().filter(|b| !is_shortcut_action(b.action())).cloned().collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(kept);
+    let bindings: Vec<KeyBinding> =
+        shortcuts.active().into_iter().filter_map(|(action, keys)| shortcut_binding(action, &keys, cx)).collect();
+    cx.bind_keys(bindings);
+}
+
+fn bind_keys(cx: &mut App, shortcuts: &crate::shortcuts::Shortcuts) {
+    rebind_shortcuts(cx, shortcuts);
     cx.bind_keys([
         KeyBinding::new(cmd!("q"), Quit, None),
         KeyBinding::new(cmd!(","), OpenSettings, None),
-        KeyBinding::new(cmd!("shift-s"), ToggleStream, None),
-        KeyBinding::new(cmd!("shift-r"), ToggleRecord, None),
-        KeyBinding::new(cmd!("shift-m"), ToggleMic, None),
-        KeyBinding::new(cmd!("shift-c"), SaveClip, None),
-        // X, junto a la C: Ctrl+Mayús+V es «pegar sin formato» en muchas apps.
-        KeyBinding::new(cmd!("shift-x"), SaveShort, None),
         KeyBinding::new(cmd!("1"), Scene1, None),
         KeyBinding::new(cmd!("2"), Scene2, None),
         KeyBinding::new(cmd!("3"), Scene3, None),
@@ -373,12 +404,12 @@ pub fn run() {
         |cx: &mut App| {
             gpui_kit::init(cx);
             apply_theme(cx);
-            bind_keys(cx);
             // El idioma del sistema antes de cargar: una configuración nueva crea
             // su escena por defecto con el nombre en ese idioma.
             crate::i18n::apply(crate::i18n::Language::System);
             let config = Config::load();
             crate::i18n::apply(config.ui.language);
+            bind_keys(cx, &config.ui.shortcuts);
             set_menus(cx);
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(

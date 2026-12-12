@@ -43,8 +43,11 @@ gstreamer-video = "0.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Portal de captura de pantalla (la misma versión que usa GPUI en Linux).
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast", "global_shortcuts"] }
 pollster = "0.4"
+# Esperar a la vez los atajos del portal y la señal de pararlos.
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "std"] }
 # La lista de flujos de audio de PipeWire (`pw-dump`).
 serde_json = "1.0.154"
 
@@ -64,5 +67,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

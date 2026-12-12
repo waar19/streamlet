@@ -24,8 +24,22 @@ pub(crate) enum Output {
     Bgra,
 }
 
-/// `appsink` que entrega cada frame a `on_frame` como buffer de la app.
-pub(crate) fn frame_sink(output: Output, on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static) -> gst_app::AppSink {
+/// Cada cuánto pasa una imagen mientras nadie la ve (como el 1 fps de macOS):
+/// al volver a verse no se muestra una imagen de hace minutos.
+const IDLE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Si una imagen pasa: siempre a la vista; si no, una por `IDLE_EVERY`.
+fn idle_passes(active: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    active || last.is_none_or(|last| now.saturating_duration_since(last) >= IDLE_EVERY)
+}
+
+/// `appsink` que entrega cada frame a `on_frame` como buffer de la app. Con
+/// `active` en falso (nadie ve la captura) sólo copia una imagen por segundo.
+pub(crate) fn frame_sink(
+    output: Output,
+    active: Option<Arc<AtomicBool>>,
+    on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static,
+) -> gst_app::AppSink {
     let caps = match output {
         Output::Nv12 => gst::Caps::builder("video/x-raw").field("format", "NV12").field("colorimetry", "bt709").build(),
         // BGRx (lo habitual en pantallas) entra tal cual: el alfa se pone opaco
@@ -34,10 +48,19 @@ pub(crate) fn frame_sink(output: Output, on_frame: impl Fn(PixelBuffer) + Send +
     };
     let sink = gst_app::AppSink::builder().caps(&caps).max_buffers(2).drop(true).sync(false).build();
     let pool: Mutex<Option<BufferPool>> = Mutex::new(None);
+    let last: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let now = std::time::Instant::now();
+                let shown = active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed));
+                if let Ok(mut last) = last.lock() {
+                    if !idle_passes(shown, *last, now) {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    *last = Some(now);
+                }
                 if let Some(frame) = copy_frame(&sample, output, &pool) {
                     on_frame(frame);
                 }
@@ -93,7 +116,7 @@ pub(crate) fn copy_frame(sample: &gst::Sample, output: Output, pool: &Mutex<Opti
 /// Copia píxeles BGRx poniendo el cuarto byte (alfa) a 255. El compilador lo
 /// vectoriza: cuesta lo mismo que la copia, no una pasada aparte.
 fn copy_opaque(to: &mut [u8], from: &[u8]) {
-    for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+    for (d, s) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.chunks_exact(4)) {
         d.copy_from_slice(&[s[0], s[1], s[2], 255]);
     }
 }
@@ -133,12 +156,52 @@ mod tests {
         gst::Sample::builder().buffer(&gst::Buffer::from_slice(bytes.to_vec())).caps(&caps).build()
     }
 
+    /// Una pantalla que no se ve (de otra escena, abierta para cambiar al
+    /// instante) da una imagen por segundo, como en macOS: no se copia cada una.
+    #[test]
+    fn an_unseen_capture_passes_one_frame_a_second() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        assert!(idle_passes(true, Some(ms(0)), ms(10)), "a la vista: todas");
+        assert!(idle_passes(false, None, ms(0)), "la primera siempre");
+        assert!(!idle_passes(false, Some(ms(0)), ms(500)));
+        assert!(idle_passes(false, Some(ms(0)), ms(1000)), "una por segundo");
+    }
+
+    /// Con una fuente de 30 fps de verdad: cerrada pasan una o dos; abierta, muchas.
+    #[test]
+    fn a_gated_sink_skips_frames_while_unseen() {
+        init().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let seen = count.clone();
+        let sink = frame_sink(Output::Bgra, Some(active.clone()), move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let src = gst::ElementFactory::make("videotestsrc").property("is-live", true).build().unwrap();
+        let caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").field("width", 64).field("height", 36).field("framerate", gst::Fraction::new(30, 1)).build();
+        let filter = gst::ElementFactory::make("capsfilter").property("caps", &caps).build().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let chain = [src, filter, sink.upcast()];
+        pipeline.add_many(&chain).unwrap();
+        gst::Element::link_many(&chain).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let unseen = count.load(Ordering::Relaxed);
+        active.store(true, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let seen_now = count.load(Ordering::Relaxed) - unseen;
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(unseen <= 2, "sin verse pasaron {unseen}");
+        assert!(seen_now >= 10, "a la vista sólo pasaron {seen_now}");
+    }
+
     /// Las pantallas llegan casi siempre en BGRx: se aceptan tal cual (sin
     /// una pasada de `videoconvert`) y el alfa se pone opaco al copiarlas.
     #[test]
     fn bgrx_screens_are_copied_opaque_without_a_conversion() {
         init().unwrap();
-        let sink = frame_sink(Output::Bgra, |_| {});
+        let sink = frame_sink(Output::Bgra, None, |_| {});
         let caps = sink.caps().unwrap();
         let formats: Vec<String> = caps.structure(0).unwrap().get::<gst::List>("format").unwrap().iter().map(|v| v.get::<String>().unwrap()).collect();
         assert!(formats.contains(&"BGRx".to_string()) && formats.contains(&"BGRA".to_string()), "{formats:?}");

@@ -19,6 +19,7 @@ mod logging;
 mod obs_import;
 mod selftest;
 mod setup;
+mod shortcuts;
 mod kick;
 mod twitch;
 mod ws;

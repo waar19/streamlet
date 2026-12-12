@@ -15,6 +15,7 @@ pub mod ci;
 pub mod cv;
 #[cfg_attr(windows, path = "../windows/dl.rs")]
 mod dl;
+pub mod global_shortcuts;
 mod gst_util;
 #[cfg_attr(windows, path = "../windows/gpu_monitor.rs")]
 pub mod gpu_monitor;

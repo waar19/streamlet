@@ -60,17 +60,23 @@ impl Recorder {
         request_keyframe: super::video_encoder::KeyframeRequester,
         workers: &OutputWorkers,
         audio_tracks: &[String],
+        format: crate::config::RecordFormat,
     ) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
-        let path = unique_path(dir_path, "mp4");
+        let path = unique_path(dir_path, format.extension());
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
-        let mut container = if audio_tracks.len() > 1 {
-            Mp4Writer::with_audio_tracks(writer, &info, audio_tracks)?
-        } else {
-            Mp4Writer::new(writer, &info)?
+        let mut container: Box<dyn Container> = match format {
+            crate::config::RecordFormat::Mkv => {
+                let names: Vec<String> = if audio_tracks.is_empty() { vec!["SoundHandler".to_string()] } else { audio_tracks.to_vec() };
+                Box::new(mkv::MkvWriter::new(writer, &info, &names))
+            }
+            crate::config::RecordFormat::Mp4 if audio_tracks.len() > 1 => {
+                Box::new(Mp4Writer::with_audio_tracks(writer, &info, audio_tracks)?)
+            }
+            crate::config::RecordFormat::Mp4 => Box::new(Mp4Writer::new(writer, &info)?),
         };
         let (tx, rx) = bounded::<MediaPacket>(RECORD_QUEUE_CAPACITY);
         let bytes = Arc::new(AtomicU64::new(0));
@@ -87,13 +93,13 @@ impl Recorder {
                 let mut last_checkpoint = std::time::Instant::now();
                 let mut run = || -> std::io::Result<()> {
                     for pkt in headers.video.iter().filter(|p| p.track == 0).chain(&headers.audio) {
-                        state.feed(pkt, &mut container)?;
+                        state.feed(pkt, container.as_mut())?;
                     }
                     while let Ok(pkt) = rx.recv() {
                         // Las cabeceras no se cuentan al entrar: nunca por debajo de cero.
                         let len = pkt.data.len() as u64;
                         let _ = queued2.try_update(Ordering::Relaxed, Ordering::Relaxed, |q| Some(q.saturating_sub(len)));
-                        state.feed(&pkt, &mut container)?;
+                        state.feed(&pkt, container.as_mut())?;
                         bytes2.store(container.bytes_written(), Ordering::Relaxed);
                         let now = std::time::Instant::now();
                         if rx.len() <= RECORD_QUEUE_CAPACITY / 4 {
@@ -433,6 +439,7 @@ const CHECKPOINT_SMALL: u64 = 256 * 1024;
 // ---------- MP4 ----------
 
 mod index;
+mod mkv;
 use index::{Boxes, Runs, Table};
 use crate::APP_NAME;
 

@@ -54,6 +54,10 @@ pub enum Frame {
     /// Hay que contestar con otro `{}`.
     Ping,
     Connected { ttl_secs: u64 },
+    /// Kick aceptó la suscripción al chat: desde aquí llegan los mensajes.
+    Subscribed,
+    /// Kick rechazó la conexión o la suscripción (su mensaje).
+    Failed(String),
     Event(FeedEvent),
     Other,
 }
@@ -85,8 +89,16 @@ fn parse_line(line: &str) -> Frame {
         return Frame::Ping;
     }
     let Ok(value) = serde_json::from_str::<Value>(line) else { return Frame::Other };
+    if value["error"].is_object() {
+        let message = value["error"]["message"].as_str().unwrap_or("?");
+        let code = value["error"]["code"].as_u64().unwrap_or(0);
+        return Frame::Failed(trf!("Kick rechazó el chat: {message} ({code})", "Kick refused the chat: {message} ({code})"));
+    }
     if let Some(ttl) = value["connect"]["ttl"].as_u64() {
         return Frame::Connected { ttl_secs: ttl };
+    }
+    if value["subscribe"].is_object() {
+        return Frame::Subscribed;
     }
     let data = &value["push"]["pub"]["data"];
     let Some(event) = data["event"].as_str() else { return Frame::Other };
@@ -258,12 +270,17 @@ fn session(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool
         for frame in parse_frame(body.as_str()) {
             match frame {
                 Frame::Ping => socket.send(tungstenite::Message::text("{}"))?,
-                Frame::Connected { ttl_secs } => {
+                Frame::Connected { ttl_secs } => renew_at = Some(Instant::now() + renew_after(ttl_secs)),
+                // «Conectado» sólo cuando de verdad van a llegar mensajes.
+                Frame::Subscribed => {
                     *connected = true;
-                    renew_at = Some(Instant::now() + renew_after(ttl_secs));
                     if tx.send_blocking(FeedStatus::Connected).is_err() {
                         return Ok(());
                     }
+                }
+                Frame::Failed(message) => {
+                    socket.close(None).ok();
+                    bail!("{message}");
                 }
                 Frame::Event(event) => {
                     if tx.send_blocking(FeedStatus::Event(event)).is_err() {
@@ -347,8 +364,18 @@ mod tests {
     fn ping_and_connect_frames() {
         let f = parse_frame("{}\n{\"id\":1,\"connect\":{\"client\":\"c\",\"ttl\":2700,\"ping\":25,\"pong\":true}}");
         assert_eq!(f, vec![Frame::Ping, Frame::Connected { ttl_secs: 2700 }]);
-        assert_eq!(parse_frame("{\"id\":2,\"subscribe\":{}}"), vec![Frame::Other]);
+        assert_eq!(parse_frame("{\"id\":2,\"subscribe\":{}}"), vec![Frame::Subscribed]);
         assert_eq!(parse_frame("no es json"), vec![Frame::Other]);
+    }
+
+    /// Una suscripción rechazada no puede quedarse en «Conectado» sin mensajes.
+    #[test]
+    fn a_rejected_subscription_is_an_error() {
+        let f = parse_frame("{\"id\":2,\"error\":{\"code\":103,\"message\":\"permission denied\"}}");
+        let [Frame::Failed(message)] = &f[..] else { panic!("{f:?}") };
+        assert!(message.contains("permission denied"), "{message}");
+        let f = parse_frame("{\"id\":1,\"error\":{\"code\":109,\"message\":\"token expired\"}}");
+        assert!(matches!(&f[..], [Frame::Failed(m)] if m.contains("token expired")), "{f:?}");
     }
 
     #[test]

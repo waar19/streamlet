@@ -776,7 +776,7 @@ impl Encoding {
                     log::warn!("Error del codificador AAC ({} seguidos): {e:#}", self.failures);
                 }
                 // Si reiniciarlo no basta, uno nuevo (si no, el directo sigue sin audio).
-                if self.failures % 8 == 0 {
+                if self.failures.is_multiple_of(8) {
                     match aac_encoder(self.rate, self.bitrate_kbps) {
                         Ok(fresh) => {
                             self.encoder = fresh;
@@ -853,6 +853,8 @@ impl Bus {
 struct RecordState {
     /// La mezcla de la grabación y una por canal (etiqueta, mezcla).
     bus: Option<(Bus, Vec<(u8, Bus)>)>,
+    /// El bitrate con el que se creó `bus`.
+    bitrate_kbps: u32,
     /// La contribución de una entrada en el bloque en curso.
     scratch: Vec<f32>,
     peak: [f32; 2],
@@ -1052,15 +1054,31 @@ impl Mixer {
         let Some(started) = self.encodings.lock().first().map(|e| e.started) else {
             bail!("No hay codificación de audio en marcha");
         };
-        let bus = Bus::new(bitrate_kbps, started, 0, &sink)?;
+        // Los codificadores se crean fuera del cerrojo, sin frenar al hilo de audio.
+        let keep_mix = {
+            let record = self.record.lock();
+            record.bus.is_some() && record.bitrate_kbps == bitrate_kbps
+        };
+        let bus = if keep_mix { None } else { Some(Bus::new(bitrate_kbps, started, 0, &sink)?) };
         let stems = stems
             .iter()
             .enumerate()
             .map(|(i, &tag)| Ok((tag, Bus::new(bitrate_kbps, started, i as u8 + 1, &sink)?)))
             .collect::<Result<Vec<_>>>()?;
         let mut record = self.record.lock();
-        record.bus = Some((bus, stems));
-        record.peak = [0.0; 2];
+        // Con el mismo bitrate, la mezcla sigue (la pista de los clips no se
+        // corta) y sólo cambian las pistas separadas.
+        let old = match (bus, record.bus.as_mut()) {
+            (None, Some((_, current))) => Some(std::mem::replace(current, stems)).map(|old| (None, old)),
+            (bus, _) => {
+                let bus = bus.map_or_else(|| Bus::new(bitrate_kbps, started, 0, &sink), Ok)?;
+                record.peak = [0.0; 2];
+                record.bus.replace((bus, stems)).map(|(mix, old)| (Some(mix), old))
+            }
+        };
+        record.bitrate_kbps = bitrate_kbps;
+        drop(record);
+        drop(old);
         Ok(())
     }
 
@@ -1243,6 +1261,30 @@ mod tests {
         assert_eq!(log.lock().len(), stream.lock().len());
         assert_eq!(mixer.take_record_peak(), Some((0., 0.)));
         assert!(mixer.take_master_peak().0 > 0.2, "el directo sí suena");
+    }
+
+    /// Activar o parar «Pistas separadas» en directo no corta la mezcla (la
+    /// pista de los clips): sólo se añaden o quitan las demás.
+    #[test]
+    fn changing_stems_keeps_the_mix_track_going() {
+        let mixer = bare_mixer();
+        let (epoch, _) = stream_log(&mixer);
+        let log = Packets::default();
+        mixer.start_record_audio(160, &[], record_sink(&log)).unwrap();
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..30 {
+            if i == 10 {
+                mixer.start_record_audio(160, &[1], record_sink(&log)).unwrap();
+            }
+            if i == 20 {
+                mixer.start_record_audio(160, &[], record_sink(&log)).unwrap();
+            }
+            mixer.process(&mut mix, block_at(epoch, i), false);
+        }
+        let pts: Vec<u32> = log.lock().iter().filter(|(t, _)| *t == 0).map(|(_, ts)| *ts).collect();
+        assert!(pts.len() >= 27, "{pts:?}");
+        assert!(pts.windows(2).all(|w| matches!(w[1].wrapping_sub(w[0]), 21 | 22)), "sin hueco ni repetición: {pts:?}");
+        assert!(log.lock().iter().any(|(t, _)| *t == 1), "la pista separada sí salió");
     }
 
     #[test]
@@ -1739,7 +1781,7 @@ mod tests {
         // Con la hora de llegada, cada atasco mete silencio y recorta audio: el
         // «uuu aaa» que se oía con el audio de Fortnite en directo.
         let by_arrival = bursty_capture_mix(|_, frames, arrival| arrival - sample_duration(frames));
-        assert!(by_arrival.iter().any(|v| *v == 0.0), "la hora de llegada debería trocear el audio");
+        assert!(by_arrival.contains(&0.0), "la hora de llegada debería trocear el audio");
         let mut clock = CaptureClock::default();
         let by_pts = bursty_capture_mix(|pts, frames, arrival| clock.stamp(Some(pts), frames, arrival));
         let silent = by_pts.iter().filter(|v| **v == 0.0).count();

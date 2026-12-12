@@ -265,12 +265,11 @@ pub fn run(args: &[String]) -> i32 {
         config.destinations.last_mut().unwrap().enabled = false;
         println!("destino tardío: {}", dest.name);
     }
-    if !config.destinations.is_empty() {
-        if let Err(e) = engine.start_stream(&config) {
+    if !config.destinations.is_empty()
+        && let Err(e) = engine.start_stream(&config) {
             eprintln!("FALLO start_stream: {e:#}");
             return 1;
         }
-    }
     let resync = args.iter().any(|a| a == "--resync");
     let transition = args.iter().any(|a| a == "--transition");
     for i in 0..secs {

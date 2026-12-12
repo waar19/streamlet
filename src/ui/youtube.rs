@@ -601,7 +601,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
     let muted = theme.muted_foreground;
     let act = |f: fn(&mut YouTube, &mut Context<YouTube>)| {
         let yt = yt.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, |t, cx| f(t, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, f)
     };
     if t.credentials(cx).is_none() {
         return h_flex()

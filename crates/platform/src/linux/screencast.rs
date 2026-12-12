@@ -73,12 +73,14 @@ impl ScreenCapture {
     /// Pide al escritorio una pantalla o ventana (con `restore_token`, la misma
     /// que la última vez, sin diálogo si el escritorio lo permite) y entrega sus
     /// frames, como mucho a `fps`, a `on_frame`. Bloquea hasta que el usuario
-    /// elige o cancela: llamar fuera del hilo de la interfaz.
+    /// elige o cancela: llamar fuera del hilo de la interfaz. Con `active` en
+    /// falso (no se ve) entrega sólo una imagen por segundo.
     pub fn start(
         kind: Kind,
         cursor: bool,
         restore_token: Option<&str>,
         fps: u32,
+        active: Option<Arc<AtomicBool>>,
         on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         gst_util::init()?;
@@ -156,7 +158,7 @@ impl ScreenCapture {
             .property("n-threads", 0u32)
             .build()
             .map_err(|_| "falta el elemento videoconvert de GStreamer".to_string())?;
-        let sink = gst_util::frame_sink(gst_util::Output::Bgra, on_frame);
+        let sink = gst_util::frame_sink(gst_util::Output::Bgra, active, on_frame);
         let chain = [src, make("queue")?, rate, convert, sink.upcast()];
         let pipeline = gst::Pipeline::new();
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
@@ -202,7 +204,7 @@ mod tests {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let sink = frames.clone();
         let started = Instant::now();
-        let capture = ScreenCapture::start(Kind::Monitor, true, token, 30, move |f| sink.lock().unwrap().push(f)).unwrap();
+        let capture = ScreenCapture::start(Kind::Monitor, true, token, 30, None, move |f| sink.lock().unwrap().push(f)).unwrap();
         let opened = started.elapsed();
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until && frames.lock().unwrap().len() < 10 {

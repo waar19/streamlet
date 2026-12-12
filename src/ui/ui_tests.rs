@@ -1418,7 +1418,7 @@ fn clip_shortcut_says_why_it_cannot_save(cx: &mut TestAppContext) {
 fn clip_shortcuts_do_not_clash_with_copy_and_paste(cx: &mut TestAppContext) {
     let clipboard = ["c", "v", "x", "shift-v", "insert", "shift-insert"];
     let clashes = cx.update(|cx| {
-        super::bind_keys(cx);
+        super::bind_keys(cx, &Default::default());
         let mut clashes = Vec::new();
         for key in clipboard {
             for modifier in ["ctrl-", "cmd-"] {
@@ -1463,6 +1463,35 @@ fn kick_settings_show_channel_and_app_fields(cx: &mut TestAppContext) {
     cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
     cx.simulate_input("brako0718");
     main.read_with(&cx, |m, _| assert_eq!(m.config.kick_channel, "brako0718"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Al desconectar, el campo del canal muestra el de la cuenta (lo que queda
+/// guardado), no lo que tenía antes de conectar.
+#[gpui_kit::test]
+fn the_kick_channel_field_follows_connect_and_disconnect(cx: &mut TestAppContext) {
+    let (main, mut cx) = open_kick_row(cx);
+    main.update(&mut cx, |m, cx| {
+        m.config.kick_channel = "brako".into();
+        m.config.kick = Some(crate::config::KickAccount {
+            slug: "brako".into(),
+            broadcaster_user_id: 1,
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 0,
+        });
+        cx.notify();
+    });
+    cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, cx| {
+        m.config.kick = None;
+        cx.notify();
+    });
+    cx.update(|window, cx| frame(window, cx));
+    let input = cx.debug_bounds("kick-channel").expect("campo del canal");
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("1");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.kick_channel, "brako1", "el campo tenía que mostrar «brako»"));
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -1549,10 +1578,16 @@ fn kick_message(id: &str, name: &str, text: &str) -> crate::kick::feed::FeedStat
 fn kick_feed_messages_reach_the_chat(cx: &mut TestAppContext) {
     let (_, main) = open(cx);
     let kick = main.read_with(cx, |m, _| m.kick.clone());
+    // Como en Twitch: lo que llega junto entra en el chat de una vez, en orden.
     kick.update(cx, |k, cx| {
-        k.on_feed(kick_message("k1", "pepe", "hola"), cx);
-        k.on_feed(crate::kick::feed::FeedStatus::Event(crate::kick::feed::FeedEvent::Deleted("k1".into())), cx);
-        k.on_feed(kick_message("k2", "ana", "qué tal"), cx);
+        k.on_feed_batch(
+            vec![
+                kick_message("k1", "pepe", "hola"),
+                crate::kick::feed::FeedStatus::Event(crate::kick::feed::FeedEvent::Deleted("k1".into())),
+                kick_message("k2", "ana", "qué tal"),
+            ],
+            cx,
+        );
     });
     main.update(cx, |m, cx| {
         let chat = m.chat.read(cx);
@@ -2190,3 +2225,99 @@ fn deleting_the_active_scene_goes_to_the_next(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+
+/// Ajustes → Grabación deja elegir el formato y dice cuál está puesto.
+#[gpui_kit::test]
+fn the_recording_tab_offers_mkv(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.output.record_format = crate::config::RecordFormat::Mkv;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 4, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("record-format").is_some(), "falta el selector de formato");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Ajustes → General → Atajos: «Cambiar» espera las teclas, que se guardan sin
+/// hacer lo que hacían; una ya usada se rechaza y lo dice.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn a_shortcut_is_changed_by_pressing_it(cx: &mut TestAppContext) {
+    use crate::shortcuts::ShortcutAction;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update(|cx| super::bind_keys(cx, &Default::default()));
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 5, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let muted = main.read_with(&vcx, |m, _| m.config.audio.mic_muted);
+    let change = vcx.debug_bounds("shortcut-change-toggle-mic").expect("botón para cambiar el atajo del micro");
+    vcx.simulate_click(change.center(), gpui_kit::Modifiers::none());
+    vcx.simulate_keystrokes("ctrl-shift-s");
+    vcx.run_until_parked();
+    assert!(!main.read_with(&vcx, |m, _| m.engine.is_streaming()), "mientras espera, las teclas no hacen nada");
+    let get = |vcx: &gpui_kit::VisualTestContext| main.read_with(vcx, |m, _| m.config.ui.shortcuts.get(ShortcutAction::ToggleMic));
+    assert_eq!(get(&vcx).as_deref(), Some("ctrl-shift-m"), "ya lo usa emitir: no cambia");
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("shortcut-error").is_some(), "dice por qué no");
+    let change = vcx.debug_bounds("shortcut-change-toggle-mic").unwrap();
+    vcx.simulate_click(change.center(), gpui_kit::Modifiers::none());
+    vcx.simulate_keystrokes("alt-k");
+    vcx.run_until_parked();
+    assert_eq!(get(&vcx).as_deref(), Some("alt-k"));
+    assert_eq!(main.read_with(&vcx, |m, _| m.config.audio.mic_muted), muted, "guardarlo no silencia");
+    // El interruptor de los atajos globales está (al final, bajo la lista);
+    // en los tests no se registran en el sistema.
+    assert_eq!(vcx.debug_bounds("shortcuts-global").is_some(), cfg!(not(target_os = "macos")));
+    main.update(&mut vcx, |m, cx| m.set_global_shortcuts(true, cx));
+    assert!(main.read_with(&vcx, |m, _| m.config.ui.shortcuts.global && m.global_shortcuts_error.is_none()));
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// Modo estudio: elegir otra escena la prepara en el preview sin sacarla en
+/// directo; «Pasar a directo» la lleva al programa. Al salir se queda la que
+/// está en directo.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn studio_mode_prepares_a_scene_before_it_goes_live(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.scenes.push(crate::config::Scene::new("Segunda"));
+    let (first, second) = (config.scenes[0].id, config.scenes[1].id);
+    config.active_scene = first;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("studio-go-live").is_none(), "sin modo estudio no hay botón");
+    let toggle = vcx.debug_bounds("studio-toggle").expect("botón de modo estudio");
+    vcx.simulate_click(toggle.center(), gpui_kit::Modifiers::none());
+    main.update(&mut vcx, |m, cx| m.focus_scene(second, cx));
+    let program = |vcx: &gpui_kit::VisualTestContext| main.read_with(vcx, |m, _| m.engine.program_scene());
+    assert_eq!(program(&vcx), first, "la elegida no sale en directo");
+    assert_eq!(main.read_with(&vcx, |m, _| m.config.active_scene), second, "se edita la elegida");
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let go = vcx.debug_bounds("studio-go-live").expect("botón para pasarla a directo");
+    vcx.simulate_click(go.center(), gpui_kit::Modifiers::none());
+    assert_eq!(program(&vcx), second, "ahora sí");
+    // El atajo de «Pasar a directo» hace lo mismo.
+    cx.update(|cx| super::bind_keys(cx, &Default::default()));
+    main.update(&mut vcx, |m, cx| m.focus_scene(first, cx));
+    assert_eq!(program(&vcx), second);
+    vcx.simulate_keystrokes("ctrl-shift-t");
+    assert_eq!(program(&vcx), first, "con Ctrl+Mayús+T");
+    main.update(&mut vcx, |m, cx| m.focus_scene(second, cx));
+    main.update(&mut vcx, |m, cx| m.toggle_studio(cx));
+    assert_eq!(main.read_with(&vcx, |m, _| (m.studio_program, m.config.active_scene)), (None, first), "al salir se queda la de directo");
+    assert_eq!(program(&vcx), first);
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}

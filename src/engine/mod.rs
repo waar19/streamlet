@@ -40,23 +40,25 @@ pub(super) fn frame_timings_enabled() -> bool {
 
 /// Arranca la captura de vídeo para `key`. La sesión se detiene al soltar el valor devuelto.
 /// `control` sólo se usa con vídeos: su audio y si se repite. `consuming` indica
-/// si alguien usa los frames (las páginas web no se capturan si no).
+/// si alguien usa los frames (las páginas web no se capturan si no); `shown`,
+/// si además la escena las muestra (las pantallas en espera van a 1 fps).
 pub fn start_capture(
     key: &CaptureKey,
     slot: Arc<FrameSlot>,
     video: &VideoSettings,
     control: Option<Arc<media::VideoControl>>,
     consuming: &Arc<AtomicBool>,
+    shown: &Arc<AtomicBool>,
 ) -> Arc<dyn Any + Send + Sync> {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
     match key {
         CaptureKey::Display { display, cursor } => {
             let target = ScreenTarget::Display { display: display.clone(), cursor: *cursor };
-            Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
+            Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(shown.clone())))
         }
         CaptureKey::Window(id) => {
             let target = ScreenTarget::Window(*id);
-            Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
+            Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(shown.clone())))
         }
         CaptureKey::Camera(device) => {
             Arc::new(AvCapture::camera(device, slot, (video.camera_height(), video.fps), consuming.clone()))

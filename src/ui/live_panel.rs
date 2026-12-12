@@ -290,7 +290,7 @@ impl LivePanel {
         self.tags.update(cx, |s, cx| s.set_value(info.tags.join(", "), window, cx));
         self.language = if info.broadcaster_language.is_empty() { "other".into() } else { info.broadcaster_language };
         self.category_pick =
-            (!info.game_id.is_empty()).then(|| api::Category { id: info.game_id, name: info.game_name });
+            (!info.game_id.is_empty()).then_some(api::Category { id: info.game_id, name: info.game_name });
         self.results.clear();
         self.searching = false;
         self.form_error = None;
@@ -354,8 +354,15 @@ impl LivePanel {
             this.chat.update(cx, |c, cx| c.push(chat::Line::Error(text.into()), cx));
         };
         let mut sent = false;
+        // Un comando sin Twitch no va a ningún sitio: un solo aviso y ya.
         if command && !route.contains(&Platform::Twitch) {
-            error(self, tr("Los comandos sólo funcionan en el chat de Twitch", "Commands only work in the Twitch chat"), cx);
+            let text = if self.twitch.read(cx).expired {
+                session_expired()
+            } else {
+                tr("Los comandos sólo funcionan en el chat de Twitch", "Commands only work in the Twitch chat")
+            };
+            error(self, text, cx);
+            return;
         }
         for platform in &route {
             match platform {
@@ -1349,6 +1356,47 @@ mod tests {
 
     /// Un error de YouTube (cuota agotada, directo no encontrado…) se avisa
     /// aunque su chat aún no se muestre: sin directo no hay pestaña.
+    /// Un comando sin ningún chat donde escribir da un solo error, no dos.
+    #[gpui_kit::test]
+    fn a_command_without_chats_shows_one_error(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut config = config_with_accounts();
+        config.twitch = None;
+        config.youtube = None;
+        config.kick = None;
+        // Leyendo un canal de Kick el panel se ve, pero no se puede escribir.
+        config.kick_channel = "brako".into();
+        config.ui.twitch_panel = true;
+        let (handle, shell) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Shell::new(config, window, cx))
+                })
+            })
+            .expect("open window");
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        let (main, panel) = shell.read_with(cx, |s, _| (s.main().clone(), s.chat_panel().cloned()));
+        let panel = panel.expect("panel");
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |p, cx| {
+                p.message.update(cx, |s, cx| s.set_value("/slow 10", window, cx));
+                p.send(window, cx);
+            });
+        })
+        .unwrap();
+        let errors: Vec<String> = main.read_with(cx, |m, cx| {
+            m.chat.read(cx).lines().iter().filter_map(|l| match &l.line {
+                Line::Error(e) => Some(e.clone()),
+                _ => None,
+            }).collect()
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        main.update(cx, |m, _| m.engine.shutdown());
+    }
+
     #[gpui_kit::test]
     fn a_youtube_error_is_shown_without_its_chat(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1759,7 +1807,7 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
-            crate::ui::bind_keys(cx);
+            crate::ui::bind_keys(cx, &Default::default());
         });
         let config = config_with_accounts();
         let (handle, shell) = cx

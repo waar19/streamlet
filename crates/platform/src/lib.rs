@@ -49,6 +49,9 @@ pub mod vision;
 pub mod vt;
 #[cfg(target_os = "macos")]
 pub mod web;
+#[cfg(target_os = "macos")]
+#[path = "linux/global_shortcuts.rs"]
+pub mod global_shortcuts;
 
 // En el resto de sistemas, la misma API con lo que ya se puede hacer allí (la
 // fase 0 del port a Linux: la app compila y abre, sin captura ni codificación).
