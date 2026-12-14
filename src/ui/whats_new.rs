@@ -52,11 +52,63 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.0", items: release_0_8_0 },
     Release { version: "0.7.0", items: release_0_7_0 },
     Release { version: "0.6.0", items: release_0_6_0 },
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_0() -> Vec<Item> {
+    use Kind::{Fixed, Improved, New};
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = Vec::new();
+    if cfg!(windows) {
+        items.push(item(
+            New,
+            || super::twitch::lucide("refresh-cw"),
+            ["Actualizaciones desde la app", "Updates from the app"],
+            "Cuando sale una versión nueva, Streamlet te avisa con «Actualizar»: la descarga, comprueba que es la publicada y, con «Reiniciar y actualizar», se instala sola y se vuelve a abrir. Nunca en directo ni grabando. El instalador también sabe si ya la tienes y dice «Actualizar».",
+            "When a new version is out, Streamlet tells you with “Update”: it downloads it, checks it's the published one and, with “Restart and update”, installs itself and reopens. Never while streaming or recording. The installer also knows if you already have it and says “Update”.",
+        ));
+        items.push(item(
+            Fixed,
+            || AppIcon::Volume.icon(),
+            ["Sin chasquidos en el audio del PC", "No more crackles in your PC audio"],
+            "En portátiles con dos gráficas, el audio de los auriculares podía chasquear mientras Streamlet estaba abierto. Ahora la imagen se compone en la gráfica que dibuja tu pantalla y Streamlet no toca la latencia del audio del sistema.",
+            "On laptops with two graphics cards, headphone audio could crackle while Streamlet was open. Now the image is composed on the graphics card that drives your screen and Streamlet leaves the system audio latency alone.",
+        ));
+        items.push(item(
+            Improved,
+            || AppIcon::Monitor.icon(),
+            ["La mitad de procesador", "Half the CPU"],
+            "Componer en la gráfica de la pantalla evita copiar cada imagen entre las dos gráficas: emitiendo, Streamlet gasta más o menos la mitad de procesador que antes.",
+            "Composing on the screen's graphics card avoids copying every frame between the two cards: while streaming, Streamlet uses about half the CPU it used before.",
+        ));
+        items.push(item(
+            Fixed,
+            || AppIcon::Monitor.icon(),
+            ["La ventana se arrastra y se cierra desde arriba", "Drag and close the window from the top"],
+            "A veces la barra de título dejaba de responder: no se podía mover la ventana a otra pantalla ni cerrarla con la X.",
+            "Sometimes the title bar stopped responding: you couldn't move the window to another screen or close it with the X.",
+        ));
+        items.push(item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["El codificador de la gráfica, más fiable", "A more reliable graphics card encoder"],
+            "Si NVENC falla, el directo pasa a AMD AMF antes que al procesador, y abrir el micrófono ya no congela la ventana al arrancar.",
+            "If NVENC fails, the stream switches to AMD AMF before the CPU, and opening the microphone no longer freezes the window at startup.",
+        ));
+    }
+    items.push(item(
+        Fixed,
+        || AppIcon::Monitor.icon(),
+        ["Un driver atascado ya no bloquea el arranque", "A stuck driver no longer blocks startup"],
+        "Al arrancar, Streamlet prueba qué codificadores de vídeo funcionan. Si el driver de la gráfica no contesta, a los 15 s se da ese codificador por no disponible y se sigue con los demás.",
+        "At startup, Streamlet tests which video encoders work. If the graphics driver doesn't answer, after 15 s that encoder counts as unavailable and the rest carry on.",
+    ));
+    items
+}
 
 fn release_0_7_0() -> Vec<Item> {
     use Kind::{Fixed, Improved, New};
@@ -729,10 +781,20 @@ mod tests {
     }
 
     #[test]
+    fn news_for_0_8_0_tell_about_updates() {
+        assert_eq!(RELEASES[0].version, "0.8.0", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0", "y es la de la app");
+        let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        assert!(titles.iter().any(|t| t.contains("codificadores") || t.contains("driver")), "{titles:?}");
+        if cfg!(windows) {
+            assert!(titles.contains(&"Actualizaciones desde la app"), "{titles:?}");
+            assert!(titles.iter().any(|t| t.contains("chasquidos")), "{titles:?}");
+        }
+    }
+
+    #[test]
     fn news_for_0_7_0_tell_about_web_pages_and_the_cutout() {
-        assert_eq!(RELEASES[0].version, "0.7.0", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.0", "y es la de la app");
-        let items = (RELEASES[0].items)();
+        let items = (release("0.7.0").items)();
         let text: Vec<String> = items.iter().map(|i| format!("{} {}", i.title[0], i.detail[0]).to_lowercase()).collect();
         assert!(text.iter().any(|t| t.contains("revisa la dirección") || t.contains("antes de emitir")), "{text:?}");
         if !cfg!(target_os = "macos") {

@@ -1,13 +1,14 @@
 # Compila la app para Windows y la empaqueta como ZIP portable e instalador
-# (scripts/package-windows.ps1). Con una etiqueta `streamlet-v*`, además, los
-# sube a su release.
+# (scripts/package-windows.ps1) para comprobar que compila. Las releases se
+# publican a mano desde el equipo con lo ya probado (`gh release create`), así
+# que una etiqueta `streamlet-v*` no la dispara: subiría sus propios archivos
+# encima. Lanzada a mano sobre una etiqueta, sí los sube a su release.
 name: Windows
 
 on:
   workflow_dispatch:
   push:
     branches: [linux-port-phase0]
-    tags: ["streamlet-v*"]
 
 permissions:
   contents: write
