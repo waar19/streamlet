@@ -95,6 +95,13 @@ fn release_0_7_0() -> Vec<Item> {
         "In Settings → Output → Network you pick the mode. If the upload can't carry everything, Gaming keeps 60 fps and Work or Talk keep the resolution at 30 fps, so text and faces stay sharp. In Gaming, while you play with Streamlet in the background, the preview drops to 15 fps and leaves the graphics card to the game.",
     ));
     items.push(item(
+        New,
+        || AppIcon::Volume.icon(),
+        ["Un Chrome para el directo, con su propio canal", "A Chrome for the stream, with its own channel"],
+        "Chrome mezcla el sonido de todas sus pestañas. Si abres un segundo Chrome con otra carpeta de perfil (google-chrome --user-data-dir=~/.config/chrome-directo), en el mezclador sale como canal aparte, «Google Chrome (chrome-directo)», y eliges qué va al directo y qué no.",
+        "Chrome mixes the sound of all its tabs. If you open a second Chrome with another profile folder (google-chrome --user-data-dir=~/.config/chrome-directo), it shows up in the mixer as its own channel, “Google Chrome (chrome-directo)”, so you choose what goes to the stream.",
+    ));
+    items.push(item(
         Fixed,
         || AppIcon::Monitor.icon(),
         ["El diálogo para elegir ventana ya no se esconde", "The window picker no longer hides"],

@@ -166,12 +166,48 @@ pub fn app_streams() -> Vec<AppStream> {
             return Vec::new();
         }
     };
-    parse_pw_dump(&json, std::process::id())
+    parse_pw_dump(&json, std::process::id(), browser_profile)
+}
+
+/// La carpeta de datos de un navegador abierto con otro perfil
+/// (`--user-data-dir`, Chrome y los basados en Chromium). El audio sale de un
+/// proceso hijo (`--type=utility`): se sube hasta el navegador, que es quien
+/// lleva la carpeta. Sin ella, el perfil de siempre (`None`).
+#[cfg(target_os = "linux")]
+fn browser_profile(pid: u32) -> Option<String> {
+    let mut pid = pid;
+    for _ in 0..4 {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        if let Some(dir) = user_data_dir(&args) {
+            return Some(dir);
+        }
+        // El navegador mismo (sin `--type=`) y sin carpeta: el perfil de siempre.
+        if !args.iter().any(|a| a.starts_with("--type=")) {
+            return None;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // «pid (nombre) estado ppid …»: el nombre puede llevar espacios.
+        pid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+    }
+    None
+}
+
+/// El nombre de la carpeta de `--user-data-dir` (sólo el último tramo: es lo
+/// que se muestra en el mezclador).
+#[cfg(target_os = "linux")]
+fn user_data_dir(args: &[String]) -> Option<String> {
+    let value = args.iter().enumerate().find_map(|(i, arg)| match arg.strip_prefix("--user-data-dir") {
+        Some(rest) if rest.starts_with('=') => Some(rest[1..].to_string()),
+        Some("") => args.get(i + 1).cloned(),
+        _ => None,
+    })?;
+    std::path::Path::new(value.trim_end_matches('/')).file_name()?.to_str().map(str::to_string).filter(|n| !n.is_empty())
 }
 
 /// Los flujos de salida de audio de `pw-dump` (sin los del proceso `own_pid`).
 #[cfg(target_os = "linux")]
-fn parse_pw_dump(json: &[u8], own_pid: u32) -> Vec<AppStream> {
+fn parse_pw_dump(json: &[u8], own_pid: u32, profile: impl Fn(u32) -> Option<String>) -> Vec<AppStream> {
     let Ok(serde_json::Value::Array(objects)) = serde_json::from_slice::<serde_json::Value>(json) else { return Vec::new() };
     let props = |object: &serde_json::Value| object.get("info")?.get("props")?.as_object().cloned();
     // Los flujos de ALSA (Chrome, por ejemplo) no dicen su ejecutable; su cliente sí.
@@ -204,6 +240,12 @@ fn parse_pw_dump(json: &[u8], own_pid: u32) -> Vec<AppStream> {
                 None => capitalized(binary.as_deref().or(text("node.name").as_deref())?),
             };
             let app = binary.unwrap_or_else(|| name.clone()).to_lowercase();
+            // Otro perfil del navegador, otro canal: «chrome@directo», «Google Chrome (directo)».
+            let profile = number("application.process.id").and_then(|pid| u32::try_from(pid).ok()).and_then(&profile);
+            let (app, name) = match profile {
+                Some(profile) => (format!("{app}@{}", profile.to_lowercase()), format!("{name} ({profile})")),
+                None => (app, name),
+            };
             Some(AppStream { id: u32::try_from(number("object.serial")?).ok()?, app, name })
         })
         .collect();
@@ -409,7 +451,7 @@ mod app_tests {
                 "media.class": "Stream/Output/Audio", "object.serial": 4345, "client.id": 58,
                 "application.name": "PipeWire ALSA [chrome]", "node.name": "alsa_playback.chrome"}}}
         ]"#;
-        let streams = parse_pw_dump(json, 42);
+        let streams = parse_pw_dump(json, 42, |_| None);
         assert_eq!(
             streams,
             [
@@ -417,6 +459,37 @@ mod app_tests {
                 AppStream { id: 4187, app: "firefox".into(), name: "Firefox".into() },
             ]
         );
+    }
+
+    /// Un Chrome abierto con otra carpeta de datos (`--user-data-dir`) es otra
+    /// app: su propio canal en el mezclador. El de siempre no cambia de nombre.
+    #[test]
+    fn a_chrome_with_another_profile_is_another_app() {
+        let json = br#"[
+            {"id": 140, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 10, "application.name": "Google Chrome",
+                "application.process.binary": "chrome", "application.process.id": 100}}},
+            {"id": 141, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 11, "application.name": "Google Chrome",
+                "application.process.binary": "chrome", "application.process.id": 200}}}
+        ]"#;
+        let streams = parse_pw_dump(json, 1, |pid| (pid == 200).then(|| "directo".to_string()));
+        assert_eq!(
+            streams,
+            [
+                AppStream { id: 10, app: "chrome".into(), name: "Google Chrome".into() },
+                AppStream { id: 11, app: "chrome@directo".into(), name: "Google Chrome (directo)".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_profile_folder_from_the_command_line() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(user_data_dir(&args(&["chrome", "--user-data-dir=/home/a/.config/chrome-directo/"])).as_deref(), Some("chrome-directo"));
+        assert_eq!(user_data_dir(&args(&["chrome", "--user-data-dir", "/tmp/perfil 2"])).as_deref(), Some("perfil 2"));
+        assert_eq!(user_data_dir(&args(&["chrome", "--type=utility"])), None);
+        assert_eq!(user_data_dir(&args(&["chrome", "--user-data-dir="])), None);
     }
 }
 
