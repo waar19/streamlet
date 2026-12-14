@@ -212,7 +212,12 @@ pub fn start() {
         // atasca): mejor ahora que al pulsar «Iniciar transmisión».
         use super::video_encode as ve;
         for codec in [ve::Codec::H264, ve::Codec::Hevc] {
-            for backend in ve::candidates(codec, true) {
+            // Media Foundation no se prueba por adelantado: con el driver de
+            // NVIDIA, abrirlo después de haber usado NVENC hace que el proceso ya
+            // no pueda abrir más sesiones de NVENC (NV_ENC_ERR_INVALID_VERSION):
+            // la emisión se quedaba sin codificador de la gráfica. Se prueba sólo
+            // si hace falta (cuando los de cada fabricante no sirven).
+            for backend in ve::candidates(codec, true).into_iter().filter(|b| *b != ve::Backend::MediaFoundation) {
                 ve::works(backend, codec);
             }
         }
@@ -257,8 +262,10 @@ pub fn probe() -> Report {
             }
         }
     }
-    // Media Foundation usa la GPU principal: sólo si ésta no tiene la API de su fabricante.
-    if let Some(gpu) = gpus.iter_mut().find(|g| g.primary).filter(|g| g.encoders.is_empty()) {
+    // Media Foundation usa la GPU principal: sólo si ésta no tiene la API de su
+    // fabricante, y nunca con NVENC en uso (ver `start`: lo dejaría inservible).
+    let nvenc = gpus.iter().any(|g| g.encoders.iter().any(|e| e.api == Api::Nvenc));
+    if let Some(gpu) = gpus.iter_mut().find(|g| g.primary).filter(|g| g.encoders.is_empty() && !nvenc) {
         for (codec, ve_codec) in [(Codec::H264, ve::Codec::H264), (Codec::Hevc, ve::Codec::Hevc)] {
             if ve::works(Backend::MediaFoundation, ve_codec) {
                 gpu.encoders.push(Encoder { api: Api::MediaFoundation, codec, ten_bit: None, max_size: None });
