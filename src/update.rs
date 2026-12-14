@@ -274,6 +274,21 @@ mod tests {
         assert_eq!(expected_sha256(""), None);
     }
 
+    /// Contra GitHub de verdad: `cargo test --bin midulive -- --ignored update::tests::downloads`.
+    #[test]
+    #[ignore = "red"]
+    fn downloads_and_verifies_a_published_installer() {
+        let url = releases_api(crate::APP_REPO).unwrap();
+        let response = http::request("GET", &url, &[("Accept", "application/vnd.github+json")], Body::None).unwrap();
+        // La más antigua con instalador: ya publicada antes que cualquier versión de desarrollo.
+        let release = pick(&response.json().unwrap(), &tag_prefix(), (0, 0, 0)).expect("una release con instalador");
+        let mut last = 0.0;
+        let path = download(&release, &mut |f| last = f).unwrap();
+        assert!(last > 0.99, "progreso final {last}");
+        assert!(std::fs::metadata(&path).unwrap().len() > 10_000_000);
+        let _ = std::fs::remove_dir_all(download_dir());
+    }
+
     #[test]
     fn hashes_while_writing() {
         let mut out = Hashing { inner: Vec::new(), hasher: Sha256::new() };
