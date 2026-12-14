@@ -2674,7 +2674,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         }
         let chat_messages = inner.chat_messages.lock().clone();
         let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
-        let preview_size = inner.preview_size.lock().map(|size| video.preview_size(size));
+        let preview_size = inner.preview_size.lock().map(|size| video.preview_size(size, any_live));
         let mut new_preview: [Option<PixelBuffer>; 2] = [None, None];
 
         let mut program = Duration::ZERO;

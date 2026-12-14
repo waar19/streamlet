@@ -43,7 +43,7 @@ gstreamer-video = "0.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Portal de captura de pantalla (la misma versión que usa GPUI en Linux).
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast", "global_shortcuts"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast", "global_shortcuts", "inhibit", "realtime"] }
 pollster = "0.4"
 # Esperar a la vez los atajos del portal y la señal de pararlos.
 futures-channel = "0.3"

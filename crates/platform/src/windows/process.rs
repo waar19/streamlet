@@ -5,7 +5,8 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, TerminateProcess,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+    TerminateProcess,
 };
 
 /// Ejecuta `work` en un hilo propio llamado `name`, con captura de pánicos.
@@ -40,13 +41,44 @@ pub enum ThreadQos {
     Utility,
 }
 
-/// Prioridad del hilo actual según su clase: las tareas de fondo, por debajo de la normal.
+/// Prioridad del hilo actual según su clase. Los hilos con plazo de cada
+/// frame (composición, mezcla de audio) se registran en el planificador
+/// multimedia (MMCSS, como hace OBS): así un juego que llena la CPU no les
+/// quita el turno. Sin MMCSS, prioridad por encima de la normal. Las tareas
+/// de fondo, por debajo.
 pub fn set_thread_qos(qos: ThreadQos) -> bool {
     match qos {
-        ThreadQos::UserInteractive | ThreadQos::UserInitiated => true,
+        ThreadQos::UserInteractive => {
+            let audio = std::thread::current().name().is_some_and(|n| n.contains("audio"));
+            mmcss_register(mmcss_task(audio))
+                // SAFETY: el pseudo-handle del hilo actual.
+                || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 }
+        }
+        ThreadQos::UserInitiated => true,
         // SAFETY: el pseudo-handle del hilo actual.
         ThreadQos::Utility => unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 },
     }
+}
+
+/// La tarea de MMCSS para un hilo con plazo: el audio, la de audio profesional.
+fn mmcss_task(audio: bool) -> &'static str {
+    if audio { "Pro Audio" } else { "Capture" }
+}
+
+/// Registra el hilo actual en MMCSS para toda su vida (el registro se
+/// deshace solo al terminar el hilo).
+fn mmcss_register(task: &str) -> bool {
+    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    let wide: Vec<u16> = task.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut index = 0u32;
+    // SAFETY: nombre de tarea en UTF-16 terminado en nulo y un índice que el sistema rellena.
+    let handle = unsafe { AvSetMmThreadCharacteristicsW(wide.as_ptr(), &mut index) };
+    if handle.is_null() {
+        log::info!("MMCSS no disponible para «{task}»");
+        return false;
+    }
+    log::info!("Hilo registrado en MMCSS («{task}»)");
+    true
 }
 
 /// Memoria residente del proceso (el *working set*), en bytes.
@@ -89,12 +121,124 @@ fn memory() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
-/// Mientras dura, el sistema no debería suspenderse. Todavía no hace nada en Windows.
-pub struct Activity;
+/// Mientras dura (un directo o una grabación):
+/// - el sistema no se suspende y, con `keep_display`, la pantalla no se apaga
+///   (apagada, la captura de pantalla se para);
+/// - Windows 11 no frena el proceso con EcoQoS al minimizarlo o taparlo con
+///   el juego (bajaría su CPU y estiraría los temporizadores);
+/// - la GPU atiende antes al proceso (prioridad alta, la que usa OBS): con un
+///   juego que la llena, la composición no se queda esperando turno.
+pub struct Activity {
+    request: windows_sys::Win32::Foundation::HANDLE,
+    types: Vec<windows_sys::Win32::System::Power::POWER_REQUEST_TYPE>,
+}
+
+// SAFETY: el handle de la petición de energía es del proceso, no del hilo.
+unsafe impl Send for Activity {}
+unsafe impl Sync for Activity {}
 
 impl Activity {
-    pub fn begin(_keep_display: bool, _reason: &str) -> Self {
-        Self
+    pub fn begin(keep_display: bool, reason: &str) -> Self {
+        use windows_sys::Win32::System::Power::{PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest};
+        use windows_sys::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+        let mut text: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+        let context = REASON_CONTEXT {
+            Version: 0, // POWER_REQUEST_CONTEXT_VERSION
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 { SimpleReasonString: text.as_mut_ptr() },
+        };
+        // SAFETY: contexto con un texto UTF-16 terminado en nulo que vive durante la llamada.
+        let request = unsafe { PowerCreateRequest(&context) };
+        let mut types = Vec::new();
+        if !request.is_null() && request != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            let wanted = if keep_display { vec![PowerRequestSystemRequired, PowerRequestDisplayRequired] } else { vec![PowerRequestSystemRequired] };
+            for kind in wanted {
+                // SAFETY: handle recién creado y un tipo de petición válido.
+                if unsafe { PowerSetRequest(request, kind) } != 0 {
+                    types.push(kind);
+                }
+            }
+            log::info!("Reposo bloqueado mientras se emite o graba (pantalla: {keep_display})");
+        } else {
+            log::info!("No se pudo bloquear el reposo");
+        }
+        set_power_throttling(false);
+        set_gpu_priority(GPU_PRIORITY_HIGH);
+        Self { request, types }
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Power::PowerClearRequest;
+        if !self.request.is_null() && self.request != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            for kind in &self.types {
+                // SAFETY: el handle de `begin` y un tipo que se activó con él.
+                unsafe { PowerClearRequest(self.request, *kind) };
+            }
+            // SAFETY: el handle es nuestro y no se vuelve a usar.
+            unsafe { CloseHandle(self.request) };
+        }
+        set_power_throttling(true);
+        set_gpu_priority(GPU_PRIORITY_NORMAL);
+    }
+}
+
+/// EcoQoS: `allow` false lo desactiva para el proceso (y respeta la
+/// resolución de temporizador que se pida); true se lo devuelve a Windows.
+fn set_power_throttling(allow: bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let control = if allow { 0 } else { PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION };
+    let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: control, StateMask: 0 };
+    // SAFETY: estructura del tipo y tamaño que pide la clase `ProcessPowerThrottling`.
+    let ok = unsafe {
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const state).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32)
+    };
+    if ok == 0 && !allow {
+        log::info!("No se pudo desactivar EcoQoS (Windows anterior a 10 1709)");
+    }
+}
+
+/// Clases de `D3DKMT_SCHEDULINGPRIORITYCLASS`.
+const GPU_PRIORITY_NORMAL: i32 = 2;
+const GPU_PRIORITY_HIGH: i32 = 4;
+
+/// Prioridad del proceso en el planificador de la GPU (WDDM; vale para
+/// Vulkan, D3D y los codificadores). `HIGH` no pide privilegios de administrador.
+fn set_gpu_priority(class: i32) {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type SetClass = unsafe extern "system" fn(windows_sys::Win32::Foundation::HANDLE, i32) -> i32;
+    let name: Vec<u16> = "gdi32.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: nombre de DLL del sistema en UTF-16 terminado en nulo.
+    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    if module.is_null() {
+        return;
+    }
+    // SAFETY: módulo cargado y nombre de función terminado en nulo.
+    let Some(function) = (unsafe { GetProcAddress(module, c"D3DKMTSetProcessSchedulingPriorityClass".as_ptr().cast()) }) else {
+        return;
+    };
+    // SAFETY: la firma documentada de `D3DKMTSetProcessSchedulingPriorityClass`.
+    let set: SetClass = unsafe { std::mem::transmute(function) };
+    // SAFETY: el pseudo-handle del proceso actual y una clase válida.
+    let status = unsafe { set(GetCurrentProcess(), class) };
+    if status != 0 {
+        log::info!("No se pudo cambiar la prioridad de GPU (NTSTATUS {status:#x})");
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::mmcss_task;
+
+    #[test]
+    fn deadline_threads_use_the_right_mmcss_task() {
+        assert_eq!(mmcss_task(true), "Pro Audio");
+        assert_eq!(mmcss_task(false), "Capture");
     }
 }
 

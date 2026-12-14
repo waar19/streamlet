@@ -33,14 +33,64 @@ pub enum ThreadQos {
 }
 
 /// Prioridad del hilo actual según su clase. Un proceso sin privilegios sólo
-/// puede bajarla, así que las clases con plazo se quedan con la normal.
+/// puede bajarla: los hilos con plazo de cada frame (composición, mezcla de
+/// audio) la piden más alta al portal Realtime, que se la pide a rtkit (lo
+/// mismo que hace PipeWire). Así un juego que llena la CPU no les quita el
+/// turno. Si no hay portal, se quedan con la normal.
 pub fn set_thread_qos(qos: ThreadQos) -> bool {
     let nice = match qos {
-        ThreadQos::UserInteractive | ThreadQos::UserInitiated => return true,
+        ThreadQos::UserInteractive => {
+            request_high_priority(current_tid());
+            return true;
+        }
+        ThreadQos::UserInitiated => return true,
         ThreadQos::Utility => 5,
     };
     // SAFETY: con `who` 0 sólo cambia la prioridad del hilo que llama.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0 }
+}
+
+/// La prioridad que se pide para los hilos con plazo (como el servidor de audio).
+const HIGH_PRIORITY_NICE: i32 = -11;
+
+fn current_tid() -> u64 {
+    // SAFETY: `gettid` no tiene requisitos.
+    unsafe { libc::gettid() as u64 }
+}
+
+/// Nice que se pide, dentro del mínimo que permite rtkit.
+fn high_priority_nice(min_nice: i32) -> i32 {
+    HIGH_PRIORITY_NICE.max(min_nice).min(0)
+}
+
+/// Turno para hablar con el portal: dos peticiones a la vez (composición y
+/// audio arrancan juntos) dejaban una colgada para siempre al abrir la
+/// conexión con él.
+fn portal_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pide en otro hilo (D-Bus puede tardar) subir la prioridad del hilo `tid`.
+fn request_high_priority(tid: u64) {
+    let pid = std::process::id();
+    let spawned = std::thread::Builder::new().name("midulive-priority".into()).spawn(move || {
+        let _turn = portal_turn();
+        let result: Result<i32, ashpd::Error> = pollster::block_on(async move {
+            let portal = ashpd::desktop::realtime::Realtime::new().await?;
+            let min = portal.min_nice_level().await.map(|n| -(n as i64) as i32).unwrap_or(HIGH_PRIORITY_NICE);
+            let nice = high_priority_nice(min);
+            portal.max_thread_high_priority_with_pid(pid, tid, nice).await?;
+            Ok(nice)
+        });
+        match result {
+            Ok(nice) => log::info!("Prioridad alta para el hilo {tid} (nice {nice})"),
+            Err(e) => log::info!("Sin prioridad alta para el hilo {tid}: {e}"),
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("No se pudo pedir la prioridad alta: {e}");
+    }
 }
 
 /// Memoria residente del proceso, en bytes.
@@ -108,11 +158,67 @@ fn mem_info(key: &str) -> Option<u64> {
 
 /// Mientras dura, el sistema no debería suspenderse. Todavía no hace nada en Linux
 /// (pendiente: inhibir el reposo con el portal Inhibit de xdg-desktop-portal).
-pub struct Activity;
+/// Mientras dura, el escritorio no suspende el equipo ni (con `keep_display`)
+/// apaga la pantalla por inactividad: apagada, la captura se queda en negro.
+/// Va por el portal Inhibit, que lo entiende GNOME, KDE y los demás.
+pub struct Activity {
+    stop: Option<futures_channel::oneshot::Sender<()>>,
+}
 
 impl Activity {
-    pub fn begin(_keep_display: bool, _reason: &str) -> Self {
-        Self
+    pub fn begin(keep_display: bool, reason: &str) -> Self {
+        use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
+        let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+        let reason = reason.to_string();
+        let spawned = std::thread::Builder::new().name("midulive-inhibit".into()).spawn(move || {
+            let mut flags = ashpd::enumflags2::BitFlags::from(InhibitFlags::Suspend);
+            if keep_display {
+                flags |= InhibitFlags::Idle;
+            }
+            let opened = {
+                let _turn = portal_turn();
+                pollster::block_on(async {
+                    let proxy = InhibitProxy::new().await?;
+                    proxy.inhibit(None, flags, InhibitOptions::default().set_reason(reason.as_str())).await
+                })
+            };
+            let result = opened.and_then(|request| {
+                log::info!("Reposo bloqueado mientras se emite o graba (pantalla: {keep_display})");
+                // Hasta que se suelte la actividad (o se caiga el emisor).
+                pollster::block_on(async move {
+                    let _ = stopped.await;
+                    request.close().await
+                })
+            });
+            if let Err(e) = result {
+                log::info!("No se pudo bloquear el reposo: {e}");
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("No se pudo bloquear el reposo: {e}");
+        }
+        Self { stop: Some(stop) }
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::high_priority_nice;
+
+    /// Se pide -11 salvo que rtkit permita menos; nunca por encima de 0.
+    #[test]
+    fn the_requested_nice_respects_rtkit() {
+        assert_eq!(high_priority_nice(-15), -11);
+        assert_eq!(high_priority_nice(-5), -5);
+        assert_eq!(high_priority_nice(3), 0);
     }
 }
 

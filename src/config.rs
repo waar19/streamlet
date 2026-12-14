@@ -462,6 +462,8 @@ impl Default for VideoSettings {
 
 /// El lado largo de la vista previa en modo «equipo modesto».
 const LIGHT_PREVIEW_LONG_SIDE: u32 = 960;
+/// Lado largo de la vista previa en directo con el ahorro activado.
+const LIVE_PREVIEW_LONG_SIDE: u32 = 1280;
 /// El alto de la cámara en modo «equipo modesto».
 const LIGHT_CAMERA_HEIGHT: u32 = 720;
 
@@ -478,13 +480,21 @@ impl VideoSettings {
     }
 
     /// El tamaño de la vista previa que pide la ventana, reducido en modo
-    /// «equipo modesto» (escalar y copiar menos píxeles por frame).
-    pub fn preview_size(&self, (w, h): (u32, u32)) -> (u32, u32) {
+    /// «equipo modesto» y, en directo con el ahorro de la vista previa, a
+    /// 1280 px de lado (escalar y copiar menos píxeles por frame).
+    pub fn preview_size(&self, (w, h): (u32, u32), live: bool) -> (u32, u32) {
+        let limit = if self.light_mode {
+            LIGHT_PREVIEW_LONG_SIDE
+        } else if live && self.eco_preview {
+            LIVE_PREVIEW_LONG_SIDE
+        } else {
+            return (w, h);
+        };
         let long = w.max(h);
-        if !self.light_mode || long <= LIGHT_PREVIEW_LONG_SIDE {
+        if long <= limit {
             return (w, h);
         }
-        let scale = |v: u32| (v as u64 * LIGHT_PREVIEW_LONG_SIDE as u64 / long as u64).max(1) as u32;
+        let scale = |v: u32| (v as u64 * limit as u64 / long as u64).max(1) as u32;
         (scale(w), scale(h))
     }
 }
@@ -3357,9 +3367,25 @@ mod light_mode_tests {
         let video = VideoSettings::default();
         assert!(!video.light_mode);
         assert_eq!(video.camera_height(), 1080);
-        assert_eq!(video.preview_size((1920, 1080)), (1920, 1080));
+        assert_eq!(video.preview_size((1920, 1080), false), (1920, 1080));
         let no_eco = VideoSettings { eco_preview: false, ..video };
         assert!(!no_eco.eco());
+    }
+
+    /// En directo, con el ahorro de la vista previa (por defecto), no se
+    /// copian más de 1280 px de lado por frame: en una pantalla grande la
+    /// vista previa a tamaño físico eran 8 MB por imagen, cuatro veces.
+    #[test]
+    fn a_live_preview_is_capped_with_eco() {
+        let video = VideoSettings::default();
+        assert_eq!(video.preview_size((1920, 1080), false), (1920, 1080), "sin directo, a tamaño real");
+        assert_eq!(video.preview_size((1920, 1080), true), (1280, 720));
+        assert_eq!(video.preview_size((1080, 1920), true), (720, 1280));
+        assert_eq!(video.preview_size((1200, 675), true), (1200, 675), "ya cabe");
+        let no_eco = VideoSettings { eco_preview: false, ..video };
+        assert_eq!(no_eco.preview_size((1920, 1080), true), (1920, 1080), "sin ahorro, a tamaño real");
+        let light = VideoSettings { light_mode: true, ..video };
+        assert_eq!(light.preview_size((1920, 1080), true), (960, 540), "el modo modesto manda");
     }
 
     #[test]
@@ -3367,9 +3393,9 @@ mod light_mode_tests {
         let video = VideoSettings { light_mode: true, eco_preview: false, ..Default::default() };
         assert!(video.eco(), "vista previa a 30 fps aunque el ahorro esté apagado");
         assert_eq!(video.camera_height(), 720);
-        assert_eq!(video.preview_size((1920, 1080)), (960, 540));
-        assert_eq!(video.preview_size((540, 960)), (540, 960), "ya cabe");
-        assert_eq!(video.preview_size((1080, 1920)), (540, 960));
+        assert_eq!(video.preview_size((1920, 1080), false), (960, 540));
+        assert_eq!(video.preview_size((540, 960), false), (540, 960), "ya cabe");
+        assert_eq!(video.preview_size((1080, 1920), false), (540, 960));
         let small = VideoSettings { light_mode: true, width: 1280, height: 720, ..Default::default() };
         assert_eq!(small.camera_height(), 720);
         let vertical = VideoSettings { light_mode: true, width: 1080, height: 1920, ..Default::default() };

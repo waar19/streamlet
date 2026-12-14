@@ -319,3 +319,21 @@ visibles; atajo del micrófono y retraso del micrófono.
 ### Clips
 - Arreglado en 0.6.0: activar/parar «Pistas separadas» en directo ya no
   rehace la mezcla, así que los clips no tienen hueco de audio.
+
+## x264: `tune=zerolatency` se queda (medido el 13-12-2026)
+
+Quitarlo activa lookahead y mbtree, que en teoría dan más calidad por bit en
+RTMP. Medido con `gst-launch` y los ajustes de la app (CBR, sin B-frames, GOP
+2 s, veryfast) sobre dos escenas sintéticas de 720p60 (fractal con zoom y
+carta de ajuste), SSIM frente al original:
+
+| Escena  | kbps | zerolatency | sin él | CPU extra sin él |
+|---------|------|-------------|--------|------------------|
+| fractal | 2500 | 0,8606      | 0,8649 | +12 %            |
+| fractal | 6000 | 0,9008      | 0,9019 | +7 %             |
+| carta   | 2500 | 0,9595      | 0,9631 | +16 %            |
+| carta   | 6000 | 0,9715      | 0,9726 | +12 %            |
+
++0,1 a +0,4 dB de SSIM a cambio de un 7-16 % más de CPU, justo en los equipos
+sin gráfica que usan x264: no compensa. Pendiente repetirlo con una partida
+real (HUD quieto + fondo en movimiento, donde mbtree puede rendir más).
