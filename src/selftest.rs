@@ -7,6 +7,7 @@
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
 //! [--system-audio] mezcla también el audio del sistema (sin capturar la pantalla).
 //! [--app NOMBRE] canal propio para el audio de una app («chrome», «pw-play»…).
+//! [--video-full] el vídeo de --video llena el lienzo (ver scripts/bench-network.sh).
 //! Con cualquiera de los dos no se mezcla el tono de prueba.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
@@ -139,7 +140,11 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(path) = value_of("--video") {
         // Vídeo en bucle en el cuadrante inferior derecho; su audio sustituye al tono de prueba.
         let mut src = Source::new("Vídeo", SourceKind::Video { path, looping: true, muted: false }, canvas);
-        (src.x, src.y, src.w, src.h) = (640.0, 360.0, 640.0, 360.0);
+        let (w, h) = (canvas.0 as f32, canvas.1 as f32);
+        // --video-full: llena el lienzo (el banco de red necesita un vídeo que
+        // ocupe todo el bitrate; una escena de colores planos casi no ocupa).
+        (src.x, src.y, src.w, src.h) =
+            if args.iter().any(|a| a == "--video-full") { (0.0, 0.0, w, h) } else { (w / 2.0, h / 2.0, w / 2.0, h / 2.0) };
         scene.sources.push(src);
     }
     if args.iter().any(|a| a == "--countdown") {
