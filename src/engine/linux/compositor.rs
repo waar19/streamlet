@@ -315,8 +315,9 @@ fn close_gpu_gate() {
 
 impl MetalResources {
     /// El dispositivo de la GPU, uno para todo el proceso (los compositores lo
-    /// comparten). Usa la GPU dedicada si la hay (la de NVENC);
-    /// `MIDULIVE_GPU=integrated` prefiere la integrada (gasta menos batería).
+    /// comparten). En Windows, la que dibuja el escritorio principal; en
+    /// Linux, la dedicada si la hay. `MIDULIVE_GPU=integrated` prefiere la
+    /// integrada y `MIDULIVE_GPU=dedicated`, la dedicada.
     ///
     /// No se destruye nunca: al soltar la instancia de Vulkan, el cargador
     /// descarga el controlador y el de NVIDIA corrompe la memoria al desmontarse
@@ -333,7 +334,17 @@ impl MetalResources {
     }
 
     fn open() -> Option<Gpu> {
-        let low_power = std::env::var("MIDULIVE_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("integrated"));
+        let choice = std::env::var("MIDULIVE_GPU").unwrap_or_default().to_ascii_lowercase();
+        let low_power = choice == "integrated";
+        // En Windows, la que dibuja el escritorio: las capturas (DWM) ya viven
+        // en ella. En un portátil con dos gráficas, componer en la dedicada
+        // cuesta más CPU (copias entre gráficas) y la despierta 30 veces por
+        // segundo; sus cambios de estado de energía provocan chasquidos de
+        // audio en muchos portátiles. `MIDULIVE_GPU=dedicated` fuerza la dedicada.
+        #[cfg(windows)]
+        let primary = (choice.is_empty()).then(platform::hw::primary_gpu_name).flatten();
+        #[cfg(not(windows))]
+        let primary: Option<String> = None;
         // Vulkan; OpenGL sólo si no hay (abrir EGL sin usarlo deja errores al salir).
         let (instance, adapter) = [wgpu::Backends::VULKAN, wgpu::Backends::GL]
             .into_iter()
@@ -342,6 +353,14 @@ impl MetalResources {
                     backends,
                     ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
                 });
+                let on_primary = primary.as_deref().and_then(|name| {
+                    pollster::block_on(instance.enumerate_adapters(backends))
+                        .into_iter()
+                        .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu && a.get_info().name.trim() == name.trim())
+                });
+                if let Some(adapter) = on_primary {
+                    return Some((instance, adapter));
+                }
                 let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: if low_power { wgpu::PowerPreference::LowPower } else { wgpu::PowerPreference::HighPerformance },
                     force_fallback_adapter: false,

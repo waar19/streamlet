@@ -242,6 +242,13 @@ pub fn report_blocking() -> &'static Report {
     })
 }
 
+/// Nombre de la tarjeta gráfica que dibuja el escritorio principal (la
+/// primera de DXGI). Rápido: no prueba codificadores.
+#[cfg(windows)]
+pub fn primary_gpu_name() -> Option<String> {
+    windows_gpus::list().into_iter().find(|g| g.primary).map(|g| g.name)
+}
+
 /// Detecta todo ahora. En Windows, de momento, sólo si está x264.
 #[cfg(windows)]
 pub fn probe() -> Report {

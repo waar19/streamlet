@@ -60,9 +60,11 @@ pub fn set_thread_qos(qos: ThreadQos) -> bool {
     }
 }
 
-/// La tarea de MMCSS para un hilo con plazo: el audio, la de audio profesional.
+/// La tarea de MMCSS para un hilo con plazo. El mezclador, «Audio» (como
+/// OBS): «Pro Audio» lo pondría por encima del motor de audio de Windows,
+/// y la mezcla (con el codificador AAC) no necesita tanto: tiene 50 ms de margen.
 fn mmcss_task(audio: bool) -> &'static str {
-    if audio { "Pro Audio" } else { "Capture" }
+    if audio { "Audio" } else { "Capture" }
 }
 
 /// Registra el hilo actual en MMCSS para toda su vida (el registro se
@@ -237,7 +239,7 @@ mod priority_tests {
 
     #[test]
     fn deadline_threads_use_the_right_mmcss_task() {
-        assert_eq!(mmcss_task(true), "Pro Audio");
+        assert_eq!(mmcss_task(true), "Audio");
         assert_eq!(mmcss_task(false), "Capture");
     }
 }
