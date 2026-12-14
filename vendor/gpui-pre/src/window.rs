@@ -1144,6 +1144,7 @@ impl FrameIndex for PaintIndex {
             self.mouse_listeners_index,
             self.input_handlers_index,
             self.cursor_styles_index,
+            self.window_control_hitboxes_index,
             self.accessed_element_states_index,
             self.tab_handle_index,
         ]
@@ -1162,6 +1163,11 @@ impl FrameIndex for PaintIndex {
             mouse_listeners_index: at(self.mouse_listeners_index, old.mouse_listeners_index, new.mouse_listeners_index),
             input_handlers_index: at(self.input_handlers_index, old.input_handlers_index, new.input_handlers_index),
             cursor_styles_index: at(self.cursor_styles_index, old.cursor_styles_index, new.cursor_styles_index),
+            window_control_hitboxes_index: at(
+                self.window_control_hitboxes_index,
+                old.window_control_hitboxes_index,
+                new.window_control_hitboxes_index,
+            ),
             accessed_element_states_index: at(
                 self.accessed_element_states_index,
                 old.accessed_element_states_index,
@@ -1181,6 +1187,9 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    /// Midulive: las zonas de control de la ventana (arrastrar, cerrar…) se
+    /// pintan como el resto; una vista cacheada reutilizada también las copia.
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -4501,6 +4510,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -4520,6 +4530,15 @@ impl Window {
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
+                .iter()
+                .cloned(),
+        );
+        // Midulive: sin esto, en Windows la barra de título de una vista
+        // cacheada dejaba de arrastrar la ventana y de cerrarla con la X en
+        // cuanto se reutilizaba (el hit test no encontraba su zona).
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes
+                [range.start.window_control_hitboxes_index..range.end.window_control_hitboxes_index]
                 .iter()
                 .cloned(),
         );

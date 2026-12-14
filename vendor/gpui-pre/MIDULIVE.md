@@ -70,10 +70,20 @@ como tamaño disponible: con zoom alto, un menú muy abajo puede no darse la vue
 
 Lo comprueba el test `interface_size_zooms_the_whole_window`.
 
+## 4. Zonas de control de la ventana en vistas cacheadas (`window.rs`)
+
+En Windows, la barra de título dice al sistema dónde se arrastra la ventana y dónde están
+minimizar, maximizar y cerrar (`insert_window_control_hitbox`). Al reutilizar una vista
+cacheada, `reuse_paint` copiaba del frame anterior los listeners, cursores y demás, pero no
+esas zonas: la barra de Midulive, que casi nunca cambia, las perdía a los pocos segundos y
+la ventana ya no se podía arrastrar ni cerrar con la X. `PaintIndex` cuenta ahora también
+`window_control_hitboxes` y `reuse_paint` las copia.
+
 ## Al actualizar gpui-kit
 
 Si gpui-kit pasa a otra versión de `gpui-pre`, el parche deja de aplicarse (cargo avisa de
 que no se usa). Borra `vendor/gpui-pre` y la sección `[patch.crates-io]` de `Cargo.toml`, o
 vuelve a copiar la nueva versión y aplica de nuevo los cambios (buscan «Midulive» en los
 comentarios de `view.rs`, `window.rs` y `line_layout.rs`, y `tab_stop.rs` entero; el zoom,
-`ui_zoom` en `window.rs` y `platform.rs`, y `zoomed_out` en `interactive.rs`).
+`ui_zoom` en `window.rs` y `platform.rs`, y `zoomed_out` en `interactive.rs`; las zonas
+de control, `window_control_hitboxes_index` en `window.rs`).
