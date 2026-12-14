@@ -269,6 +269,18 @@ visibles; atajo del micrófono y retraso del micrófono.
     sugiere en Linux si está instalado y no activo (`bbr_hint`). Windows
     sigue con cubic y no deja cambiarlo por socket: ahí protege la medición
     por la media (el siguiente directo sale con lo que cabe).
+- **Atascos cortos (13-12-2026, segundo directo a Kick)**: con la ruta peor
+  (RTT 190 ms, ~1,6 % de bytes reenviados) hubo atascos de pocos segundos cada
+  pocos minutos (5600 → 1050 kbps, ~60 imágenes perdidas) y la subida
+  gradual tardaba ~40-60 s en volver. Ahora, si el bitrate llevaba ≥ 60 s sin
+  cortes, con 10 s de calma vuelve de un salto al 90 % (`quick_return` en
+  `Governor`); si falla otra vez al volver, sube poco a poco como antes.
+  Falta verlo en un directo real.
+- **Pruebas con canales de app**: al ejecutar sueltas algunas pruebas que
+  añaden un canal de audio de app (`add_app_audio`, p. ej. `-- mixer`), el
+  proceso acaba con «free(): double free detected» al salir (ya antes de
+  0.7.0; la batería completa termina bien). Falta ver si el cierre de la
+  captura por app tiene un doble `free` real.
 - **Shorts en equipos modestos**: con el directo por software (x264) o en
   modo equipo modesto, el búfer de shorts verticales sólo se prepara si el
   vertical también se emite (`vertical_shorts_wanted`); si no, el botón lo

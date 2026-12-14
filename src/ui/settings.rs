@@ -1,6 +1,6 @@
 //! Ventana de ajustes: destinos de emisión, codificador, vídeo, audio y grabación.
 
-use super::main_view::{MainView, on};
+use super::main_view::{MainView, UploadTest, on};
 use super::twitch::lucide;
 use super::{AppIcon, palette};
 use crate::i18n::{tr, tr_os};
@@ -225,13 +225,13 @@ fn network_group() -> &'static str {
 pub fn upload_note(upload_kbps: Option<u32>) -> String {
     match upload_kbps {
         Some(kbps) => trf!(
-            "Subida guardada: {:.1} Mbps. Si tu conexión da más, mídela con el Asistente de configuración (abajo a la izquierda).",
-            "Saved upload: {:.1} Mbps. If your connection does more, measure it with the Setup assistant (bottom left).",
+            "Subida guardada: {:.1} Mbps. Si tu conexión da más, pulsa «Medir» arriba.",
+            "Saved upload: {:.1} Mbps. If your connection does more, press «Measure» above.",
             kbps as f64 / 1000.0
         ),
         None => tr(
-            "Aún no hay subida guardada: se aprende en el primer directo o se mide con el Asistente de configuración (abajo a la izquierda).",
-            "No upload saved yet: it's learned in your first stream or measured with the Setup assistant (bottom left).",
+            "Aún no hay subida guardada: se aprende en el primer directo o pulsando «Medir» arriba.",
+            "No upload saved yet: it's learned in your first stream or by pressing «Measure» above.",
         )
         .into(),
     }
@@ -800,6 +800,34 @@ fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>, cx: &A
 }
 
 /// Fila de un ajuste: el nombre y su explicación a la izquierda, el control a la derecha.
+/// Botón «Medir subida» y, al lado, cómo va o cómo acabó.
+fn measure_upload_control(main: &Entity<MainView>, test: &UploadTest, live: bool) -> impl IntoElement {
+    use crate::setup::speed::Progress;
+    let running = matches!(test, UploadTest::Running(_));
+    let status: Option<String> = match test {
+        UploadTest::Idle => None,
+        UploadTest::Running(Progress::Ping | Progress::Download(_)) => Some(tr("Preparando…", "Getting ready…").into()),
+        UploadTest::Running(Progress::Upload(mbps)) => Some(trf!("Subida: {:.1} Mbps…", "Upload: {:.1} Mbps…", mbps)),
+        UploadTest::Running(Progress::Stability { secs, total, .. }) => {
+            Some(trf!("A ritmo de directo: {} de {} s…", "At stream pace: {} of {} s…", secs, total))
+        }
+        UploadTest::Running(_) => None,
+        UploadTest::Done(kbps) => Some(trf!("Guardada: {:.1} Mbps", "Saved: {:.1} Mbps", *kbps as f64 / 1000.)),
+        UploadTest::Failed(error) => Some(error.clone()),
+    };
+    let button = Button::new("measure-upload")
+        .outline()
+        .small()
+        .label(if running { tr("Midiendo…", "Measuring…") } else { tr("Medir", "Measure") })
+        .disabled(running || live)
+        .when(live, |b| b.tooltip(tr("Detén el directo para medir la subida.", "Stop the stream to measure the upload.")))
+        .on_click(on(main, |m, _: &ClickEvent, _, cx| m.measure_upload(cx)));
+    h_flex()
+        .gap_3()
+        .children(status.map(|s| div().text_xs().text_right().child(s)))
+        .child(div().debug_selector(|| "measure-upload".into()).child(button))
+}
+
 fn row(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
     h_flex()
         .gap_6()
@@ -1461,13 +1489,21 @@ impl SettingsView {
                 ), row(
                     tr("Bitrate dinámico", "Dynamic bitrate"),
                     Some(tr(
-                        "Si un destino se satura, baja el bitrate de vídeo de su lienzo hasta que la red se recupera (y luego lo sube poco a poco).",
-                        "If a destination gets congested, lowers its canvas's video bitrate until the network recovers (then raises it gradually).",
+                        "Si un destino se satura, baja el bitrate de vídeo de su lienzo hasta que la red se recupera. Luego lo sube: de un salto si fue un atasco puntual, poco a poco si se repite.",
+                        "If a destination gets congested, lowers its canvas's video bitrate until the network recovers. Then raises it: at once after a one-off jam, gradually if it keeps happening.",
                     )),
                     Switch::new("dynamic-bitrate").checked(out.dynamic_bitrate).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.output.dynamic_bitrate = *on;
                         m.settings_changed(cx);
                     })),
+                    cx,
+                ), row(
+                    tr("Medir subida", "Measure upload"),
+                    Some(tr(
+                        "La misma prueba que el asistente (alrededor de un minuto, con 40 s a ritmo de directo). Guarda sólo la subida que aguantó; no cambia la resolución ni el bitrate.",
+                        "The same test as the assistant (about a minute, with 40 s at stream pace). It only saves the upload that held; it doesn't change resolution or bitrate.",
+                    )),
+                    measure_upload_control(main, m.upload_test(), live),
                     cx,
                 )],
                 cx,

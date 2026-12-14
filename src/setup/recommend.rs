@@ -185,6 +185,12 @@ const LOSS_PCT: f64 = 5.0;
 
 /// La subida que se sostiene: la de la prueba corta, salvo que a ritmo de
 /// directo no aguantara ni el 90 % (entonces, lo que sí sostuvo).
+/// La subida que se sostuvo en la prueba, en kbps (la que se guarda para la
+/// calidad automática): la menor entre la medida y la de ritmo de directo.
+pub fn sustained_upload_kbps(speed: &Speed) -> u32 {
+    (sustained_up(speed).0.max(0.0) * 1000.0) as u32
+}
+
 fn sustained_up(speed: &Speed) -> (f64, bool) {
     match &speed.stability {
         Some(st) if !st.per_second_mbps.is_empty() && st.median_mbps() < st.pace_mbps * 0.9 => {
@@ -402,7 +408,7 @@ pub fn recommend(hw: &Hardware, speed: Option<&Speed>, destinations: &[Platform]
         dynamic_bitrate,
         upload_used_mbps: stream_mbps + game_up,
         upload_budget_mbps: budget,
-        measured_upload_kbps: speed.map(|s| (sustained_up(s).0.max(0.0) * 1000.0) as u32),
+        measured_upload_kbps: speed.map(sustained_upload_kbps),
         warnings,
         forecast,
         light_mode,

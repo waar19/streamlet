@@ -192,7 +192,7 @@ fn ix(canvas: Canvas) -> usize {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct SessionInfo {
     width: u32,
     height: u32,
@@ -200,6 +200,24 @@ struct SessionInfo {
     video_kbps: u32,
     audio_kbps: u32,
     hevc: bool,
+}
+
+/// «Emisión iniciada» con lo que sale de verdad por cada lienzo (la calidad
+/// automática y el codificador de reserva pueden cambiar lo elegido).
+fn started_line(names: &[&str], live: &[(SessionInfo, Option<bool>)]) -> String {
+    let canvases: Vec<String> = live
+        .iter()
+        .map(|(info, hardware)| {
+            let kind = match hardware {
+                Some(true) => " (hardware)",
+                Some(false) => " (software)",
+                None => "",
+            };
+            format!("{}×{}@{} a {} kbps{kind}", info.width, info.height, info.fps, info.video_kbps)
+        })
+        .collect();
+    let audio = live.first().map_or(0, |(info, _)| info.audio_kbps);
+    format!("Emisión iniciada: {} · {} · audio {audio} kbps", names.join(", "), canvases.join(" + "))
 }
 
 impl SessionInfo {
@@ -1441,12 +1459,14 @@ impl Engine {
         *self.inner.link.lock() = link::LinkMeter::default();
         self.inner.sync_captures();
         let names: Vec<&str> = destinations.iter().chain(&enhanced).map(|d| d.name.as_str()).collect();
-        let video = self.inner.video.lock().clone();
-        log::info!(
-            "Emisión iniciada: {} · {}×{}@{} · {} {} kbps · audio {} kbps",
-            names.join(", "), video.width, video.height, video.fps,
-            config.output.encoder.label(), config.output.video_bitrate_kbps, config.output.audio_bitrate_kbps,
-        );
+        let live: Vec<_> = self.inner.session.lock().as_ref().map_or_else(Vec::new, |session| {
+            groups
+                .iter()
+                .filter_map(|(canvas, _)| session.pipelines[ix(*canvas)].as_ref())
+                .map(|p| (p.info, p.encoder.hardware()))
+                .collect()
+        });
+        log::info!("{}", started_line(&names, &live));
         if let Some(dest) = enhanced.first() {
             self.start_enhanced(dest, config);
         }
@@ -2053,6 +2073,11 @@ struct Governor {
     repeats: u32,
     raised_since_cut: bool,
     last_cut: Option<Instant>,
+    /// Primera muestra: hasta el primer cambio, el bitrate lleva desde aquí.
+    started: Option<Instant>,
+    /// El corte llegó tras un rato estable (un atasco puntual, no un enlace
+    /// que no da más): con calma se vuelve de un salto cerca de donde iba.
+    quick_return: bool,
 }
 
 /// Calma antes de subir (se dobla con cada fallo repetido, hasta un minuto).
@@ -2062,6 +2087,9 @@ const MAX_CLIMB_CALM: Duration = Duration::from_secs(60);
 const HOLD_BELOW_FAILURE: Duration = Duration::from_secs(60);
 /// Sin cortes durante este tiempo, el enlace se da por sano otra vez.
 const FORGET_FAILURES: Duration = Duration::from_secs(300);
+/// Un bitrate que aguantó esto sin cortes era sostenible: si cae por un
+/// atasco puntual, se vuelve de un salto en vez de subir poco a poco.
+const STEADY_BEFORE_JAM: Duration = Duration::from_secs(60);
 
 impl Governor {
     fn new(target: u32, tracks: usize) -> Self {
@@ -2077,6 +2105,8 @@ impl Governor {
             repeats: 0,
             raised_since_cut: false,
             last_cut: None,
+            started: None,
+            quick_return: false,
         }
     }
 
@@ -2092,6 +2122,8 @@ impl Governor {
     fn step(&mut self, samples: &[QueueSample], current: u32, now: Instant) -> Option<u32> {
         let interval = self.last_sample.replace(now).map(|t| now.saturating_duration_since(t));
         let since_change = self.last_change.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+        let held = now.saturating_duration_since(self.last_change.or(self.started).unwrap_or(now));
+        self.started.get_or_insert(now);
         let mut next: Option<u32> = None;
         let mut calm = false;
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
@@ -2146,14 +2178,15 @@ impl Governor {
                     Some(_) if since_change < HOLD_BELOW_FAILURE => current,
                     _ => self.target,
                 };
-                next = (current + (self.target / 10).max(100)).min(ceiling).min(self.target).max(current);
+                let step = if std::mem::take(&mut self.quick_return) { ceiling } else { (self.target / 10).max(100) };
+                next = (current + step).min(ceiling).min(self.target).max(current);
             }
         }
         if next == current {
             return None;
         }
         if next < current {
-            self.remember_cut(current, now);
+            self.remember_cut(current, held >= STEADY_BEFORE_JAM, now);
         } else {
             if self.failed_at.is_some_and(|failed| next > failed * 9 / 10) {
                 self.failed_at = None;
@@ -2166,7 +2199,8 @@ impl Governor {
 
     /// Un corte: el primero de un episodio recuerda el nivel que falló; si
     /// ya se había vuelto a subir, cuenta como fallo repetido.
-    fn remember_cut(&mut self, from: u32, now: Instant) {
+    /// `steady`: `from` llevaba un rato sin cortes (ver `quick_return`).
+    fn remember_cut(&mut self, from: u32, steady: bool, now: Instant) {
         if self.last_cut.is_some_and(|t| now.saturating_duration_since(t) >= FORGET_FAILURES) {
             self.repeats = 0;
         }
@@ -2175,6 +2209,7 @@ impl Governor {
                 self.repeats += 1;
             }
             self.failed_at = Some(from);
+            self.quick_return = steady && self.repeats == 0;
         }
         self.raised_since_cut = false;
         self.last_cut = Some(now);
@@ -3205,6 +3240,40 @@ mod governor_tests {
         assert_eq!(current, 6000);
     }
 
+    /// Un atasco corto tras minutos estables (otro equipo sube algo un
+    /// momento): con calma, vuelve de un salto cerca de donde iba. Si al
+    /// volver falla otra vez, la siguiente subida ya es poco a poco.
+    #[test]
+    fn a_short_jam_after_a_steady_stream_returns_at_once() {
+        let start = Instant::now();
+        let mut g = Governor::new(5600, 1);
+        let at = |tick: u32| start + ADAPT_INTERVAL * tick;
+        let mut current = 5600;
+        let mut overflows = 0;
+        // Dos minutos estables.
+        for tick in 0..480 {
+            assert_eq!(g.step(&[sample(0.0, 0, 0)], current, at(tick)), None);
+        }
+        // Atasco de 4 s: varios cortes seguidos, como el de hoy (5600 → 1050).
+        for tick in 480..496 {
+            overflows += 1;
+            if let Some(next) = g.step(&[sample(0.9, overflows, 0)], current, at(tick)) {
+                current = next;
+            }
+        }
+        assert!(current <= 1400, "{current}");
+        // Calma: a los 10 s vuelve al 90 % de golpe, no de 560 en 560.
+        let raise = (496..800).find_map(|tick| g.step(&[sample(0.0, overflows, 0)], current, at(tick)).map(|n| (tick, n)));
+        assert_eq!(raise, Some((496 + 40, 5040)));
+        current = 5040;
+        // Falla otra vez al volver: la siguiente subida es la gradual de siempre.
+        overflows += 1;
+        current = g.step(&[sample(0.9, overflows, 0)], current, at(560)).expect("baja");
+        let low = current;
+        let raise = (561..1400).find_map(|tick| g.step(&[sample(0.0, overflows, 0)], current, at(tick)));
+        assert_eq!(raise, Some(low + 560));
+    }
+
     #[test]
     fn a_link_that_fails_again_waits_longer_before_climbing() {
         let start = Instant::now();
@@ -3884,6 +3953,24 @@ fn vertical_shorts_wanted(enabled: bool, vertical_streamed: bool, main_hardware:
 /// «equipo modesto» lo pide (una sola codificación también en la gráfica).
 fn share_stream_encoder(record_hardware: Option<bool>, streaming: bool, light_mode: bool) -> bool {
     streaming && (record_hardware == Some(false) || (light_mode && record_hardware.is_some()))
+}
+
+#[cfg(test)]
+mod started_line_tests {
+    use super::{SessionInfo, started_line};
+
+    /// La línea del registro dice con qué sale el directo, no lo elegido:
+    /// con la calidad automática o un codificador de reserva, no coinciden.
+    #[test]
+    fn the_log_says_what_the_stream_really_carries() {
+        let main = SessionInfo { width: 1280, height: 720, fps: 60, video_kbps: 3100, audio_kbps: 160, hevc: false };
+        let line = started_line(&["Kick"], &[(main, Some(false))]);
+        assert_eq!(line, "Emisión iniciada: Kick · 1280×720@60 a 3100 kbps (software) · audio 160 kbps");
+        let vertical = SessionInfo { width: 1080, height: 1920, fps: 60, video_kbps: 5600, audio_kbps: 160, hevc: false };
+        let main = SessionInfo { width: 1920, height: 1080, ..vertical };
+        let line = started_line(&["Kick", "TikTok"], &[(main, Some(true)), (vertical, Some(true))]);
+        assert_eq!(line, "Emisión iniciada: Kick, TikTok · 1920×1080@60 a 5600 kbps (hardware) + 1080×1920@60 a 5600 kbps (hardware) · audio 160 kbps");
+    }
 }
 
 #[cfg(test)]

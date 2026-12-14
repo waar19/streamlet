@@ -2041,9 +2041,9 @@ fn bbr_is_suggested_only_when_installed_and_off() {
 fn the_saved_upload_is_shown_with_how_to_measure_it() {
     let saved = settings::upload_note(Some(954));
     assert!(saved.contains("1.0 Mbps"), "{saved}");
-    assert!(saved.contains("Asistente de configuración"), "{saved}");
+    assert!(saved.contains("«Medir»"), "{saved}");
     let none = settings::upload_note(None);
-    assert!(none.contains("Asistente de configuración") && !none.contains("Mbps"), "{none}");
+    assert!(none.contains("«Medir»") && !none.contains("Mbps"), "{none}");
 }
 
 #[gpui_kit::test]
@@ -2379,5 +2379,77 @@ fn studio_mode_prepares_a_scene_before_it_goes_live(cx: &mut TestAppContext) {
     main.update(&mut vcx, |m, cx| m.toggle_studio(cx));
     assert_eq!(main.read_with(&vcx, |m, _| (m.studio_program, m.config.active_scene)), (None, first), "al salir se queda la de directo");
     assert_eq!(program(&vcx), first);
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// En columnas, los canales que no caben quedan detrás del scroll del
+/// mezclador y su nivel no se pinta: antes, el recorte vacío se redondeaba a un
+/// píxel y el máster dejaba dos líneas encima de Destinos.
+#[gpui_kit::test]
+fn meters_scrolled_out_of_the_mixer_are_not_painted(cx: &mut TestAppContext) {
+    use super::main_view::meter_clip;
+    // Como en la captura: zoom 1,2, sus anchos de columna y un canal de Chrome
+    // que aparece y empuja el máster fuera de la vista.
+    let mut config = test_config();
+    config.ui.mixer_vertical = true;
+    config.ui.zoom = 1.2;
+    config.ui.dock_columns = vec![157., 201., 226., 206., 200.];
+    config.ui.dock_height = 295.;
+    let (handle, shell) = open_shell_sized(cx, config, Some((1300., 1200.)));
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let (track, visible) = shell.read_with(cx, |shell, _| shell.meter_slots())[4].expect("máster");
+    assert!(meter_clip(track, visible).is_some(), "antes cabe");
+    main.update(cx, |m, cx| m.add_app_audio("chrome".into(), "Google Chrome".into(), cx));
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let area = vcx.debug_bounds("mixer-columns").expect("columnas");
+    let slots = shell.read_with(&vcx, |shell, _| shell.meter_slots());
+    for ix in [4, 5] {
+        let (track, visible) = slots[ix].expect("máster");
+        assert!(track.origin.x >= area.right(), "el máster ya no cabe: {track:?} vs {area:?}");
+        assert_eq!(meter_clip(track, visible), None, "barra {ix}");
+    }
+    // Los que se ven, sí.
+    for ix in [0, 1, 6, 7] {
+        let (track, visible) = slots[ix].expect("canal a la vista");
+        assert!(meter_clip(track, visible).is_some_and(|clip| clip.size.width > gpui_kit::px(4.)), "barra {ix}");
+    }
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// Ajustes → Salida → Red: «Medir subida» guarda sólo la subida sostenida
+/// (sin tocar resolución, fps ni bitrate) y no se puede usar en directo.
+#[gpui_kit::test]
+fn measuring_the_upload_only_saves_the_upload(cx: &mut TestAppContext) {
+    use super::main_view::UploadTest;
+    use crate::setup::recommend::{Speed, Stability};
+    use crate::setup::speed::Progress;
+    let (handle, main) = open(cx);
+    let before = main.read_with(cx, |m, _| m.config.output.clone());
+    main.update(cx, |m, cx| m.measure_upload(cx));
+    assert!(main.read_with(cx, |m, _| matches!(m.upload_test(), UploadTest::Running(_))));
+    // Las ráfagas dan 19 Mbps, pero a ritmo de directo sólo se sostienen ~6.
+    let stability = Stability { pace_mbps: 12.0, per_second_mbps: vec![6.0; 40], ..Default::default() };
+    let speed = Speed { up_mbps: 19.0, down_mbps: 100.0, stability: Some(stability), ..Default::default() };
+    main.update(cx, |m, cx| m.on_upload_progress(Progress::Done(speed), cx));
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.network.upload_kbps, Some(6000));
+        assert_eq!(m.config.output, before, "no toca la calidad");
+        assert!(matches!(m.upload_test(), UploadTest::Done(6000)));
+    });
+    // Un fallo se dice y no borra lo guardado.
+    main.update(cx, |m, cx| {
+        m.measure_upload(cx);
+        m.on_upload_progress(Progress::Failed("sin red".into()), cx);
+    });
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.network.upload_kbps, Some(6000));
+        assert!(matches!(m.upload_test(), UploadTest::Failed(e) if e == "sin red"));
+    });
+    // Se ve en Ajustes → Salida.
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx))).unwrap();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("measure-upload").is_some(), "botón «Medir subida»");
     main.update(&mut vcx, |m, _| m.engine.shutdown());
 }

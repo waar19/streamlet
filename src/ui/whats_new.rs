@@ -90,6 +90,20 @@ fn release_0_7_0() -> Vec<Item> {
     items.push(item(
         Improved,
         || AppIcon::Radio.icon(),
+        ["Vuelta rápida tras un atasco", "Quick return after a jam"],
+        "Si la red se atasca unos segundos después de un rato estable (otro equipo de casa sube algo), el bitrate dinámico vuelve de un salto cerca de donde iba en cuanto hay calma, en vez de subir poco a poco durante casi un minuto. Si se repite, sube con cuidado como antes.",
+        "If the network jams for a few seconds after a steady stretch (another device at home uploads something), dynamic bitrate jumps back near where it was as soon as things calm down, instead of climbing for almost a minute. If it happens again, it climbs carefully as before.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Wrench.icon(),
+        ["Medir la subida desde Ajustes", "Measure your upload from Settings"],
+        "Ajustes → Salida → Red → Medir: la misma prueba que el asistente, pero sólo guarda la subida que aguantó, sin tocar la resolución ni el bitrate.",
+        "Settings → Output → Network → Measure: the same test as the assistant, but it only saves the upload that held, without touching resolution or bitrate.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Radio.icon(),
         ["Directos estables con servidores lejanos", "Steady streams to distant servers"],
         if cfg!(target_os = "linux") {
             "La subida que aprende cada directo ahora es lo que sale de media, no las ráfagas: el siguiente directo elige una calidad que de verdad cabe. Si tu sistema no usa BBR para la red, Ajustes → Salida → Red te dice cómo activarlo: con servidores lejanos aguanta mucho más."

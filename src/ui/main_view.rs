@@ -186,6 +186,10 @@ pub struct MainView {
     live_plan: Option<crate::setup::recommend::StreamPlan>,
     /// Ya se avisó de que la subida no da para esa calidad.
     link_hint: bool,
+    /// «Medir subida» en Ajustes → Salida → Red.
+    upload_test: UploadTest,
+    /// Para la medición en curso (al empezar a emitir o al pedir otra).
+    upload_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
     /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
     saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -349,6 +353,8 @@ impl MainView {
             kick_channel_hint: false,
             live_plan: None,
             link_hint: false,
+            upload_test: UploadTest::Idle,
+            upload_stop: None,
             saving: Default::default(),
             device_probe: Default::default(),
             probing: Default::default(),
@@ -2085,6 +2091,8 @@ impl MainView {
 
     /// Inicia la emisión sin más comprobaciones.
     pub fn start_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Una medición de la subida competiría con el directo.
+        self.stop_upload_test();
         if let Err(error) = self.engine.start_stream(&self.config) {
             window.push_notification(
                 Notification::error(format!("{error:#}"))
@@ -2137,6 +2145,82 @@ impl MainView {
 
     fn chat_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.chat.update(cx, |c, cx| c.push(super::chat::Line::Notice(text), cx));
+    }
+
+    pub fn upload_test(&self) -> &UploadTest {
+        &self.upload_test
+    }
+
+    /// Mide la subida (la misma prueba que el asistente, alrededor de un
+    /// minuto) y guarda sólo la que se sostuvo, para la calidad automática.
+    /// En directo no: la prueba competiría con él por la subida.
+    pub fn measure_upload(&mut self, cx: &mut Context<Self>) {
+        if self.is_live() {
+            return;
+        }
+        self.stop_upload_test();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.upload_stop = Some(stop.clone());
+        self.upload_test = UploadTest::Running(crate::setup::speed::Progress::Ping);
+        let (tx, rx) = async_channel::bounded(64);
+        let probe = self
+            .config
+            .destinations
+            .iter()
+            .filter(|d| d.enabled)
+            .find_map(|d| crate::engine::rtmp::parse_url(d.server.trim()).ok())
+            .map(|url| (url.host, url.port));
+        // Las pruebas no abren conexiones: el avance llega por `on_upload_progress`.
+        #[cfg(not(test))]
+        if let Err(e) = std::thread::Builder::new()
+            .name("upload-test".into())
+            .spawn(move || crate::setup::speed::run(tx, stop, probe))
+        {
+            self.upload_test = UploadTest::Failed(e.to_string());
+        }
+        #[cfg(test)]
+        drop((tx, stop, probe));
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = rx.recv().await {
+                if this.update(cx, |this, cx| this.on_upload_progress(progress, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn on_upload_progress(&mut self, progress: crate::setup::speed::Progress, cx: &mut Context<Self>) {
+        use crate::setup::speed::Progress;
+        if !matches!(self.upload_test, UploadTest::Running(_)) {
+            return;
+        }
+        self.upload_test = match progress {
+            Progress::Done(speed) => {
+                let kbps = crate::setup::recommend::sustained_upload_kbps(&speed);
+                log::info!("Subida medida en Ajustes: {kbps} kbps");
+                self.config.network.upload_kbps = Some(kbps);
+                self.dirty = true;
+                self.upload_stop = None;
+                UploadTest::Done(kbps)
+            }
+            Progress::Failed(error) => {
+                self.upload_stop = None;
+                UploadTest::Failed(error)
+            }
+            other => UploadTest::Running(other),
+        };
+        cx.notify();
+    }
+
+    fn stop_upload_test(&mut self) {
+        if let Some(stop) = self.upload_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if matches!(self.upload_test, UploadTest::Running(_)) {
+            self.upload_test = UploadTest::Idle;
+        }
     }
 
     /// Guarda la subida que se aprende en directo. Si con ella la calidad
@@ -3733,6 +3817,16 @@ pub enum RouteChannel {
     Mic,
     System,
     App(u64),
+}
+
+/// Estado de «Medir subida» (Ajustes → Salida → Red).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UploadTest {
+    Idle,
+    Running(crate::setup::speed::Progress),
+    /// Subida guardada (kbps).
+    Done(u32),
+    Failed(String),
 }
 
 /// Una salida: el directo o la grabación.
@@ -5737,6 +5831,15 @@ impl Render for Dock {
 /// Pinta el nivel de cada vúmetro sobre su pista (ver `MeterSlots`), igual que
 /// lo haría el panel: la escala de color hasta el nivel si el canal está
 /// activo y una barra gris si no. `active`: micro, sistema y máster.
+/// Lo que se ve de una barra: su pista recortada por la zona visible del panel,
+/// o nada si queda fuera (un canal detrás del scroll del mezclador). Un recorte
+/// vacío no vale: al ajustarlo a píxeles GPUI lo redondea hacia fuera y, en una
+/// posición fraccionaria (con zoom), dejaba ver una línea de un píxel.
+pub fn meter_clip(track: Bounds<Pixels>, visible: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let clip = track.intersect(&visible);
+    (clip.size.width > px(0.) && clip.size.height > px(0.)).then_some(clip)
+}
+
 fn paint_meter_levels(
     window: &mut Window,
     slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS],
@@ -5772,7 +5875,8 @@ fn paint_meter_levels(
             }
         };
         // La pista recorta su contenido (`overflow_hidden`), igual que la zona visible del panel.
-        let mask = ContentMask { bounds: track.intersect(&visible) };
+        let Some(bounds) = meter_clip(track, visible) else { continue };
+        let mask = ContentMask { bounds };
         window.with_content_mask(Some(mask), |window| {
             if !active[ix / 2] {
                 let len = length * meters::fraction(db[ix]);
