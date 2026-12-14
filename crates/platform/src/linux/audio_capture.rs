@@ -276,6 +276,18 @@ pub fn app_streams() -> Vec<AppStream> {
     streams
 }
 
+/// Una captura de WASAPI con el período normal del motor de audio (10 ms).
+/// Sin `low-latency`: en modo compartido pide el período mínimo del
+/// dispositivo (unos 3 ms) y Windows lo aplica a todo el motor de ese
+/// dispositivo, también a lo que reproducen las demás apps. Con los picos de
+/// los drivers de un portátil, Chrome o un juego no llegaban a tiempo y el
+/// sonido del ordenador chasqueaba mientras la app estaba abierta. El
+/// mezclador espera 50 ms (`INPUT_LATENCY`): 10 ms caben de sobra.
+#[cfg(windows)]
+fn wasapi2src<'a>() -> gst::element_factory::ElementBuilder<'a> {
+    gst::ElementFactory::make("wasapi2src")
+}
+
 impl AudioCapture {
     /// Abre el micrófono `id` (o el predeterminado) y entrega bloques de
     /// muestras (f32 estéreo intercalado, 48 kHz) a `on_samples`.
@@ -308,7 +320,7 @@ impl AudioCapture {
     #[cfg(windows)]
     pub fn microphone(id: Option<&str>, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
-        let mut src = gst::ElementFactory::make("wasapi2src").property("low-latency", true);
+        let mut src = wasapi2src();
         if let Some(id) = id.filter(|id| !id.is_empty()) {
             src = src.property("device", id);
         }
@@ -320,9 +332,8 @@ impl AudioCapture {
     #[cfg(windows)]
     pub fn system(on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
-        let src = gst::ElementFactory::make("wasapi2src")
+        let src = wasapi2src()
             .property("loopback", true)
-            .property("low-latency", true)
             .build()
             .map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
         Self::start(src, "Audio del sistema", on_samples)
@@ -359,9 +370,8 @@ impl AudioCapture {
     #[cfg(windows)]
     fn process_loopback(pid: Option<u32>, mode: &str, what: &str, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
-        let src = gst::ElementFactory::make("wasapi2src")
+        let src = wasapi2src()
             .property("loopback", true)
-            .property("low-latency", true)
             .build()
             .map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
         if src.find_property("loopback-target-pid").is_none() {
