@@ -153,6 +153,8 @@ pub struct Recommendation {
     pub upload_used_mbps: f64,
     /// Subida que se puede usar (sin prueba de velocidad, `None`).
     pub upload_budget_mbps: Option<f64>,
+    /// La subida que se sostuvo en la prueba (kbps), para la calidad automática.
+    pub measured_upload_kbps: Option<u32>,
     pub warnings: Vec<String>,
     /// Lo que puede pasar en directo con este equipo y esta conexión.
     pub forecast: Vec<String>,
@@ -400,10 +402,74 @@ pub fn recommend(hw: &Hardware, speed: Option<&Speed>, destinations: &[Platform]
         dynamic_bitrate,
         upload_used_mbps: stream_mbps + game_up,
         upload_budget_mbps: budget,
+        measured_upload_kbps: speed.map(|s| (sustained_up(s).0.max(0.0) * 1000.0) as u32),
         warnings,
         forecast,
         light_mode,
     }
+}
+
+/// La calidad con la que sale el lienzo principal en modo automático.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamPlan {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_kbps: u32,
+    /// Sale por debajo de lo elegido (tamaño, fps o bitrate) por la subida.
+    pub lowered: bool,
+}
+
+/// El fps del lienzo con el que se emite un escalón: el entero o la mitad
+/// (un fotograma de cada dos), nunca otro que obligue a inventar imágenes.
+fn step_fps(canvas_fps: u32, step: u32) -> Option<u32> {
+    let half = (canvas_fps.is_multiple_of(2) && canvas_fps >= 50).then_some(canvas_fps / 2);
+    match step {
+        60 => (canvas_fps >= 50).then_some(canvas_fps),
+        _ if canvas_fps <= 30 => Some(canvas_fps),
+        _ => half,
+    }
+}
+
+/// Calidad automática: lo elegido (`canvas` y `wanted_kbps`) si cabe en la
+/// subida conocida repartida entre los destinos y en el tope de cada
+/// plataforma; si no, el escalón más alto que quepa, con la forma del lienzo.
+/// Sin subida conocida sólo se aplica el tope de las plataformas.
+pub fn auto_plan(canvas: (u32, u32, u32), wanted_kbps: u32, upload_kbps: Option<u32>, destinations: &[Platform], audio_kbps: u32) -> StreamPlan {
+    auto_plan_for(canvas, wanted_kbps, upload_kbps, destinations, destinations.len(), audio_kbps)
+}
+
+/// Como [`auto_plan`], con los topes de `destinations` (los del lienzo) y la
+/// subida repartida entre `copies` (también las del lienzo vertical).
+pub fn auto_plan_for(
+    canvas: (u32, u32, u32),
+    wanted_kbps: u32,
+    upload_kbps: Option<u32>,
+    destinations: &[Platform],
+    copies: usize,
+    audio_kbps: u32,
+) -> StreamPlan {
+    let (cw, ch, cfps) = canvas;
+    let cap = destinations.iter().map(|p| p.max_bitrate_kbps()).fold(wanted_kbps, u32::min);
+    let full = StreamPlan { width: cw, height: ch, fps: cfps, video_kbps: cap, lowered: false };
+    let Some(upload) = upload_kbps else { return full };
+    let copies = copies.max(1) as f64;
+    let room = (upload as f64 * HEADROOM / copies / OVERHEAD - audio_kbps as f64).max(0.0) as u32;
+    if cap <= room {
+        return full;
+    }
+    let short = cw.min(ch).max(1);
+    let even = |v: f64| ((v / 2.0).round() as u32 * 2).max(2);
+    let steps: Vec<_> = LADDER
+        .iter()
+        .filter(|step| step.1 <= short)
+        .filter_map(|&(_, h, fps, ideal, min)| step_fps(cfps, fps).map(|fps| (h, fps, ideal, min)))
+        .collect();
+    let Some(&lowest) = steps.last() else { return StreamPlan { video_kbps: room.max(FLOOR_KBPS).min(cap), lowered: true, ..full } };
+    let (h, fps, ideal, _) = steps.iter().copied().find(|step| step.3 <= room).unwrap_or(lowest);
+    let scale = h as f64 / short as f64;
+    let video_kbps = (ideal.min(cap).min(room.max(FLOOR_KBPS)) / 100 * 100).max(FLOOR_KBPS.min(cap));
+    StreamPlan { width: even(cw as f64 * scale), height: even(ch as f64 * scale), fps, video_kbps, lowered: true }
 }
 
 #[cfg(test)]
@@ -625,5 +691,69 @@ mod tests {
     fn plenty_of_upload_keeps_dynamic_bitrate_off() {
         let r = recommend(&hw(), Some(&speed(100.0)), &[Twitch], 160, NONE);
         assert!(!r.dynamic_bitrate);
+    }
+
+    const HD60: (u32, u32, u32) = (1920, 1080, 60);
+
+    /// El caso que lo pidió: ~3,5 Mbps de subida a Twitch y Kick a la vez con
+    /// un lienzo 1080p60 a 5600 kbps no caben; cada copia baja a lo que entra.
+    #[test]
+    fn two_destinations_on_a_small_upload_step_down() {
+        let p = auto_plan(HD60, 5600, Some(3500), &[Twitch, Kick], 160);
+        assert!(p.lowered, "{p:?}");
+        assert_eq!((p.width, p.height, p.fps), (854, 480, 30), "{p:?}");
+        let used = (p.video_kbps + 160) as f64 * OVERHEAD * 2.0;
+        assert!(used <= 3500.0 * HEADROOM + 1.0, "cabe en la subida: {used} {p:?}");
+        assert!(p.video_kbps >= 800, "{p:?}");
+    }
+
+    #[test]
+    fn one_destination_on_the_same_upload_gets_720p() {
+        let p = auto_plan(HD60, 5600, Some(3500), &[Kick], 160);
+        assert_eq!((p.width, p.height, p.fps), (1280, 720, 30), "{p:?}");
+        assert!(p.video_kbps <= 2400 && p.video_kbps >= 2000, "{p:?}");
+    }
+
+    /// Con subida de sobra se emite lo que el usuario eligió, sin pasar del
+    /// máximo de la plataforma.
+    #[test]
+    fn plenty_of_upload_keeps_the_chosen_quality() {
+        let p = auto_plan(HD60, 6000, Some(50_000), &[Twitch, YouTube], 160);
+        assert!(!p.lowered);
+        assert_eq!((p.width, p.height, p.fps, p.video_kbps), (1920, 1080, 60, 6000));
+        let p = auto_plan(HD60, 12_000, Some(50_000), &[Kick], 160);
+        assert_eq!(p.video_kbps, 8000, "el tope de Kick");
+        assert_eq!((p.width, p.height), (1920, 1080));
+    }
+
+    /// Sin saber la subida no se adivina: lo elegido (con el tope de la plataforma).
+    #[test]
+    fn an_unknown_upload_changes_nothing_but_the_platform_cap() {
+        let p = auto_plan(HD60, 9000, None, &[Twitch], 160);
+        assert!(!p.lowered);
+        assert_eq!((p.width, p.height, p.fps, p.video_kbps), (1920, 1080, 60, 8500));
+    }
+
+    /// Nunca sube por encima de lo elegido ni de la tasa del lienzo, y respeta
+    /// su forma (un lienzo ultraancho sigue siéndolo).
+    #[test]
+    fn the_plan_never_goes_above_the_canvas() {
+        let p = auto_plan((1280, 720, 30), 3000, Some(4500), &[Twitch], 160);
+        assert!(p.width <= 1280 && p.fps == 30, "{p:?}");
+        let p = auto_plan((2560, 1080, 60), 6000, Some(5000), &[Twitch], 160);
+        assert!(p.lowered);
+        assert_eq!(p.height, 720, "{p:?}");
+        assert_eq!(p.width, 1706, "misma forma, ancho par: {p:?}");
+        // 50 fps baja a 25 (un fotograma de cada dos), no a 30.
+        let p = auto_plan((1920, 1080, 50), 6000, Some(3000), &[Twitch], 160);
+        assert_eq!(p.fps, 25, "{p:?}");
+    }
+
+    /// Aunque no quepa ni lo más bajo, se emite: a 480p con lo que haya.
+    #[test]
+    fn a_tiny_upload_still_streams_at_the_lowest_step() {
+        let p = auto_plan(HD60, 6000, Some(600), &[Twitch, Kick], 160);
+        assert_eq!((p.height, p.fps), (480, 30), "{p:?}");
+        assert_eq!(p.video_kbps, FLOOR_KBPS, "{p:?}");
     }
 }

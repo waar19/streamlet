@@ -52,10 +52,89 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.7.0", items: release_0_7_0 },
     Release { version: "0.6.0", items: release_0_6_0 },
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_7_0() -> Vec<Item> {
+    use Kind::{Fixed, Improved, New};
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = Vec::new();
+    if !cfg!(target_os = "macos") {
+        items.extend([
+            item(
+                New,
+                || super::twitch::lucide("globe"),
+                ["Páginas web como fuente", "Web pages as a source"],
+                "Alertas, metas o cualquier página, con fondo transparente, el tamaño y los fps que elijas y tu propio CSS. Se usa el Google Chrome, Chromium, Brave o Microsoft Edge que tengas instalado (en Windows, Edge ya viene). Una página quieta no gasta nada; si una alerta animada va pesada en un equipo modesto, bájala a 15 fps.",
+                "Alerts, goals or any page, with a transparent background, the size and fps you pick and your own CSS. It uses the Google Chrome, Chromium, Brave or Microsoft Edge you have installed (Windows already comes with Edge). A still page costs nothing; if an animated alert is heavy on a modest computer, lower it to 15 fps.",
+            ),
+            item(
+                New,
+                || AppIcon::Camera.icon(),
+                ["Quitar el fondo de la cámara", "Remove the camera background"],
+                "Sin croma: en las propiedades de la cámara, «Quitar el fondo» deja sólo a la persona. Se calcula en el procesador; con «Recorte rápido» gasta la mitad.",
+                "No green screen: in the camera's properties, “Remove background” leaves only the person. It runs on the processor; “Fast cutout” uses half as much.",
+            ),
+        ]);
+    }
+    items.push(item(
+        New,
+        || AppIcon::Radio.icon(),
+        ["Calidad automática", "Automatic quality"],
+        "Si tu subida no da para la calidad elegida con todos tus destinos, el directo sale con la resolución, los fps y el bitrate que caben, sin pasar del máximo de cada plataforma. La subida se aprende en cada directo (o con el asistente) y, si a mitad de directo no da, el chat te lo dice. En Ajustes → Salida → Red se ve la subida guardada y se desactiva.",
+        "If your upload can't carry the chosen quality to all your destinations, the stream goes out with the resolution, fps and bitrate that fit, never above each platform's maximum. The upload is learned in each stream (or with the assistant) and, if it falls short mid-stream, the chat tells you. Settings → Output → Network shows the saved upload and turns it off.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Radio.icon(),
+        ["Directos estables con servidores lejanos", "Steady streams to distant servers"],
+        if cfg!(target_os = "linux") {
+            "La subida que aprende cada directo ahora es lo que sale de media, no las ráfagas: el siguiente directo elige una calidad que de verdad cabe. Si tu sistema no usa BBR para la red, Ajustes → Salida → Red te dice cómo activarlo: con servidores lejanos aguanta mucho más."
+        } else {
+            "La subida que aprende cada directo ahora es lo que sale de media, no las ráfagas: el siguiente directo elige una calidad que de verdad cabe."
+        },
+        if cfg!(target_os = "linux") {
+            "The upload each stream learns is now what goes out on average, not the bursts: the next stream picks a quality that really fits. If your system doesn't use BBR for networking, Settings → Output → Network tells you how to turn it on: it holds up much better with distant servers."
+        } else {
+            "The upload each stream learns is now what goes out on average, not the bursts: the next stream picks a quality that really fits."
+        },
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Monitor.icon(),
+        ["Shorts sin trabar equipos modestos", "Shorts that don't bog down modest computers"],
+        "Sin gráfica que codifique o en modo equipo modesto, los shorts verticales sólo se preparan si también emites en vertical: así no hay una segunda codificación que corte el directo.",
+        "Without a GPU encoder or in modest mode, vertical shorts are only prepared when you also stream vertically: no second encode to stutter the stream.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::BadgeCheck.icon(),
+        ["Páginas web en la revisión antes de emitir", "Web pages in the check before going live"],
+        if cfg!(target_os = "macos") {
+            "Si una fuente web no muestra nada, el aviso de antes de emitir te pide que revises la dirección."
+        } else {
+            "Si una fuente web no muestra nada, el aviso de antes de emitir te pide que revises la dirección y que esté instalado Chrome, Chromium, Brave o Edge."
+        },
+        if cfg!(target_os = "macos") {
+            "If a web source shows nothing, the warning before going live asks you to check the address."
+        } else {
+            "If a web source shows nothing, the warning before going live asks you to check the address and that Chrome, Chromium, Brave or Edge is installed."
+        },
+    ));
+    if !cfg!(target_os = "macos") {
+        items.push(item(
+            Fixed,
+            || AppIcon::Volume.icon(),
+            ["Audio del directo sin gorgoteo", "Stream audio without gurgling"],
+            "El audio del sistema, de cada app y de las pestañas del navegador sonaba robótico en el directo y en las grabaciones: se perdía un trozo de cada paquete. Ahora llega entero (sale 50 ms más tarde, sin desincronizarse con la imagen).",
+            "System audio, each app's audio and browser tabs sounded robotic in the stream and recordings: part of every packet was lost. Now it arrives whole (50 ms later, still in sync with the picture).",
+        ));
+    }
+    items
+}
 
 fn release_0_6_0() -> Vec<Item> {
     use Kind::{Fixed, Improved, New};
@@ -545,10 +624,22 @@ mod tests {
     }
 
     #[test]
+    fn news_for_0_7_0_tell_about_web_pages_and_the_cutout() {
+        assert_eq!(RELEASES[0].version, "0.7.0", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.0", "y es la de la app");
+        let items = (RELEASES[0].items)();
+        let text: Vec<String> = items.iter().map(|i| format!("{} {}", i.title[0], i.detail[0]).to_lowercase()).collect();
+        assert!(text.iter().any(|t| t.contains("revisa la dirección") || t.contains("antes de emitir")), "{text:?}");
+        if !cfg!(target_os = "macos") {
+            assert!(items.iter().any(|i| i.kind == Kind::New && i.title[0].contains("Páginas web")), "{text:?}");
+            assert!(items.iter().any(|i| i.kind == Kind::New && i.title[0].contains("Quitar el fondo")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("chrome") && t.contains("edge")), "dice qué navegador hace falta: {text:?}");
+        }
+    }
+
+    #[test]
     fn news_for_0_6_0_tell_about_mkv_shortcuts_and_studio_mode() {
-        assert_eq!(RELEASES[0].version, "0.6.0", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.0", "y es la de la app");
-        let titles: Vec<String> = (RELEASES[0].items)().iter().map(|i| i.title[0].to_lowercase()).collect();
+        let titles: Vec<String> = (release("0.6.0").items)().iter().map(|i| i.title[0].to_lowercase()).collect();
         assert!(titles.iter().any(|t| t.contains("mkv")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("atajo")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("modo estudio")), "{titles:?}");

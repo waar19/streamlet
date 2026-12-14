@@ -1335,12 +1335,17 @@ impl SourceEditor {
                                     })),
                             ),
                     )
-                    .child(div().text_xs().text_color(muted).child(
+                    .child(div().text_xs().text_color(muted).child(if cfg!(target_os = "macos") {
                         tr(
                             "Vision recorta a la persona en el Neural Engine. El recorte rápido gasta la mitad de CPU con bordes algo peores.",
                             "Vision cuts out the person on the Neural Engine. Fast cutout uses half the CPU, with slightly rougher edges.",
-                        ),
-                    )),
+                        )
+                    } else {
+                        tr(
+                            "Se recorta a la persona en el procesador. El recorte rápido gasta la mitad: calcula la silueta en una de cada dos imágenes y, si te mueves deprisa, el borde se queda algo atrás.",
+                            "The person is cut out on the processor. Fast cutout uses half as much: it works out the outline on every other frame, so the edge lags a little when you move quickly.",
+                        )
+                    })),
                 app,
             ));
         }

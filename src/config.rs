@@ -609,6 +609,10 @@ pub struct OutputSettings {
     pub record_with_stream: bool,
     /// MP4 (se abre en todas partes) o MKV (aguanta un corte de luz).
     pub record_format: RecordFormat,
+    /// Calidad automática: si la subida conocida no da para lo elegido con
+    /// todos los destinos, el directo sale con la resolución, los fps y el
+    /// bitrate que caben (nunca por encima de lo elegido).
+    pub auto_quality: bool,
 }
 
 impl Default for OutputSettings {
@@ -635,8 +639,17 @@ impl Default for OutputSettings {
             record_tracks: false,
             record_with_stream: false,
             record_format: RecordFormat::Mp4,
+            auto_quality: true,
         }
     }
+}
+
+/// Lo que se sabe de la conexión (asistente o directos anteriores).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkMemory {
+    /// Subida total que da la conexión (kbps).
+    pub upload_kbps: Option<u32>,
 }
 
 pub const AUDIO_BITRATES: [u32; 5] = [96, 128, 160, 192, 256];
@@ -1840,6 +1853,8 @@ pub struct Config {
     pub vertical: VerticalSettings,
     pub transition: TransitionSettings,
     pub output: OutputSettings,
+    /// La subida aprendida, para la calidad automática.
+    pub network: NetworkMemory,
     pub audio: AudioSettings,
     pub destinations: Vec<Destination>,
     pub scenes: Vec<Scene>,
@@ -2051,6 +2066,7 @@ impl Default for Config {
             vertical: VerticalSettings::default(),
             transition: TransitionSettings::default(),
             output: OutputSettings::default(),
+            network: NetworkMemory::default(),
             audio: AudioSettings::default(),
             destinations: Platform::ALL
                 .iter()
@@ -2530,6 +2546,30 @@ impl Config {
             .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
             .map(|d| d.platform.max_bitrate_kbps())
             .fold(self.canvas_bitrate(canvas), u32::min)
+    }
+
+    /// Con qué calidad sale el lienzo principal: la elegida con el tope de sus
+    /// destinos y, con la calidad automática, lo que cabe en la subida
+    /// guardada repartida entre todas las copias del directo.
+    pub fn stream_plan(&self) -> crate::setup::recommend::StreamPlan {
+        let active = |d: &&Destination| d.enabled && d.is_configured();
+        let main: Vec<Platform> = self
+            .destinations
+            .iter()
+            .filter(active)
+            .filter(|d| !d.uses_enhanced(self) && self.dest_canvas(d) == Canvas::Main)
+            .map(|d| d.platform)
+            .collect();
+        let copies = self.destinations.iter().filter(active).count();
+        let upload = if self.output.auto_quality { self.network.upload_kbps } else { None };
+        crate::setup::recommend::auto_plan_for(
+            (self.video.width, self.video.height, self.video.fps),
+            self.canvas_bitrate(Canvas::Main),
+            upload,
+            &main,
+            copies,
+            self.output.audio_bitrate_kbps,
+        )
     }
 
     /// Con el lienzo vertical activo, da a cada fuente sin disposición vertical
@@ -3334,6 +3374,61 @@ mod light_mode_tests {
     fn old_configs_load_without_the_modest_mode() {
         let video: VideoSettings = serde_json::from_str(r#"{"width":1280,"height":720,"fps":60,"eco_preview":true}"#).unwrap();
         assert!(!video.light_mode);
+    }
+
+    /// Las configuraciones de antes estrenan la calidad automática, sin subida
+    /// guardada (hasta el primer directo o el asistente no cambia nada).
+    #[test]
+    fn old_configs_get_automatic_quality_without_an_upload() {
+        let config: super::Config = serde_json::from_str(r#"{"output":{"video_bitrate_kbps":5600}}"#).unwrap();
+        assert!(config.output.auto_quality);
+        assert_eq!(config.network.upload_kbps, None);
+        let plan = config.stream_plan();
+        assert!(!plan.lowered);
+    }
+
+    fn streaming_to(platforms: &[super::Platform]) -> super::Config {
+        let mut config = super::Config::default();
+        config.video.width = 1920;
+        config.video.height = 1080;
+        config.video.fps = 60;
+        config.output.video_bitrate_kbps = 5600;
+        for dest in &mut config.destinations {
+            dest.enabled = platforms.contains(&dest.platform);
+            dest.server = "rtmp://127.0.0.1:9/live".into();
+            dest.key = "k".into();
+        }
+        config
+    }
+
+    /// Con la subida guardada, el lienzo principal sale con lo que cabe; con la
+    /// calidad automática apagada, lo elegido (con el tope de la plataforma).
+    #[test]
+    fn the_stream_plan_follows_the_saved_upload_unless_turned_off() {
+        use super::Platform::{Kick, Twitch};
+        let mut config = streaming_to(&[Twitch, Kick]);
+        config.network.upload_kbps = Some(3500);
+        let plan = config.stream_plan();
+        assert_eq!((plan.height, plan.fps), (480, 30), "{plan:?}");
+        config.destinations.iter_mut().filter(|d| d.platform == Twitch).for_each(|d| d.enabled = false);
+        let plan = config.stream_plan();
+        assert_eq!((plan.width, plan.height, plan.fps), (1280, 720, 30), "solo Kick: {plan:?}");
+        config.output.auto_quality = false;
+        let plan = config.stream_plan();
+        assert_eq!((plan.width, plan.height, plan.fps, plan.video_kbps, plan.lowered), (1920, 1080, 60, 5600, false));
+    }
+
+    /// Un destino del lienzo vertical también gasta subida: cuenta como copia.
+    #[test]
+    fn vertical_destinations_share_the_upload() {
+        use super::Platform::{Kick, TikTok};
+        let mut config = streaming_to(&[Kick]);
+        config.network.upload_kbps = Some(3500);
+        let alone = config.stream_plan();
+        config.vertical.enabled = true;
+        config.destinations.iter_mut().filter(|d| d.platform == TikTok).for_each(|d| d.enabled = true);
+        let shared = config.stream_plan();
+        assert!(shared.video_kbps < alone.video_kbps || shared.height < alone.height, "{alone:?} {shared:?}");
     }
 }
 

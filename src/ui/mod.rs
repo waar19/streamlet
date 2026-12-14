@@ -195,9 +195,16 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
 /// Recursos de gpui-kit más los iconos propios incrustados en el binario.
 struct AppAssets;
 
+/// Iconos de Lucide que se piden con `lucide("…")` y no vienen en el lote de
+/// gpui-kit.
+const LUCIDE_EXTRA: &[(&str, &[u8])] = &[
+    ("icons/columns-2.svg", include_bytes!("../../resources/icons/columns-2.svg")),
+    ("icons/arrow-big-right.svg", include_bytes!("../../resources/icons/arrow-big-right.svg")),
+];
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).chain(LUCIDE_EXTRA).find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -501,6 +508,42 @@ mod tests {
         assert_eq!(parse_hex_color(" #0f0 "), Some(0x00FF00));
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("zzzzzz"), None);
+    }
+
+    /// Cada `lucide("…")` del código tiene su SVG: si falta, el botón sale sin
+    /// icono y cada repintado escribe un error en el registro.
+    #[core::prelude::v1::test]
+    fn every_lucide_icon_in_the_code_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![root];
+        let mut missing = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                const CALL: &str = "lucide(\"";
+                for (i, _) in text.match_indices(CALL) {
+                    let name: String = text[i + CALL.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let asset = format!("icons/{name}.svg");
+                    if !matches!(AppAssets.load(&asset), Ok(Some(_))) {
+                        missing.push(asset);
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "iconos que no existen: {missing:?}");
     }
 }
 

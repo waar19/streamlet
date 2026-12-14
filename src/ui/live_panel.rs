@@ -1354,6 +1354,56 @@ mod tests {
         config
     }
 
+    /// Emitiendo a Kick sin su canal en Ajustes no se lee su chat: el chat lo
+    /// dice (una vez) y dónde ponerlo, en vez de quedarse callado.
+    #[gpui_kit::test]
+    fn kick_without_a_channel_says_where_to_set_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut config = config_with_accounts();
+        config.kick = None;
+        config.kick_channel = String::new();
+        for dest in &mut config.destinations {
+            dest.enabled = dest.platform == Platform::Kick;
+        }
+        assert!(config.destinations.iter().any(|d| d.enabled), "hay un destino de Kick");
+        let (handle, shell) = cx
+            .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+            .expect("open window");
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        let hint = |cx: &mut TestAppContext| -> Vec<String> {
+            chat.read_with(cx, |c, _| {
+                c.lines().iter().filter_map(|l| match &l.line {
+                    Line::Notice(n) if n.contains("canal de Kick") => Some(n.clone()),
+                    _ => None,
+                }).collect()
+            })
+        };
+        main.update(cx, |m, cx| {
+            m.sync_chats(cx);
+            m.sync_chats(cx);
+        });
+        let text = hint(cx);
+        assert_eq!(text.len(), 1, "un solo aviso: {text:?}");
+        assert!(text[0].contains("Ajustes") && text[0].contains("Emisión") && text[0].contains("Canal"), "{text:?}");
+        // Con el canal puesto no se repite; si se vuelve a borrar, se avisa otra vez.
+        main.update(cx, |m, cx| {
+            m.config.kick_channel = "brako".into();
+            m.sync_chats(cx);
+        });
+        assert_eq!(hint(cx).len(), 1, "con canal no hace falta otro aviso");
+        main.update(cx, |m, cx| {
+            m.config.kick_channel = String::new();
+            m.sync_chats(cx);
+        });
+        assert_eq!(hint(cx).len(), 2, "sin canal otra vez, vuelve a decirlo");
+        main.update(cx, |m, _| m.engine.shutdown());
+    }
+
     /// Un error de YouTube (cuota agotada, directo no encontrado…) se avisa
     /// aunque su chat aún no se muestre: sin directo no hay pestaña.
     /// Un comando sin ningún chat donde escribir da un solo error, no dos.

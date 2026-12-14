@@ -142,6 +142,27 @@ pub fn power() -> Power {
     Power { has_battery, on_battery: has_battery && status.ACLineStatus == 0 }
 }
 
+/// El control de congestión TCP del sistema («cubic», «bbr»…).
+#[cfg(target_os = "linux")]
+pub fn congestion_control() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control").ok()?;
+    Some(text.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// ¿Tiene el sistema BBR, cargado o como módulo del núcleo?
+#[cfg(target_os = "linux")]
+pub fn bbr_installed() -> bool {
+    let loaded = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+        .is_ok_and(|s| s.split_whitespace().any(|c| c == "bbr"));
+    loaded
+        || std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+            let dir = std::path::Path::new("/lib/modules").join(release.trim()).join("kernel/net/ipv4");
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with("tcp_bbr.ko"))
+            })
+        })
+}
+
 /// Bytes sin enviar que el núcleo guarda como mucho en un socket de emisión.
 /// Linux deja crecer el búfer hasta varios MB (segundos de vídeo a poco que
 /// baje la subida): la app no veía el atasco hasta que ya era tarde. Con este

@@ -1,9 +1,9 @@
-# Pendientes de Streamlet 0.6.0
+# Pendientes de Streamlet 0.7.0
 
 Lo que falta para dar el producto por terminado, en orden de prioridad.
-Estado al 12 de diciembre de 2026. 0.5.0 está publicada (commit abb3f42,
-release `streamlet-v0.5.0`). **Lo de 0.6.0 no está en commit todavía**
-(rama `linux-port-phase0`).
+Estado al 12 de diciembre de 2026. 0.6.0 está en commit (16589fd).
+**Lo de 0.7.0 (páginas web y quitar el fondo en Linux y Windows) no está
+en commit todavía** (rama `linux-port-phase0`).
 
 ## 1. Cuentas sin crear apps (lo hace quien publica Streamlet)
 
@@ -90,6 +90,11 @@ La app ya emite a los cuatro por RTMP; falta la clave de cada cuenta y
 - [ ] Pedir la clave nueva de Instagram/TikTok al emitir.
 - [ ] Indicación de «mantener para parar» («Al parar, terminarás en N
   destinos»).
+- [ ] Fuente web con una alerta real (StreamElements, Streamlabs): que se
+  vea transparente, que suene y que «Recargar» funcione. Sólo se ha probado
+  con páginas locales y Chrome sin ventana.
+- [ ] Quitar el fondo con la cámara de verdad: bordes, pelo, manos y con
+  poca luz. Sólo se ha probado con una persona dibujada.
 
 ## 4. Rendimiento y Windows
 
@@ -187,6 +192,92 @@ visibles; atajo del micrófono y retraso del micrófono.
   al sondeo adaptativo actual (4–12 s). Se queda el sondeo.
 - Con Ajustes abierto, los atajos de la ventana principal no responden (ya
   era así).
+
+### Ronda 0.7.0 (hecho, sin probar a mano en la app instalada)
+- **Páginas web como fuente** (Linux y Windows): Chrome, Chromium, Brave o
+  Edge del equipo sin ventana (`--headless=new`), por el protocolo DevTools.
+  Un solo proceso para todas las fuentes, con una ventana por fuente;
+  imágenes PNG con `Page.startScreencast`. Fondo transparente, CSS propio,
+  tamaño, fps y «Recargar». Se para cuando nadie mira. Si la app muere, el
+  navegador muere con ella (Linux: `PR_SET_PDEATHSIG` desde un hilo que vive
+  siempre, porque la señal va ligada al hilo que lanza el proceso; Windows:
+  Job Object). Variable `MIDULIVE_BROWSER` para elegir otro navegador.
+  - Medido a 1080p (release de pruebas): alerta animada a 30 fps, la app
+    3,5 ms por imagen y Chrome ~90 % de un núcleo; cambiando toda la página
+    en cada imagen, ~17 fps (límite de Chrome); página quieta, 0.
+    `--disable-gpu` no cambia nada y `Page.captureScreenshot` no es más
+    rápido.
+  - Arreglado de camino: quitar la primera fuente web cerraba el navegador
+    de las demás; las páginas animadas iban a la mitad de los fps.
+- **Quitar el fondo** (Linux y Windows): MediaPipe Selfie Segmentation
+  (`resources/models/selfie_segmentation.onnx`, 462 KB, Apache-2.0, de
+  onnx-community) con tract, sin librerías del sistema. Máscara de 256×256
+  suavizada en el tiempo como en Mac. «Recorte rápido» ejecuta el modelo en
+  uno de cada dos frames. Medido (Ryzen 7 7840HS, release de pruebas): 13,5
+  ms por imagen 1080p (12,3 ms el modelo, en un hilo), un 40 % de un núcleo a
+  30 fps. Si el modelo no da abasto, la cámara recortada baja de fps; con
+  «Recorte rápido», mucho menos.
+  - El paquete .deb pasa de 14,9 a 20,6 MB, casi todo por tract (lee el
+    ONNX y optimiza el modelo al arrancar). Se podría convertir el modelo a
+    NNEF al compilar y usar sólo `tract-nnef` si el tamaño importa.
+- `THIRD_PARTY_LICENSES.md` regenerado con `scripts/licenses.sh`: el modelo
+  (en `scripts/licenses.hbs`) y, por primera vez, las librerías de Linux y
+  Windows. `about.toml` sólo miraba los destinos de macOS, así que faltaban
+  wgpu, GStreamer, tract y las demás. Ahora salen 763 crates (antes 456),
+  todos con licencias aceptadas.
+- **Audio a gorgoteo (arreglado, Linux y Windows):** medido con un tono de
+  1 kHz por el audio del sistema, una app suelta y una pestaña del
+  navegador, contra un servidor RTMP local. Antes: 100 % de los tramos con
+  distorsión (ruido a −4,6 dB del tono, saltos cada 1024 muestras). Causa:
+  el mezclador leía cada bloque justo al acabar su tiempo, pero PipeWire
+  entrega el audio en paquetes al terminarlos y unos ms tarde; el final de
+  casi cada bloque salía en silencio y lo que llegaba después se tiraba.
+  Ahora se mezcla con 50 ms de margen (`INPUT_LATENCY` en
+  `src/engine/audio.rs`; 0 en macOS). Después: tono intacto en las tres
+  vías (0 % de cortes y de distorsión, −56 a −60 dB). La prueba
+  `packets_that_arrive_after_their_time_mix_without_gaps` lo fija; la
+  autoprueba acepta `--app NOMBRE` para repetir la medición.
+  - Queda medir el micrófono: en la autoprueba llegó en cero exacto a partir
+    del segundo 7 (pendiente de ver si es la app o el sistema).
+- **Calidad automática** (Ajustes → Salida → Red, activada por defecto; ahí
+  se ve la subida guardada):
+  con la subida conocida repartida entre todas las copias del directo (también
+  las del lienzo vertical) y el máximo de cada plataforma, el lienzo principal
+  sale con el escalón más alto del asistente que cabe (`auto_plan_for` en
+  `src/setup/recommend.rs`), nunca por encima de lo elegido. Las escenas se
+  siguen componiendo al tamaño del lienzo: el codificador escala (GStreamer
+  `videoscale`) y se salta un fotograma de cada dos para 30 desde 60. La
+  subida se aprende en directo (`src/engine/core/link.rs`: con todas las colas
+  llenas, lo que sale es lo que da; sin cola un minuto, «al menos», que sólo
+  corrige una cifra que se quedó corta) y la guarda también el asistente. Si a
+  mitad de directo se ve que no da, el chat lo dice una vez.
+  - Falta: cambiar de calidad en pleno directo sin cortar. Se descartó
+    reconectar solo (Kick/IVS no deja dos conexiones a la vez y YouTube puede
+    cerrar la emisión al cortarse) y cambiar de resolución en la misma
+    conexión (Twitch e IVS lo desaconsejan).
+  - Medición en directo (13-12-2026, Kick por cable): Cloudflare daba 6–19
+    Mbps de subida, pero a Kick (RTT ~110 ms, pérdidas, cubic) sólo pasaban
+    1,5–3 Mbps y el bitrate dinámico subía y caía a 1400 sin parar. El
+    medidor tomaba el percentil 75 de las muestras con cola llena y guardó
+    5245 kbps (las ráfagas de TCP entre pausas de recuperación). Ahora toma
+    la media sin contar cortes de 1 s o más
+    (`bursts_between_short_pauses_measure_the_average`). BBR
+    (`net.ipv4.tcp_congestion_control=bbr`) aguanta mejor la latencia con
+    pérdidas. Medido el mismo día: con cubic, 1,5–2 Mbps y caídas a 1400
+    cada medio minuto; con BBR, 1080p60 a 5600 kbps estable (5,4–6,1 Mbps
+    confirmados por Kick, ninguna caída en 8 min). Ajustes → Salida → Red lo
+    sugiere en Linux si está instalado y no activo (`bbr_hint`). Windows
+    sigue con cubic y no deja cambiarlo por socket: ahí protege la medición
+    por la media (el siguiente directo sale con lo que cabe).
+- **Shorts en equipos modestos**: con el directo por software (x264) o en
+  modo equipo modesto, el búfer de shorts verticales sólo se prepara si el
+  vertical también se emite (`vertical_shorts_wanted`); si no, el botón lo
+  explica. Antes era un segundo 1080p60 en el procesador.
+  - Diagnóstico que lo motivó: la voz «robótica» y Kick sin imagen eran la
+    subida (~3,5 Mbps) con 1080p60 a 5600 kbps; Kick aceptaba la conexión pero
+    no mostraba nada.
+- Aviso en el chat si se emite a Kick sin canal (Ajustes → Emisión → Kick →
+  Canal) y vuelven los iconos del modo estudio y de «Pasar a directo».
 
 ### Pendientes de la ronda de ajustes
 - El asistente sólo activa el bitrate dinámico, nunca lo apaga (a

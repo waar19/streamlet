@@ -87,7 +87,7 @@ impl Session {
                 .collect();
             let size = pipeline
                 .or(recording)
-                .map(|p| (p.info.width, p.info.height))
+                .map(|p| p.render)
                 .or_else(|| self.enhanced.as_ref().and_then(|e| e.canvases[i]))?;
             if pipeline.is_none() && recording.is_none() && tracks.is_empty() {
                 return None;
@@ -95,7 +95,7 @@ impl Session {
             let encoders = pipeline
                 .into_iter()
                 .chain(recording)
-                .map(|p| (p.encoder.clone(), 1, false))
+                .map(|p| (p.encoder.clone(), p.divisor, false))
                 .chain(tracks)
                 .collect();
             Some((encoders, size))

@@ -1,6 +1,6 @@
 [package]
 name = "midulive"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -34,6 +34,8 @@ webpki-roots = "1.0.12"
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 image = "0.25"
+base64 = "0.22"
+tract-onnx = "0.23"
 pollster = "0.4"
 smallvec = "1"
 wgpu = "30"

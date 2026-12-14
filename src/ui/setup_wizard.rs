@@ -72,6 +72,9 @@ pub fn apply_recommendation(config: &mut Config, rec: &Recommendation, live: boo
     // vertical no puede pasar de ese bitrate sin salirse de la subida medida.
     config.vertical.bitrate_kbps = config.vertical.bitrate_kbps.min(rec.video_kbps);
     config.output.encoder = rec.encoder;
+    if rec.measured_upload_kbps.is_some() {
+        config.network.upload_kbps = rec.measured_upload_kbps;
+    }
     // Se recomienda activarlo con poco margen, pero nunca se apaga: es la red
     // de seguridad si la conexión empeora.
     config.output.dynamic_bitrate |= rec.dynamic_bitrate;

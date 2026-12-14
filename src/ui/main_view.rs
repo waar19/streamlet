@@ -179,6 +179,13 @@ pub struct MainView {
     pub default_mic: Option<DeviceInfo>,
     drag: Option<Drag>,
     dirty: bool,
+    /// Ya se avisó en el chat de que falta el canal de Kick (hasta que se ponga
+    /// o se desactive Kick).
+    kick_channel_hint: bool,
+    /// La calidad con la que salió el directo en curso.
+    live_plan: Option<crate::setup::recommend::StreamPlan>,
+    /// Ya se avisó de que la subida no da para esa calidad.
+    link_hint: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
     /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
     saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -339,6 +346,9 @@ impl MainView {
             default_mic: devices::default_microphone(),
             drag: None,
             dirty: false,
+            kick_channel_hint: false,
+            live_plan: None,
+            link_hint: false,
             saving: Default::default(),
             device_probe: Default::default(),
             probing: Default::default(),
@@ -418,6 +428,9 @@ impl MainView {
         for (cause, loss) in self.strain.update(Instant::now(), &stats) {
             log::warn!("Se pierden imágenes: {cause:?} ({} de {} en {} s)", loss.lost, loss.of, loss.secs);
             self.toast(strain_notification(cause, loss, &stats), cx);
+        }
+        if stats.streaming {
+            self.learn_link(cx);
         }
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
@@ -1089,6 +1102,23 @@ impl MainView {
         });
         let account = self.config.kick.as_ref().map(|a| a.slug.clone());
         self.kick.update(cx, |k, cx| k.want_reading(kick_channel, account.as_deref(), cx));
+        // Se emite a Kick con su clave, pero sin canal no hay chat que leer.
+        let kick_unread = active.contains(&Platform::Kick) && self.config.kick_reading_channel().is_none();
+        if kick_unread && !self.kick_channel_hint {
+            self.chat.update(cx, |c, cx| {
+                c.push(
+                    super::chat::Line::Notice(
+                        tr(
+                            "Para ver aquí el chat de Kick, escribe el nombre de tu canal de Kick en Ajustes → Emisión → Kick → Canal (o conecta tu cuenta).",
+                            "To see the Kick chat here, type your Kick channel name in Settings → Stream → Kick → Channel (or connect your account).",
+                        )
+                        .into(),
+                    ),
+                    cx,
+                )
+            });
+        }
+        self.kick_channel_hint = kick_unread;
     }
 
     pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -1983,6 +2013,8 @@ impl MainView {
                 }
             }
             self.engine.stop_stream();
+            self.learn_link(cx);
+            self.live_plan = None;
             if std::mem::take(&mut self.record_by_stream) {
                 self.stop_recording(window, cx);
             }
@@ -2062,6 +2094,7 @@ impl MainView {
         } else {
             self.config.mark_session_keys_used();
             self.dirty = true;
+            self.started_with_plan(cx);
             self.youtube.read(cx).stream_started();
             if self.config.output.record_with_stream && !self.engine.is_recording() {
                 match self.engine.start_record(&self.config) {
@@ -2079,6 +2112,62 @@ impl MainView {
         }
         self.stats = self.engine.stats();
         cx.notify();
+    }
+
+    /// Recuerda con qué calidad salió el directo y, si la calidad automática
+    /// la bajó, lo dice en el chat.
+    fn started_with_plan(&mut self, cx: &mut Context<Self>) {
+        let plan = self.config.stream_plan();
+        self.live_plan = Some(plan);
+        self.link_hint = false;
+        if !plan.lowered {
+            return;
+        }
+        let upload = self.config.network.upload_kbps.unwrap_or(0) as f64 / 1000.0;
+        let copies = self.config.destinations.iter().filter(|d| d.enabled && d.is_configured()).count();
+        self.chat_notice(
+            trf!(
+                "Calidad automática: el directo sale a {}p{} con {} kbps para que quepa en tu subida (unos {:.1} Mbps para {} destino(s)). Para ver la subida guardada o desactivarla: {}.",
+                "Automatic quality: the stream goes out at {}p{} with {} kbps to fit your upload (about {:.1} Mbps for {} destination(s)). To see the saved upload or turn it off: {}.",
+                plan.height, plan.fps, plan.video_kbps, upload, copies, super::settings::auto_quality_place()
+            ),
+            cx,
+        );
+    }
+
+    fn chat_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.chat.update(cx, |c, cx| c.push(super::chat::Line::Notice(text), cx));
+    }
+
+    /// Guarda la subida que se aprende en directo. Si con ella la calidad
+    /// automática habría elegido menos de lo que sale ahora, lo dice una vez:
+    /// el siguiente directo ya sale ajustado.
+    fn learn_link(&mut self, cx: &mut Context<Self>) {
+        let Some(estimate) = self.engine.link_estimate() else { return };
+        let previous = self.config.network.upload_kbps;
+        let Some(kbps) = estimate.learned(previous) else { return };
+        // Cada segundo cambia algo: sólo se guarda un cambio de más del 10 %.
+        if previous.is_some_and(|p| p.abs_diff(kbps) * 10 < p) {
+            return;
+        }
+        log::info!("Subida aprendida en directo: {kbps} kbps");
+        self.config.network.upload_kbps = Some(kbps);
+        self.dirty = true;
+        let (Some(live), false, true) = (self.live_plan, self.link_hint, self.config.output.auto_quality) else { return };
+        let next = self.config.stream_plan();
+        let less = next.height * next.fps < live.height * live.fps || next.video_kbps * 10 < live.video_kbps * 8;
+        if !less {
+            return;
+        }
+        self.link_hint = true;
+        self.chat_notice(
+            trf!(
+                "Tu subida real ronda {:.1} Mbps y no da para {}p{} a {} kbps con estos destinos: por eso se ve o se oye a saltos. Detén y vuelve a emitir: la calidad automática saldrá a {}p{} con {} kbps.",
+                "Your real upload is about {:.1} Mbps, not enough for {}p{} at {} kbps with these destinations: that's why it stutters. Stop and stream again: automatic quality will go out at {}p{} with {} kbps.",
+                kbps as f64 / 1000.0, live.height, live.fps, live.video_kbps, next.height, next.fps, next.video_kbps
+            ),
+            cx,
+        );
     }
 
     /// Páginas donde se prepara el directo de los destinos activos, sin repetir
@@ -4127,6 +4216,19 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
     for (id, state) in health {
         let Some(source) = scene.sources.iter().find(|s| s.id == *id) else { continue };
         match state {
+            FrameHealth::Missing if matches!(source.kind, SourceKind::Browser(_)) => problems.push(if cfg!(target_os = "macos") {
+                trf!(
+                    "«{}» no muestra la página: revisa la dirección.",
+                    "“{}” isn't showing the page: check the address.",
+                    source.name
+                )
+            } else {
+                trf!(
+                    "«{}» no muestra la página: revisa la dirección y que esté instalado Google Chrome, Chromium, Brave o Microsoft Edge.",
+                    "“{}” isn't showing the page: check the address and that Google Chrome, Chromium, Brave or Microsoft Edge is installed.",
+                    source.name
+                )
+            }),
             FrameHealth::Missing => problems.push(trf!(
                 "«{}» no muestra imagen: revisa el permiso, el dispositivo o la ventana capturada.",
                 "“{}” shows no image: check the permission, the device or the captured window.",

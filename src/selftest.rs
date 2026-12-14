@@ -5,6 +5,9 @@
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
+//! [--system-audio] mezcla también el audio del sistema (sin capturar la pantalla).
+//! [--app NOMBRE] canal propio para el audio de una app («chrome», «pw-play»…).
+//! Con cualquiera de los dos no se mezcla el tono de prueba.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
 use crate::engine::Engine;
@@ -173,6 +176,14 @@ pub fn run(args: &[String]) -> i32 {
         }
         source.effects.remove_background = args.iter().any(|a| a == "--remove-bg");
     }
+    if args.iter().any(|a| a == "--system-audio") {
+        config.audio.system_enabled = true;
+    }
+    if let Some(app) = value_of("--app") {
+        config.audio.system_enabled = true;
+        config.audio.apps.push(crate::config::AppAudio { id: 1, name: app.clone(), app, ..Default::default() });
+    }
+    let captures_output = args.iter().any(|a| a == "--system-audio" || a == "--app");
     if args.iter().any(|a| a == "--mic") {
         config.audio.mic_enabled = true;
         config.audio.mic_device = value_of("--mic-id");
@@ -228,7 +239,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     // Señal de audio de prueba: tono de 440 Hz.
     let mic = engine.mixer().mic.clone();
-    let tone = !config.audio.mic_enabled && value_of("--video").is_none();
+    let tone = !config.audio.mic_enabled && value_of("--video").is_none() && !captures_output;
     std::thread::spawn(move || {
         if !tone {
             return;

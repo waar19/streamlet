@@ -211,6 +211,54 @@ fn tabs() -> [&'static str; SECTIONS] {
     ]
 }
 
+/// Dónde se apaga la calidad automática, para los avisos del directo.
+pub fn auto_quality_place() -> String {
+    format!("{} → {} → {}", tr("Ajustes", "Settings"), tabs()[1], network_group())
+}
+
+/// Grupo de la pestaña «Salida» con la calidad automática.
+fn network_group() -> &'static str {
+    tr("Red", "Network")
+}
+
+/// La subida con la que decide la calidad automática y cómo medirla otra vez.
+pub fn upload_note(upload_kbps: Option<u32>) -> String {
+    match upload_kbps {
+        Some(kbps) => trf!(
+            "Subida guardada: {:.1} Mbps. Si tu conexión da más, mídela con el Asistente de configuración (abajo a la izquierda).",
+            "Saved upload: {:.1} Mbps. If your connection does more, measure it with the Setup assistant (bottom left).",
+            kbps as f64 / 1000.0
+        ),
+        None => tr(
+            "Aún no hay subida guardada: se aprende en el primer directo o se mide con el Asistente de configuración (abajo a la izquierda).",
+            "No upload saved yet: it's learned in your first stream or measured with the Setup assistant (bottom left).",
+        )
+        .into(),
+    }
+}
+
+/// En Linux: si el sistema usa otro control de congestión pero tiene BBR, cómo
+/// activarlo. Con servidores lejanos y pérdidas (Kick desde Latinoamérica, por
+/// ejemplo) cubic frena en cada pérdida y BBR no.
+pub fn bbr_hint(current: Option<&str>, installed: bool) -> Option<String> {
+    let current = current.filter(|c| *c != "bbr" && installed)?;
+    Some(trf!(
+        "Tu sistema usa «{}» para la red. Si el directo sube y baja de bitrate, BBR suele aguantar mucho más con servidores lejanos: sudo modprobe tcp_bbr && sudo sysctl -w net.ipv4.tcp_congestion_control=bbr",
+        "Your system uses «{}» for networking. If the stream's bitrate keeps dropping, BBR usually holds up much better with distant servers: sudo modprobe tcp_bbr && sudo sysctl -w net.ipv4.tcp_congestion_control=bbr",
+        current
+    ))
+}
+
+/// `bbr_hint` con lo que tiene este equipo.
+fn bbr_hint_here() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        bbr_hint(::platform::net::congestion_control().as_deref(), ::platform::net::bbr_installed())
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// Lo que se ajusta en cada sección, bajo su título.
 fn section_lead(ix: usize) -> &'static str {
     match ix {
@@ -1301,6 +1349,7 @@ impl SettingsView {
         let main = &self.main;
         let m = main.read(cx);
         let out = m.config.output.clone();
+        let upload = m.config.network.upload_kbps;
         let live = m.is_live();
         let cx: &App = cx;
         v_flex()
@@ -1396,9 +1445,20 @@ impl SettingsView {
                 ],
                 cx,
             ))
-            .child(group(
-                tr("Red", "Network"),
+            .child(v_flex().gap_2().child(group(
+                network_group(),
                 [row(
+                    tr("Calidad automática", "Automatic quality"),
+                    Some(tr(
+                        "Si tu subida no da para la calidad elegida con todos los destinos, el directo sale con la resolución, los fps y el bitrate que caben (nunca más de lo elegido ni del máximo de cada plataforma). La subida se aprende en cada directo o con el asistente.",
+                        "If your upload can't carry the chosen quality to every destination, the stream goes out with the resolution, fps and bitrate that fit (never above what you chose or each platform's maximum). The upload is learned in each stream or with the assistant.",
+                    )),
+                    Switch::new("auto-quality").checked(out.auto_quality).on_change(on(main, |m, on: &bool, _, cx| {
+                        m.config.output.auto_quality = *on;
+                        m.settings_changed(cx);
+                    })),
+                    cx,
+                ), row(
                     tr("Bitrate dinámico", "Dynamic bitrate"),
                     Some(tr(
                         "Si un destino se satura, baja el bitrate de vídeo de su lienzo hasta que la red se recupera (y luego lo sube poco a poco).",
@@ -1411,7 +1471,8 @@ impl SettingsView {
                     cx,
                 )],
                 cx,
-            ))
+            )).child(footnote(upload_note(upload), cx))
+                .children(bbr_hint_here().map(|hint| footnote(hint, cx))))
             .child(group(
                 "Audio",
                 [row(

@@ -1984,6 +1984,66 @@ fn apply_never_turns_dynamic_bitrate_off() {
     config.output.dynamic_bitrate = true;
     super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
     assert!(config.output.dynamic_bitrate, "pero no se apaga la red de seguridad");
+    assert_eq!(config.network.upload_kbps, Some(300_000), "la subida medida queda para la calidad automática");
+}
+
+/// Con una subida guardada que no da para 1080p60 a dos destinos, el directo
+/// sale a lo que cabe y el chat dice por qué y dónde se desactiva.
+#[gpui_kit::test]
+fn automatic_quality_streams_what_the_upload_holds(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.video.width = 1920;
+    config.video.height = 1080;
+    config.video.fps = 60;
+    config.output.video_bitrate_kbps = 5600;
+    config.network.upload_kbps = Some(3500);
+    for dest in &mut config.destinations {
+        dest.enabled = matches!(dest.platform, Platform::Twitch | Platform::Kick);
+        dest.server = "rtmp://127.0.0.1:9/live".into();
+        dest.key = "test".into();
+    }
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.start_stream(window, cx))).unwrap();
+    let size = main.read_with(cx, |m, _| m.engine.stream_size(crate::config::Canvas::Main));
+    assert_eq!(size, Some((854, 480, 30)), "lo que cabe en ~3,5 Mbps para dos destinos");
+    let notes: Vec<String> = main.read_with(cx, |m, cx| {
+        m.chat.read(cx).lines().iter().filter_map(|l| match &l.line {
+            super::chat::Line::Notice(n) if n.contains("Calidad automática") => Some(n.clone()),
+            _ => None,
+        }).collect()
+    });
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("480p30"), "{notes:?}");
+    // El interruptor está en el grupo «Red» de la pestaña «Salida».
+    assert!(notes[0].contains("Ajustes → Salida → Red"), "{notes:?}");
+    main.update(cx, |m, _| {
+        m.engine.stop_stream();
+        m.engine.shutdown();
+    });
+}
+
+/// En Linux, si el sistema usa cubic pero tiene BBR, Ajustes → Salida → Red
+/// dice cómo activarlo: con servidores lejanos y pérdidas aguanta mucho más.
+#[test]
+fn bbr_is_suggested_only_when_installed_and_off() {
+    let hint = settings::bbr_hint(Some("cubic"), true).expect("cubic con BBR instalado");
+    assert!(hint.contains("BBR") && hint.contains("cubic"), "{hint}");
+    assert!(hint.contains("net.ipv4.tcp_congestion_control=bbr"), "{hint}");
+    assert_eq!(settings::bbr_hint(Some("bbr"), true), None, "ya lo usa");
+    assert_eq!(settings::bbr_hint(Some("cubic"), false), None, "sin BBR en el sistema");
+    assert_eq!(settings::bbr_hint(None, true), None, "no se sabe (Windows, macOS)");
+}
+
+/// Ajustes → Salida → Red dice qué subida tiene guardada la calidad
+/// automática y cómo medirla otra vez si se quedó corta.
+#[test]
+fn the_saved_upload_is_shown_with_how_to_measure_it() {
+    let saved = settings::upload_note(Some(954));
+    assert!(saved.contains("1.0 Mbps"), "{saved}");
+    assert!(saved.contains("Asistente de configuración"), "{saved}");
+    let none = settings::upload_note(None);
+    assert!(none.contains("Asistente de configuración") && !none.contains("Mbps"), "{none}");
 }
 
 #[gpui_kit::test]

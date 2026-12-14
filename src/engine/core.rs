@@ -32,6 +32,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 mod enhanced_session;
+pub mod link;
 
 #[cfg(test)]
 pub(crate) use enhanced_session::tests::fake_server;
@@ -167,6 +168,10 @@ struct Pipeline {
     info: SessionInfo,
     /// Bitrate dinámico (`None` si está desactivado).
     governor: Option<Mutex<Governor>>,
+    /// Tamaño al que se compone el lienzo (el codificador lo escala a `info`).
+    render: (u32, u32),
+    /// Se codifica uno de cada `divisor` fotogramas del lienzo.
+    divisor: u32,
 }
 
 struct Session {
@@ -424,6 +429,8 @@ struct Inner {
     clips: Mutex<ClipSlots>,
     output_workers: OutputWorkers,
     stream_started: Mutex<Option<Instant>>,
+    /// Lo que se aprende de la subida en el directo en curso.
+    link: Mutex<link::LinkMeter>,
     record_started: Mutex<Option<Instant>>,
     last_record_path: Mutex<Option<PathBuf>>,
     last_record_error: Mutex<Arc<Mutex<Option<String>>>>,
@@ -700,6 +707,7 @@ impl Engine {
             clips: Mutex::default(),
             output_workers: OutputWorkers::default(),
             stream_started: Mutex::new(None),
+            link: Mutex::default(),
             record_started: Mutex::new(None),
             last_record_path: Mutex::new(None),
             last_record_error: Default::default(),
@@ -1164,14 +1172,29 @@ impl Engine {
             Canvas::Vertical if out.encoder.is_hevc() => EncoderKind::H264Hardware,
             _ => out.encoder,
         };
-        let video_kbps = config.stream_bitrate(canvas);
+        let render = (width, height);
+        let (width, height, fps, video_kbps) = match canvas {
+            Canvas::Main => {
+                let plan = config.stream_plan();
+                if plan.lowered {
+                    log::info!(
+                        "Calidad automática: {}×{}@{} a {} kbps (subida guardada: {} kbps)",
+                        plan.width, plan.height, plan.fps, plan.video_kbps,
+                        config.network.upload_kbps.unwrap_or(0),
+                    );
+                }
+                (plan.width, plan.height, plan.fps, plan.video_kbps)
+            }
+            Canvas::Vertical => (width, height, video.fps, config.stream_bitrate(canvas)),
+        };
         if video_kbps < config.canvas_bitrate(canvas) {
-            log::info!("{width}×{height}: {video_kbps} kbps, el máximo que admiten todos sus destinos");
+            log::info!("{width}×{height}: {video_kbps} kbps, el máximo que admiten todos sus destinos y la subida");
         }
+        let divisor = (video.fps / fps.max(1)).max(1);
         let info = SessionInfo {
             width,
             height,
-            fps: video.fps,
+            fps,
             video_kbps,
             audio_kbps: out.audio_bitrate_kbps,
             hevc: kind.is_hevc(),
@@ -1181,7 +1204,7 @@ impl Engine {
         let encoder_cfg = VideoEncoderConfig {
             width,
             height,
-            fps: video.fps,
+            fps,
             bitrate_kbps: video_kbps,
             keyframe_sec: out.keyframe_interval_sec,
             kind,
@@ -1196,7 +1219,7 @@ impl Engine {
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
         let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(video_kbps, 1)));
-        session.pipelines[ix(canvas)] = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor });
+        session.pipelines[ix(canvas)] = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor, render, divisor });
         self.inner.publish_encoders(Some(session));
         drop(guard);
         // Fuerza recomposición a resolución completa en el siguiente tick.
@@ -1307,7 +1330,15 @@ impl Engine {
         session.audio.add(&hub);
         let requester = requester_for(&encoder);
         let stream_info = info.stream_info();
-        session.recording = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor: None });
+        session.recording = Some(Pipeline {
+            encoder,
+            kind,
+            hub: hub.clone(),
+            info,
+            governor: None,
+            render: (video.width, video.height),
+            divisor: 1,
+        });
         self.inner.publish_encoders(Some(session));
         drop(guard);
         self.inner.scene_version.fetch_add(1, Ordering::Release);
@@ -1407,6 +1438,7 @@ impl Engine {
             hub.sync_headers();
         }
         *self.inner.stream_started.lock() = Some(Instant::now());
+        *self.inner.link.lock() = link::LinkMeter::default();
         self.inner.sync_captures();
         let names: Vec<&str> = destinations.iter().chain(&enhanced).map(|d| d.name.as_str()).collect();
         let video = self.inner.video.lock().clone();
@@ -1430,20 +1462,29 @@ impl Engine {
     pub fn sync_clip_buffers(&self, config: &Config) {
         let streaming = self.is_streaming();
         let mut removed = false;
+        let live_on = |canvas| {
+            config.destinations.iter().any(|d| d.enabled && d.is_configured() && config.dest_canvas(d) == canvas)
+        };
+        let main_hardware = self.inner.session.lock().as_ref().and_then(|s| s.pipelines[0].as_ref().map(|p| p.encoder.hardware())).flatten();
         for canvas in Canvas::ALL {
             let i = ix(canvas);
             let wanted = streaming
                 && match canvas {
-                    Canvas::Main => config
-                        .destinations
-                        .iter()
-                        .any(|d| d.enabled && d.is_configured() && config.dest_canvas(d) == Canvas::Main),
-                    Canvas::Vertical => config.vertical.enabled,
+                    Canvas::Main => live_on(Canvas::Main),
+                    Canvas::Vertical => vertical_shorts_wanted(
+                        config.vertical.enabled,
+                        live_on(Canvas::Vertical),
+                        main_hardware,
+                        config.video.light_mode,
+                    ),
                 };
+            // Shorts que se saltan para no cargar el equipo: el botón dice por qué.
+            let skipped = streaming && canvas == Canvas::Vertical && config.vertical.enabled;
+            let idle = if skipped && !wanted { shorts_skipped_state() } else { ClipState::Off };
             let mut slots = self.inner.clips.lock();
             if !wanted {
-                if slots.state[i] != ClipState::Off {
-                    slots.state[i] = ClipState::Off;
+                if slots.state[i] != idle {
+                    slots.state[i] = idle;
                     slots.generation[i] += 1;
                     drop(slots);
                     if let Some(hub) = self.hub(canvas) {
@@ -1964,6 +2005,18 @@ impl Engine {
         stats
     }
 
+    /// Tamaño y fps con los que se codifica un lienzo para el directo.
+    pub fn stream_size(&self, canvas: Canvas) -> Option<(u32, u32, u32)> {
+        let guard = self.inner.session.lock();
+        let pipeline = guard.as_ref()?.pipelines[ix(canvas)].as_ref()?;
+        Some((pipeline.info.width, pipeline.info.height, pipeline.info.fps))
+    }
+
+    /// Lo aprendido de la subida en el directo en curso (o el último).
+    pub fn link_estimate(&self) -> Option<link::LinkEstimate> {
+        self.inner.link.lock().estimate()
+    }
+
     pub fn wait_for_outputs(&self) {
         self.inner.output_workers.wait();
     }
@@ -2132,6 +2185,18 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
     let Some(session) = inner.session.try_lock() else { return };
     let Some(session) = session.as_ref() else { return };
     enhanced_session::adapt_enhanced(session, now);
+    // Los dos lienzos comparten la subida: se miden juntos.
+    let mut all = Vec::new();
+    let mut audio_kbps = 0;
+    for pipeline in session.pipelines.iter().flatten() {
+        if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
+            all.extend(b.queue_samples());
+            audio_kbps = pipeline.info.audio_kbps;
+        }
+    }
+    if !all.is_empty() {
+        inner.link.lock().observe(&all, audio_kbps, now);
+    }
     for pipeline in session.pipelines.iter().flatten() {
         let Some(governor) = &pipeline.governor else { continue };
         let broadcaster = pipeline.hub.broadcaster.read();
@@ -3456,7 +3521,10 @@ fn record_only_audio_matches_video_length() {
     assert_eq!(tracks.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["vide", "soun"], "{tracks:?}");
     let (video, audio) = (tracks[0].2, tracks[1].2);
     assert!(video >= 1500, "{video} ms de vídeo");
-    assert!(video.abs_diff(audio) <= 100, "vídeo {video} ms, audio {audio} ms");
+    // El audio se mezcla `INPUT_LATENCY` después de capturarse (para que
+    // llegue entero): al parar, esos últimos ms de audio no entran.
+    let slack = 100 + super::audio::INPUT_LATENCY.as_millis() as u32;
+    assert!(video.abs_diff(audio) <= slack, "vídeo {video} ms, audio {audio} ms");
 }
 
 /// Una grabación MKV de verdad (codificador real) que `ffprobe` lee entera:
@@ -3791,12 +3859,58 @@ fn closing_waits_for_a_clip_being_saved() {
     assert_eq!(mp4_tracks(&path).len(), 2);
 }
 
+/// ¿Se prepara el búfer de shorts verticales en este directo? Si el vertical
+/// se emite, su codificador ya está en marcha. Si no, sería uno más sólo para
+/// los shorts: no con el directo por software (dos x264 a la vez) ni en modo
+/// «equipo modesto» (una sola codificación).
+/// Lo que muestra el botón de short cuando `vertical_shorts_wanted` lo salta.
+fn shorts_skipped_state() -> ClipState {
+    ClipState::Failed(
+        tr(
+            "Sin shorts en este directo: en este equipo serían una segunda codificación. Emite también en vertical para tenerlos.",
+            "No shorts in this stream: on this computer they'd be a second encode. Stream vertically too to get them.",
+        )
+        .to_string(),
+    )
+}
+
+fn vertical_shorts_wanted(enabled: bool, vertical_streamed: bool, main_hardware: Option<bool>, light_mode: bool) -> bool {
+    enabled && (vertical_streamed || (!light_mode && main_hardware != Some(false)))
+}
+
 /// ¿La grabación debe usar el vídeo del directo en vez de su propio
 /// codificador? Sólo si ya hay un directo y el suyo sería por software (dos
 /// x264 a la vez son lo que más carga un procesador modesto) o el modo
 /// «equipo modesto» lo pide (una sola codificación también en la gráfica).
 fn share_stream_encoder(record_hardware: Option<bool>, streaming: bool, light_mode: bool) -> bool {
     streaming && (record_hardware == Some(false) || (light_mode && record_hardware.is_some()))
+}
+
+#[cfg(test)]
+mod shorts_buffer_tests {
+    use super::vertical_shorts_wanted;
+
+    /// Sin gráfica que codifique, los shorts verticales serían un segundo x264
+    /// a 1080p60 junto al del directo: en un equipo modesto lo cortaría.
+    #[test]
+    fn without_a_gpu_the_shorts_buffer_waits_for_a_vertical_stream() {
+        assert!(!vertical_shorts_wanted(true, false, Some(false), false));
+        assert!(vertical_shorts_wanted(true, true, Some(false), false), "si el vertical se emite, ya se codifica");
+        assert!(vertical_shorts_wanted(true, false, Some(true), false), "con GPU, sí");
+        assert!(!vertical_shorts_wanted(false, false, Some(true), false), "sin lienzo vertical, nunca");
+    }
+
+    #[test]
+    fn the_skipped_shorts_button_says_why() {
+        let super::ClipState::Failed(reason) = super::shorts_skipped_state() else { panic!() };
+        assert!(reason.contains("vertical"), "{reason}");
+    }
+
+    #[test]
+    fn in_modest_mode_the_shorts_buffer_waits_for_a_vertical_stream() {
+        assert!(!vertical_shorts_wanted(true, false, Some(true), true));
+        assert!(vertical_shorts_wanted(true, true, Some(true), true));
+    }
 }
 
 #[cfg(test)]

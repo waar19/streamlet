@@ -154,3 +154,55 @@ pub fn at_exit(hook: fn()) {
         let _ = unsafe { libc::atexit(run) };
     }
 }
+
+/// Lanza `command` de forma que el programa muera si muere la app, para no
+/// dejar huérfanos. En Linux usa `PR_SET_PDEATHSIG`, que va ligado al *hilo*
+/// que lanza el proceso, no a la app: por eso todos se lanzan desde un hilo que
+/// vive lo mismo que la app. En otros sistemas sólo lo lanza.
+pub fn spawn_tied_to_app(command: std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Child, Command};
+        use std::sync::mpsc::{Sender, channel};
+        use std::sync::{Mutex, OnceLock};
+        type Request = (Command, Sender<std::io::Result<Child>>);
+        static LAUNCHER: OnceLock<Mutex<Sender<Request>>> = OnceLock::new();
+        let launcher = LAUNCHER.get_or_init(|| {
+            let (tx, rx) = channel::<Request>();
+            std::thread::Builder::new()
+                .name("midulive-launcher".into())
+                .spawn(move || {
+                    use std::os::unix::process::CommandExt;
+                    for (mut command, reply) in rx {
+                        // SAFETY: el cierre sólo llama a `prctl`, que es seguro
+                        // tras `fork` (no reserva memoria ni toma cerrojos).
+                        unsafe {
+                            command.pre_exec(|| {
+                                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                                Ok(())
+                            });
+                        }
+                        let _ = reply.send(command.spawn());
+                    }
+                })
+                .expect("hilo que lanza programas");
+            Mutex::new(tx)
+        });
+        let (reply, result) = channel();
+        let sent = launcher.lock().map(|tx| tx.send((command, reply)).is_ok()).unwrap_or(false);
+        if !sent {
+            return Err(std::io::Error::other("no se pudo lanzar el programa"));
+        }
+        result.recv().unwrap_or_else(|_| Err(std::io::Error::other("no se pudo lanzar el programa")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut command = command;
+        command.spawn()
+    }
+}
+
+/// Si sigue en marcha el proceso `pid`.
+pub fn is_running(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}

@@ -14,6 +14,19 @@ pub const BLOCK_FRAMES: usize = 1024;
 const CHANNELS: usize = 2;
 /// Latencia máxima acumulada por entrada antes de descartar (≈170 ms).
 const MAX_BUFFERED: usize = BLOCK_FRAMES * 8;
+
+/// Lo que se espera a que llegue el audio antes de mezclar un bloque. En
+/// Linux (PipeWire) y Windows cada captura entrega paquetes de 10 a 43 ms al
+/// terminarlos y con unos ms de retraso: sin esperar, el final de casi cada
+/// bloque saldría en silencio y su audio se tiraría al llegar. Las marcas de
+/// tiempo no cambian (la sincronía con el vídeo tampoco): el audio sólo sale
+/// este rato más tarde. Core Audio entrega antes de la hora.
+pub(crate) const INPUT_LATENCY: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 0 } else { 50 });
+
+/// Cuándo se mezcla el bloque que termina en `block_end`.
+fn mix_due(block_end: Instant) -> Instant {
+    block_end + INPUT_LATENCY
+}
 /// Retardo máximo de una entrada (ver `AudioInput::set_delay`).
 pub const MAX_DELAY: Duration = Duration::from_millis(1000);
 
@@ -886,7 +899,7 @@ impl Mixer {
                 let mut index = 0;
                 let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
                 loop {
-                    let deadline = boundary(index + 1);
+                    let deadline = mix_due(boundary(index + 1));
                     let now = Instant::now();
                     if deadline > now {
                         std::thread::sleep(deadline - now);
@@ -899,7 +912,7 @@ impl Mixer {
                     let discontinuity = now.saturating_duration_since(deadline) > Duration::from_millis(250);
                     if discontinuity {
                         // Se retoma el último bloque completo, incluso tras la suspensión del Mac.
-                        let elapsed = now.saturating_duration_since(origin).as_nanos();
+                        let elapsed = now.saturating_duration_since(origin + INPUT_LATENCY).as_nanos();
                         index = ((elapsed * u128::from(SAMPLE_RATE) / block_ns) as u64).saturating_sub(1);
                     }
                     mixer.process(&mut mix, boundary(index), discontinuity);
@@ -1505,6 +1518,42 @@ mod tests {
             }
             let buffered = input.buf.lock().samples.len();
             assert!(buffered < JITTER_TOLERANCE * 3, "deriva {drift}: {buffered} muestras en cola");
+        }
+    }
+
+    /// En Linux (PipeWire) y Windows el audio de un instante llega después:
+    /// en paquetes de 10 a 43 ms (el «quantum») que se entregan al terminar,
+    /// con unos ms de retraso. El mezclador lee cada bloque cuando ya ha
+    /// llegado todo (`mix_due`): sin margen, el final de casi cada bloque
+    /// salía en silencio y se tiraba al llegar (el audio «a gorgoteo»).
+    #[test]
+    fn packets_that_arrive_after_their_time_mix_without_gaps() {
+        for packet in [480usize, 1024, 2048] {
+            let input = AudioInput::default();
+            let origin = Instant::now();
+            let mut produced = 0usize;
+            let mut out = Vec::new();
+            for block in 0..(10 * SAMPLE_RATE as usize / BLOCK_FRAMES) {
+                let block_time = origin + sample_duration(block * BLOCK_FRAMES);
+                let due = mix_due(block_time + sample_duration(BLOCK_FRAMES));
+                loop {
+                    let at = origin + sample_duration(produced);
+                    // Llega al terminar el paquete y con 0 a 4 ms de retraso.
+                    let jitter = Duration::from_millis((produced / packet % 5) as u64);
+                    if at + sample_duration(packet) + jitter > due {
+                        break;
+                    }
+                    input.push_interleaved(&vec![0.5; packet], 1, Some(at));
+                    produced += packet;
+                }
+                let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+                input.mix_into(&mut mix, block_time);
+                out.push(mix);
+            }
+            for (i, mix) in out.iter().enumerate().skip(4) {
+                let silent = mix.iter().filter(|v| (**v - 0.5).abs() > 1e-6).count();
+                assert_eq!(silent, 0, "paquetes de {packet}: {silent} muestras perdidas en el bloque {i}");
+            }
         }
     }
 
