@@ -146,24 +146,43 @@ pub fn main_display_id() -> u32 {
     1
 }
 
+/// Nombres de las cámaras y micros vistos al listarlos, por id.
+///
+/// `name_from_unique_id` se llama al pintar (el micro elegido que no está
+/// conectado), y listar dispositivos arranca GStreamer y pregunta al sistema:
+/// la primera vez tarda segundos y congelaba la ventana al abrir la app. Por
+/// eso sólo lee lo que ya vieron los listados, que se hacen en segundo plano.
+static KNOWN_NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn remember(devices: &[DeviceInfo]) {
+    let mut known = KNOWN_NAMES.lock();
+    let known = known.get_or_insert_with(HashMap::new);
+    for device in devices {
+        known.insert(device.id.clone(), device.name.clone());
+    }
+}
+
 pub fn list_cameras() -> Vec<DeviceInfo> {
-    camera::list().into_iter().map(|c| DeviceInfo { id: c.id, name: c.name }).collect()
+    let cameras: Vec<_> = camera::list().into_iter().map(|c| DeviceInfo { id: c.id, name: c.name }).collect();
+    remember(&cameras);
+    cameras
 }
 
 pub fn list_microphones() -> Vec<DeviceInfo> {
-    audio_capture::microphones().into_iter().map(|m| DeviceInfo { id: m.id, name: m.name }).collect()
+    let mics: Vec<_> = audio_capture::microphones().into_iter().map(|m| DeviceInfo { id: m.id, name: m.name }).collect();
+    remember(&mics);
+    mics
 }
 
 pub fn default_microphone() -> Option<DeviceInfo> {
-    audio_capture::microphones().into_iter().find(|m| m.default).map(|m| DeviceInfo { id: m.id, name: m.name })
+    let mic = audio_capture::microphones().into_iter().find(|m| m.default).map(|m| DeviceInfo { id: m.id, name: m.name });
+    remember(mic.as_slice());
+    mic
 }
 
+/// El nombre de una cámara o micro ya listado (no pregunta al sistema: ver `KNOWN_NAMES`).
 pub fn name_from_unique_id(id: &str) -> Option<String> {
-    camera::list()
-        .into_iter()
-        .find(|c| c.id == id)
-        .map(|c| c.name)
-        .or_else(|| audio_capture::microphones().into_iter().find(|m| m.id == id).map(|m| m.name))
+    KNOWN_NAMES.lock().as_ref()?.get(id).cloned()
 }
 
 /// Ocultar las notificaciones del sistema en la captura (sólo macOS).

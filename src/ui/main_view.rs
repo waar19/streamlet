@@ -184,6 +184,9 @@ pub struct MainView {
     /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
     pub mics: Vec<DeviceInfo>,
     pub default_mic: Option<DeviceInfo>,
+    /// Ya llegó el primer sondeo de dispositivos (fuera de macOS tarda unos
+    /// segundos al abrir la app: GStreamer se prepara).
+    pub devices_ready: bool,
     drag: Option<Drag>,
     dirty: bool,
     /// Ya se avisó en el chat de que falta el canal de Kick (hasta que se ponga
@@ -375,6 +378,7 @@ impl MainView {
             mics: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             default_mic: None,
+            devices_ready: cfg!(target_os = "macos"),
             drag: None,
             dirty: false,
             kick_channel_hint: false,
@@ -458,6 +462,8 @@ impl MainView {
         self.sync_displays(cx);
         let stats = self.engine.stats();
         let probed = self.device_probe.lock().take();
+        let first_probe = probed.is_some() && !self.devices_ready;
+        self.devices_ready |= probed.is_some();
         let (mics, default_mic) = probed.unwrap_or_else(|| (self.mics.clone(), self.default_mic.clone()));
         self.probe_devices(cx);
         let running = self.running_countdowns();
@@ -481,7 +487,8 @@ impl MainView {
         if let Some(notification) = self.updater.tick(live) {
             self.toast(notification, cx);
         }
-        let changed = stats.streaming != self.stats.streaming
+        let changed = first_probe
+            || stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
             || stats.frames_failed != self.stats.frames_failed
             || mics != self.mics
@@ -5067,11 +5074,16 @@ impl Dock {
     /// abrirlo, así aparece lo que se acabe de enchufar.
     fn mic_device_menu(&self, m: &MainView, compact: bool) -> impl IntoElement {
         let current = m.config.audio.mic_device.clone();
-        let label = settings::mic_choices(&m.mics, m.default_mic.as_ref(), &current)
-            .into_iter()
-            .find(|(_, id)| *id == current)
-            .map(|(label, _)| label)
-            .unwrap_or_default();
+        // Hasta el primer sondeo no se sabe qué hay conectado: «no conectado» confundiría.
+        let label = if m.devices_ready {
+            settings::mic_choices(&m.mics, m.default_mic.as_ref(), &current)
+                .into_iter()
+                .find(|(_, id)| *id == current)
+                .map(|(label, _)| label)
+                .unwrap_or_default()
+        } else {
+            tr("Buscando micrófonos…", "Looking for microphones…").to_string()
+        };
         let weak = self.main.downgrade();
         // En columnas sólo cabe el icono: el dispositivo se lee en el tooltip.
         let tooltip: SharedString = if compact { label.clone().into() } else { tr("Dispositivo de entrada", "Input device").into() };
@@ -5936,6 +5948,14 @@ fn hold_button(
 }
 
 /// Barra de estado: emisión, grabación, avisos y rendimiento.
+/// Todavía se preparan los dispositivos o se detecta el hardware de vídeo.
+fn preparing(m: &MainView) -> bool {
+    #[cfg(target_os = "macos")]
+    return !m.devices_ready;
+    #[cfg(not(target_os = "macos"))]
+    return !m.devices_ready || ::platform::hw::report().is_none();
+}
+
 fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
     let m = main.read(cx);
     let theme = cx.theme();
@@ -5982,6 +6002,15 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
             item(Some(AppIcon::Radio.icon()), trf!("EN VIVO {}", "LIVE {}", format_clock(s.stream_secs)), palette::live())
         } else {
             item(Some(AppIcon::Radio.icon()), tr("Sin emisión", "Not streaming"), muted)
+        })
+        // Al abrir la app, mientras se preparan los dispositivos y se prueban los
+        // codificadores: que se vea que algo carga y no parezca colgada.
+        .when(preparing(m), |el| {
+            el.child(item(
+                Some(Icon::new(IconName::Loader)),
+                tr("Preparando audio, vídeo y codificadores…", "Getting audio, video and encoders ready…"),
+                muted,
+            ))
         })
         .when(s.streaming && nothing_on_air(&s.dests), |el| {
             el.child(item(
