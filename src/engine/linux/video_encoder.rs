@@ -132,6 +132,15 @@ fn too_many_rebuilds(recent: &mut Vec<Instant>, now: Instant) -> bool {
     recent.len() >= REBUILDS_BEFORE_CPU
 }
 
+/// El siguiente codificador que probar si `current` falla una y otra vez: el
+/// próximo en preferencia que funcione aquí y no haya fallado ya (x264 el
+/// último, sólo en H.264). `None` si no queda otro: se insiste con el mismo.
+fn next_backend(settings: &Settings, current: video_encode::Backend) -> Option<video_encode::Backend> {
+    video_encode::candidates(settings.codec, true)
+        .into_iter()
+        .find(|b| *b != current && !settings.avoid.contains(b) && video_encode::works(*b, settings.codec))
+}
+
 /// Lo que comparte la salida del codificador con `VideoEncoder`.
 struct Output {
     sink: PacketSink,
@@ -190,6 +199,7 @@ impl VideoEncoder {
             cbr: cfg.rate_control == RateControl::Cbr,
             real_time: cfg.real_time,
             prefer_hardware: cfg.kind != EncoderKind::H264Software,
+            avoid: Vec::new(),
         };
         let out = Arc::new(Output {
             sink,
@@ -281,16 +291,19 @@ impl VideoEncoder {
             *last = Some(Instant::now());
         }
         // Antes que `settings`: `set_bitrate` los toma en este orden.
-        let hardware = self.encoder.lock().backend().is_hardware();
+        let current = self.encoder.lock().backend();
         let settings = {
             let mut settings = self.settings.lock();
-            if hardware
-                && settings.codec == Codec::H264
+            if current.is_hardware()
                 && settings.prefer_hardware
                 && too_many_rebuilds(&mut self.rebuilds.lock(), Instant::now())
+                && let Some(next) = next_backend(&settings, current)
             {
-                log::warn!("El codificador de la gráfica falla una y otra vez: se pasa al del procesador (x264)");
-                settings.prefer_hardware = false;
+                // Otra gráfica antes que el procesador: en un portátil con dos
+                // GPU, si NVENC no abre sesión, AMF o Quick Sync suelen poder.
+                log::warn!("El codificador {} falla una y otra vez: se pasa a {}", current.label(), next.label());
+                settings.avoid.push(current);
+                self.rebuilds.lock().clear();
             }
             settings.clone()
         };

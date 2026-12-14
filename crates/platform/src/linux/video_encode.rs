@@ -85,6 +85,8 @@ pub struct Settings {
     /// Directo: latencia mínima. Grabación: más calidad por bit.
     pub real_time: bool,
     pub prefer_hardware: bool,
+    /// Backends que ya fallaron una y otra vez en esta sesión: se saltan.
+    pub avoid: Vec<Backend>,
 }
 
 /// Preset de x264 según lo que tiene que mover cada hilo del procesador (megapíxeles
@@ -214,6 +216,9 @@ impl VideoEncoder {
         let on_packet: Arc<OnPacket> = Arc::new(on_packet);
         let mut last = String::from("no hay ningún codificador de vídeo");
         for backend in candidates(settings.codec, settings.prefer_hardware) {
+            if settings.avoid.contains(&backend) {
+                continue;
+            }
             if !works(backend, settings.codec) {
                 last = format!("{} no está disponible", backend.label());
                 continue;
@@ -813,6 +818,7 @@ mod tests {
                     cbr: true,
                     real_time: true,
                     prefer_hardware: true,
+                    avoid: Vec::new(),
                 };
                 let enc = VideoEncoder::open(
                     backend,
