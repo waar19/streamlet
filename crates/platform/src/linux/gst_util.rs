@@ -15,6 +15,21 @@ pub(crate) fn init() -> Result<(), String> {
     INIT.get_or_init(|| gst::init().map_err(|e| format!("GStreamer no se pudo iniciar: {e}"))).clone()
 }
 
+/// Ejecuta `f` en un hilo nuevo de prioridad normal y espera su resultado.
+///
+/// En Windows, GLib da a cada hilo que crea la prioridad del hilo que lo pide;
+/// si ése está en MMCSS (compositor, audio), Windows rechaza esa prioridad y
+/// GLib aborta el proceso («Error setting new thread priority»). Abrir un
+/// codificador crea hilos (AMF, D3D11…): desde los hilos con plazo, por aquí.
+pub(crate) fn on_plain_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new().name("midulive-gst-open".into()).spawn_scoped(scope, f) {
+            Ok(handle) => handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(e) => panic!("no se pudo crear un hilo: {e}"),
+        }
+    })
+}
+
 /// Formato en el que se reciben los frames.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Output {

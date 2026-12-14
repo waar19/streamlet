@@ -44,7 +44,13 @@ impl Drop for Chain {
 }
 
 impl Chain {
+    /// En otro hilo: puede llamarse desde el de audio, que está en MMCSS (ver
+    /// `gst_util::on_plain_thread`).
     fn new(sample_rate: u32, output_rate: u32, channels: u32, bitrate_bps: u32) -> Result<Self, String> {
+        gst_util::on_plain_thread(|| Self::build(sample_rate, output_rate, channels, bitrate_bps))
+    }
+
+    fn build(sample_rate: u32, output_rate: u32, channels: u32, bitrate_bps: u32) -> Result<Self, String> {
         gst_util::init()?;
         let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("falta el elemento {name} de GStreamer"));
         let encoder = gst::ElementFactory::make("avenc_aac")

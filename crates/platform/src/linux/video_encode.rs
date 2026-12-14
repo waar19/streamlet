@@ -139,7 +139,7 @@ pub fn works(backend: Backend, codec: Codec) -> bool {
     if let Some(&ok) = cache.lock().ok().and_then(|c| c.get(&(backend, codec)).copied()).as_ref() {
         return ok;
     }
-    let ok = probe(backend, codec);
+    let ok = gst_util::on_plain_thread(|| probe(backend, codec));
     log::info!("Codificador {} {codec:?}: {}", backend.label(), if ok { "disponible" } else { "no disponible" });
     if let Ok(mut c) = cache.lock() {
         c.insert((backend, codec), ok);
@@ -211,7 +211,13 @@ pub struct VideoEncoder {
 
 impl VideoEncoder {
     /// Abre el primer backend que funcione (ver `candidates`).
+    /// Se puede llamar desde un hilo con plazo (compositor): abre en otro (ver
+    /// `gst_util::on_plain_thread`).
     pub fn new(settings: &Settings, on_packet: OnPacket) -> Result<Self, String> {
+        gst_util::on_plain_thread(|| Self::open_first(settings, on_packet))
+    }
+
+    fn open_first(settings: &Settings, on_packet: OnPacket) -> Result<Self, String> {
         gst_util::init()?;
         let on_packet: Arc<OnPacket> = Arc::new(on_packet);
         let mut last = String::from("no hay ningún codificador de vídeo");
@@ -793,6 +799,58 @@ mod tests {
         assert!(!watch.stalled(0, 0));
         assert!(!watch.stalled(20_000, 0));
         assert!(!watch.stalled(20_033, 0));
+    }
+
+    /// El compositor (en MMCSS en Windows) recrea el codificador cuando falla.
+    /// Abrir AMF desde ahí abortaba el proceso: GLib no podía dar a sus hilos
+    /// la prioridad de ese hilo. Cada backend disponible, abierto desde uno así.
+    #[test]
+    #[ignore = "necesita GStreamer con codificadores de vídeo"]
+    fn opens_from_a_deadline_thread() {
+        std::thread::Builder::new()
+            .name("midulive-compositor-test".into())
+            .spawn(|| {
+                crate::process::set_thread_qos(crate::process::ThreadQos::UserInteractive);
+                for backend in candidates(Codec::H264, true) {
+                    if !works(backend, Codec::H264) {
+                        continue;
+                    }
+                    let got = Arc::new(AtomicU64::new(0));
+                    let sink = got.clone();
+                    let others = candidates(Codec::H264, true).into_iter().filter(|b| *b != backend).collect();
+                    let settings = Settings {
+                        codec: Codec::H264,
+                        width: 854,
+                        height: 480,
+                        fps: 30,
+                        bitrate_kbps: 1500,
+                        keyframe_interval: 60,
+                        profile: "high",
+                        cbr: true,
+                        real_time: true,
+                        prefer_hardware: true,
+                        avoid: others,
+                    };
+                    let enc = VideoEncoder::new(&settings, Box::new(move |_| {
+                        sink.fetch_add(1, Ordering::Relaxed);
+                    }))
+                    .unwrap();
+                    assert_eq!(enc.backend(), backend);
+                    for i in 0..30u64 {
+                        assert!(enc.push(&frame(1280, 720, (i * 3) as u8), i * 33, 33, i == 0));
+                        std::thread::sleep(Duration::from_millis(33));
+                    }
+                    let until = std::time::Instant::now() + Duration::from_secs(5);
+                    while got.load(Ordering::Relaxed) < 25 && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    println!("{}: {} paquetes", backend.label(), got.load(Ordering::Relaxed));
+                    assert!(got.load(Ordering::Relaxed) >= 25 && !enc.failed(), "{}", backend.label());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// Cada backend disponible: 60 frames, keyframe al principio y cuando se pide.
