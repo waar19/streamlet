@@ -130,6 +130,9 @@ pub fn installed(backend: Backend, codec: Codec) -> bool {
     gst_util::init().is_ok() && backend.element(codec).is_some_and(|name| gst::ElementFactory::find(name).is_some())
 }
 
+/// Lo más que se espera a la prueba de un codificador (ver `works`).
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// ¿Funciona este backend aquí? Se prueba una vez (codificando un par de
 /// frames de verdad) y se recuerda: un elemento instalado no basta, el
 /// controlador puede no admitir el códec.
@@ -139,7 +142,22 @@ pub fn works(backend: Backend, codec: Codec) -> bool {
     if let Some(&ok) = cache.lock().ok().and_then(|c| c.get(&(backend, codec)).copied()).as_ref() {
         return ok;
     }
-    let ok = gst_util::on_plain_thread(|| probe(backend, codec));
+    // En un hilo propio (normal: ver `gst_util::on_plain_thread`) y con plazo.
+    // Un driver puede quedarse atascado dentro de la prueba (AMF HEVC, al
+    // arrancar a la vez que la ventana): no se espera para siempre y cuenta
+    // como no disponible. El hilo atascado se abandona.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("midulive-encoder-probe".into()).spawn(move || {
+        let _ = tx.send(probe(backend, codec));
+    });
+    let ok = match spawned.map(|_| rx.recv_timeout(PROBE_DEADLINE)) {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(_)) => {
+            log::warn!("Codificador {} {codec:?}: la prueba no terminó en {} s (¿driver atascado?)", backend.label(), PROBE_DEADLINE.as_secs());
+            false
+        }
+        Err(_) => false,
+    };
     log::info!("Codificador {} {codec:?}: {}", backend.label(), if ok { "disponible" } else { "no disponible" });
     if let Ok(mut c) = cache.lock() {
         c.insert((backend, codec), ok);
