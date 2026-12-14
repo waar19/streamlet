@@ -178,11 +178,49 @@ pub enum ScreenTarget {
     SystemAudio,
 }
 
+/// Audio que se abre en otro hilo. Abrirlo espera a GStreamer (al arrancar la
+/// app, a que termine de cargar los plugins: hasta minutos la primera vez) y a
+/// WASAPI, y quien lo pide suele ser la interfaz (`Engine::apply_audio`), que
+/// se quedaba congelada mientras tanto.
+struct OpeningAudio {
+    capture: Arc<Mutex<Option<audio_capture::AudioCapture>>>,
+    opening: Arc<AtomicBool>,
+}
+
+impl OpeningAudio {
+    fn start(open: impl FnOnce() -> Option<audio_capture::AudioCapture> + Send + 'static) -> Self {
+        let capture = Arc::new(Mutex::new(None));
+        let opening = Arc::new(AtomicBool::new(true));
+        let (slot, flag) = (capture.clone(), opening.clone());
+        // Si la sesión se suelta antes de abrirse, lo abierto se cierra al
+        // terminar el hilo (era su última referencia).
+        platform::process::spawn_detached("midulive-audio-open", move || {
+            let opened = open();
+            *slot.lock() = opened;
+            flag.store(false, Ordering::Release);
+        });
+        Self { capture, opening }
+    }
+
+    /// `None` mientras se abre; luego, si se abrió y sigue funcionando.
+    fn working(&self) -> Option<bool> {
+        if self.opening.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.capture.lock().as_ref().is_some_and(|c| !c.failed()))
+    }
+
+    /// Se abrió (aunque haya fallado después).
+    fn opened(&self) -> bool {
+        self.capture.lock().is_some()
+    }
+}
+
 pub struct ScreenCapture {
     capture: Arc<Mutex<Option<screencast::ScreenCapture>>>,
     cancelled: Arc<AtomicBool>,
     /// Audio del sistema (`ScreenTarget::SystemAudio`).
-    audio: Option<audio_capture::AudioCapture>,
+    audio: Option<OpeningAudio>,
 }
 
 impl ScreenCapture {
@@ -205,10 +243,12 @@ impl ScreenCapture {
             }
             ScreenTarget::Window(id) => (screencast::Kind::Window, true, format!("window:{id}")),
             ScreenTarget::SystemAudio => {
-                let audio = audio.and_then(|input| {
-                    audio_capture::AudioCapture::system(timed_push(input))
-                        .inspect_err(|e| log::warn!("No se pudo capturar el audio del sistema: {e}"))
-                        .ok()
+                let audio = audio.map(|input| {
+                    OpeningAudio::start(move || {
+                        audio_capture::AudioCapture::system(timed_push(input))
+                            .inspect_err(|e| log::warn!("No se pudo capturar el audio del sistema: {e}"))
+                            .ok()
+                    })
                 });
                 return Self { capture, cancelled, audio };
             }
@@ -307,7 +347,8 @@ impl ScreenCapture {
     /// Audio del sistema que no se abrió o se cortó (cambió la salida, se
     /// desconectaron unos auriculares…): hay que abrirlo otra vez.
     pub fn system_audio_failed(&self) -> bool {
-        self.audio.as_ref().is_none_or(audio_capture::AudioCapture::failed)
+        // Mientras se abre, no: se reabriría otra vez antes de terminar.
+        self.audio.as_ref().is_none_or(|audio| audio.working() == Some(false))
     }
 }
 
@@ -361,7 +402,7 @@ pub struct AvCapture {
 struct MicState {
     /// El pedido (`None`: el predeterminado, que PipeWire sigue solo).
     wanted: Option<String>,
-    capture: Option<audio_capture::AudioCapture>,
+    capture: OpeningAudio,
 }
 
 /// Una cámara abierta (o que se intentó abrir).
@@ -416,15 +457,18 @@ impl AvCapture {
 
     pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
         let wanted = device_id.filter(|id| !id.is_empty()).map(str::to_string);
-        // Un micro elegido que no está conectado: se espera a que aparezca.
-        let present = wanted.as_ref().is_none_or(|id| audio_capture::microphones().iter().any(|m| &m.id == id));
-        let capture = present
-            .then(|| {
-                audio_capture::AudioCapture::microphone(wanted.as_deref(), timed_push(input))
-                .inspect_err(|e| log::warn!("No se pudo abrir el micrófono: {e}"))
-                .ok()
-            })
-            .flatten();
+        let id = wanted.clone();
+        let capture = OpeningAudio::start(move || {
+            // Un micro elegido que no está conectado: se espera a que aparezca.
+            let present = id.as_ref().is_none_or(|id| audio_capture::microphones().iter().any(|m| &m.id == id));
+            present
+                .then(|| {
+                    audio_capture::AudioCapture::microphone(id.as_deref(), timed_push(input))
+                        .inspect_err(|e| log::warn!("No se pudo abrir el micrófono: {e}"))
+                        .ok()
+                })
+                .flatten()
+        });
         Self { camera: None, mic: Some(MicState { wanted, capture }) }
     }
 
@@ -432,10 +476,12 @@ impl AvCapture {
     /// (desconectada, otra app se la quedó…).
     pub fn needs_restart(&self, _follow_default: bool) -> bool {
         if let Some(mic) = &self.mic {
-            return match &mic.capture {
-                Some(capture) => capture.failed(),
+            return match mic.capture.working() {
+                // Todavía abriéndose.
+                None => false,
+                Some(working) if mic.capture.opened() => !working,
                 // No se pudo abrir: reabrir cuando el elegido esté conectado.
-                None => mic.wanted.as_ref().is_some_and(|id| audio_capture::microphones().iter().any(|m| &m.id == id)),
+                Some(_) => mic.wanted.as_ref().is_some_and(|id| audio_capture::microphones().iter().any(|m| &m.id == id)),
             };
         }
         let Some(state) = &self.camera else { return false };
