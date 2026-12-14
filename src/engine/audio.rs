@@ -815,6 +815,8 @@ pub struct Mixer {
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
     master_peak: [AtomicU32; 2],
+    /// Sonoridad de la mezcla del directo (LUFS a corto plazo).
+    loudness: Mutex<super::loudness::Loudness>,
     /// La mezcla de la grabación, mientras se graba.
     record: Mutex<RecordState>,
     running: AtomicBool,
@@ -882,6 +884,7 @@ impl Mixer {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
             record: Mutex::default(),
             running: AtomicBool::new(true),
         });
@@ -989,12 +992,19 @@ impl Mixer {
         }
         // Tras el limitador no debería actuar nunca; queda como red (y filtra NaN).
         let mut peak = [0f32; 2];
-        for frame in frames {
+        for frame in frames.iter_mut() {
             for ch in 0..CHANNELS {
                 let s = soft_clip(frame[ch]);
                 frame[ch] = s;
                 peak[ch] = peak[ch].max(s.abs());
             }
+        }
+        {
+            let mut loudness = self.loudness.lock();
+            if discontinuity {
+                loudness.reset();
+            }
+            loudness.push(frames);
         }
         for ch in 0..2 {
             if peak[ch] > load_f32(&self.master_peak[ch]) {
@@ -1009,6 +1019,12 @@ impl Mixer {
     /// Añade una entrada a la mezcla mientras siga viva.
     pub fn add_input(&self, input: &Arc<AudioInput>) {
         self.media.lock().push(Arc::downgrade(input));
+    }
+
+    /// Cuánto se oye el directo: LUFS de los últimos 3 s (`None` en silencio
+    /// o hasta tenerlos).
+    pub fn loudness(&self) -> Option<f32> {
+        self.loudness.lock().short_term()
     }
 
     pub fn take_master_peak(&self) -> (f32, f32) {
@@ -1165,7 +1181,7 @@ mod tests {
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), record: Mutex::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(), record: Mutex::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -1193,7 +1209,7 @@ mod tests {
     fn bare_mixer() -> Mixer {
         Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(),
             record: Mutex::default(), running: AtomicBool::new(false),
         }
     }
@@ -1350,7 +1366,7 @@ mod tests {
     fn a_second_rate_keeps_the_clock_of_the_first() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), record: Mutex::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(), record: Mutex::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
@@ -1380,7 +1396,7 @@ mod tests {
         let encode = |resync: bool| {
             let mixer = Mixer {
                 mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), record: Mutex::default(), running: AtomicBool::new(false),
+                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(), record: Mutex::default(), running: AtomicBool::new(false),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -1637,6 +1653,7 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
             record: Mutex::default(),
             running: AtomicBool::new(false),
         };
@@ -1662,6 +1679,7 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
             record: Mutex::default(),
             running: AtomicBool::new(false),
         };
@@ -1685,6 +1703,36 @@ mod tests {
         assert_eq!(mixer.take_master_peak(), (0., 0.));
     }
 
+    /// La mezcla del directo mide su sonoridad: un tono de 1 kHz a −20 dBFS
+    /// por el micro (en los dos canales) da unos −20 LUFS a los 3 s.
+    #[test]
+    fn the_stream_mix_reports_its_loudness() {
+        let mixer = Mixer {
+            mic: Arc::new(AudioInput::default()),
+            system: Arc::new(AudioInput::default()),
+            media: Mutex::new(Vec::new()),
+            encodings: Mutex::default(),
+            limiter: Mutex::default(),
+            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
+            record: Mutex::default(),
+            running: AtomicBool::new(false),
+        };
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        let mut n = 0usize;
+        assert_eq!(mixer.loudness(), None);
+        while n < SAMPLE_RATE as usize * 7 / 2 {
+            let tone: Vec<f32> = (0..BLOCK_FRAMES)
+                .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 997.0 * (n + i) as f32 / SAMPLE_RATE as f32).sin())
+                .collect();
+            n += BLOCK_FRAMES;
+            mixer.mic.push_interleaved(&tone, 1, None);
+            mixer.process(&mut mix, Instant::now(), false);
+        }
+        let lufs = mixer.loudness().expect("3 s de tono");
+        assert!((lufs + 20.0).abs() < 1.0, "{lufs}");
+    }
+
     #[test]
     fn hot_microphone_is_limited_and_reported_as_clipping() {
         // Un grito que ya llega recortado del micro, con el volumen a +3,5 dB
@@ -1696,6 +1744,7 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
             record: Mutex::default(),
             running: AtomicBool::new(false),
         };

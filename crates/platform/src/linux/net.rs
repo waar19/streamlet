@@ -149,6 +149,13 @@ pub fn congestion_control() -> Option<String> {
     Some(text.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// ¿Puede una app elegir BBR para sus sockets sin privilegios? (Entonces la
+/// emisión ya lo usa aunque el sistema tenga otro por defecto.)
+#[cfg(target_os = "linux")]
+pub fn bbr_allowed() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control").is_ok_and(|s| s.split_whitespace().any(|c| c == "bbr"))
+}
+
 /// ¿Tiene el sistema BBR, cargado o como módulo del núcleo?
 #[cfg(target_os = "linux")]
 pub fn bbr_installed() -> bool {
@@ -211,6 +218,45 @@ pub fn queued_bytes(_sock: &TcpStream) -> Option<u64> {
     None
 }
 
+/// Elige BBR para este socket si el sistema deja (está en
+/// `tcp_allowed_congestion_control`, sin privilegios). BBR mide el ancho de
+/// banda y el retardo en vez de tomar cada pérdida por un atasco. En el banco
+/// de red (`scripts/bench-network.sh`: 150 ms y 1,5 % de pérdidas, 6 Mbps)
+/// sostuvo lo mismo que cubic, porque lo que limitaba era el gobernador de
+/// bitrate; no cuesta nada y no empeora. Devuelve el que queda en uso.
+#[cfg(target_os = "linux")]
+pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let name = b"bbr";
+    // SAFETY: el descriptor es de un socket abierto que `sock` mantiene vivo
+    // y el nombre es un búfer de la longitud indicada (sin nulo: lo admite).
+    let _ = unsafe {
+        libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, name.as_ptr().cast(), name.len() as libc::socklen_t)
+    };
+    socket_congestion_control(sock)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prefer_bbr(_sock: &TcpStream) -> Option<String> {
+    None
+}
+
+/// El control de congestión del socket («cubic», «bbr»…).
+#[cfg(target_os = "linux")]
+pub fn socket_congestion_control(sock: &TcpStream) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let mut buf = [0u8; 16];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: `buf` y `len` viven durante la llamada y `len` es su tamaño.
+    let result = unsafe { libc::getsockopt(sock.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, buf.as_mut_ptr().cast(), &raw mut len) };
+    if result != 0 {
+        return None;
+    }
+    let text = &buf[..(len as usize).min(buf.len())];
+    let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
+    Some(String::from_utf8_lossy(&text[..end]).into_owned()).filter(|s| !s.is_empty())
+}
+
 /// El límite que tiene ahora el socket (para las pruebas).
 #[cfg(target_os = "linux")]
 pub fn unsent_limit(sock: &TcpStream) -> Option<u32> {
@@ -251,6 +297,21 @@ mod tests {
         wlo1\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
         enp2s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
         docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+
+    /// Con BBR permitido, la emisión lo usa; si no, se queda el del sistema.
+    #[test]
+    fn the_stream_socket_prefers_bbr_when_allowed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let before = socket_congestion_control(&sock).expect("todo socket TCP tiene uno");
+        let allowed = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control").unwrap_or_default();
+        let after = prefer_bbr(&sock).unwrap();
+        if allowed.split_whitespace().any(|c| c == "bbr") {
+            assert_eq!(after, "bbr");
+        } else {
+            assert_eq!(after, before, "sin permiso, no cambia");
+        }
+    }
 
     #[test]
     fn the_default_route_with_the_lowest_metric_wins() {

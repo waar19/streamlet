@@ -303,6 +303,8 @@ pub struct Levels {
     pub apps: Vec<super::app_audio::AppLevel>,
     /// La mezcla de la grabación; None si no se graba.
     pub record: Option<(f32, f32)>,
+    /// Sonoridad de la mezcla del directo (LUFS, últimos 3 s).
+    pub loudness: Option<f32>,
 }
 
 /// Bitrate de vídeo de un lienzo en marcha: el configurado y el que usa ahora
@@ -424,6 +426,8 @@ struct Inner {
     /// Última vez (ns) que la UI pintó el preview; si deja de pintarse (ventana
     /// oculta, pantalla bloqueada) el motor deja de renderizarlo.
     preview_seen_ns: AtomicU64,
+    /// Modo juego con la ventana en segundo plano: el preview va a 15 fps.
+    background_preview: AtomicBool,
     preview_tx: async_channel::Sender<()>,
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
     /// Dónde está el mensaje del chat en cada lienzo (ver `Compositor::chat_rect`).
@@ -445,6 +449,8 @@ struct Inner {
     record_audio_kbps: AtomicU32,
     /// Clips y shorts. Cerrojo después del de `session` si se toman los dos.
     clips: Mutex<ClipSlots>,
+    /// Se pulsó «Short» en este directo: el búfer vertical corre (ver `shorts_mode`).
+    shorts_requested: AtomicBool,
     output_workers: OutputWorkers,
     stream_started: Mutex<Option<Instant>>,
     /// Lo que se aprende de la subida en el directo en curso.
@@ -487,9 +493,28 @@ fn rasterized(kind: &SourceKind) -> bool {
         | SourceKind::TwitchAlerts(_))
 }
 
+#[cfg(test)]
 fn preview_due(live: bool, eco: bool, fps: u32, frame_index: u64) -> bool {
-    let every = if live && eco { u64::from(fps.div_ceil(30).max(1)) } else { 1 };
-    frame_index.is_multiple_of(every)
+    preview_due_in(live, eco, false, fps, frame_index)
+}
+
+/// ¿Se reduce en la gráfica la salida más pequeña que el lienzo? Sí, salvo
+/// con `MIDULIVE_GPU_SCALE=0`.
+#[cfg(not(target_os = "macos"))]
+fn gpu_scale_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MIDULIVE_GPU_SCALE").is_none_or(|v| v != "0"))
+}
+
+/// Ritmo del preview en directo: a 30 fps en el modo ahorro y a 15 con la
+/// ventana en segundo plano en modo juego (`background`).
+fn preview_due_in(live: bool, eco: bool, background: bool, fps: u32, frame_index: u64) -> bool {
+    let cap = match (live, background, eco) {
+        (true, true, _) => 15,
+        (true, false, true) => 30,
+        _ => return true,
+    };
+    frame_index.is_multiple_of(u64::from(fps.div_ceil(cap).max(1)))
 }
 
 #[cfg(test)]
@@ -500,6 +525,19 @@ fn the_live_preview_is_capped_at_30_fps_in_eco_mode() {
     assert_eq!(shown(true, true, 30), 30);
     assert_eq!(shown(true, false, 60), 60, "sin modo ahorro, a la par que el lienzo");
     assert_eq!(shown(false, true, 60), 60, "sin emitir lo limita el propio bucle");
+}
+
+/// Modo juego: en directo y sin mirar Streamlet (estás en el juego), la
+/// vista previa baja a 15 fps y deja la gráfica al juego. Al volver a la
+/// ventana, a su ritmo normal.
+#[cfg(test)]
+#[test]
+fn the_preview_slows_down_while_you_play() {
+    let shown = |live, background, fps| (0..fps as u64).filter(|i| preview_due_in(live, false, background, fps, *i)).count();
+    assert_eq!(shown(true, true, 60), 15);
+    assert_eq!(shown(true, true, 30), 15);
+    assert_eq!(shown(true, false, 60), 60);
+    assert_eq!(shown(false, true, 60), 60, "sin emitir no hace falta");
 }
 
 fn shown(source: &Source, vertical: bool) -> bool {
@@ -711,6 +749,7 @@ impl Engine {
             twitch_alert: Mutex::new(None),
             chat_messages: Mutex::default(),
             preview_seen_ns: AtomicU64::new(super::sys::now_ns()),
+            background_preview: AtomicBool::new(false),
             preview_tx,
             native_sizes: Mutex::new(HashMap::new()),
             chat_rects: Mutex::default(),
@@ -723,6 +762,7 @@ impl Engine {
             record_audio: Mutex::new(None),
             record_audio_kbps: AtomicU32::new(160),
             clips: Mutex::default(),
+            shorts_requested: AtomicBool::new(false),
             output_workers: OutputWorkers::default(),
             stream_started: Mutex::new(None),
             link: Mutex::default(),
@@ -1112,6 +1152,12 @@ impl Engine {
         current[ix(canvas)] = size;
     }
 
+    /// Modo juego: con la ventana de Streamlet en segundo plano, el preview
+    /// en directo baja a 15 fps (el directo no cambia).
+    pub fn set_background_preview(&self, on: bool) {
+        self.inner.background_preview.store(on, Ordering::Relaxed);
+    }
+
     /// La UI lo llama cada vez que dibuja el preview.
     pub fn preview_seen(&self) {
         self.inner.preview_seen_ns.store(super::sys::now_ns(), Ordering::Relaxed);
@@ -1393,6 +1439,8 @@ impl Engine {
         if self.is_streaming() {
             return Ok(());
         }
+        // Cada directo empieza sin búfer vertical hasta que se pida.
+        self.inner.shorts_requested.store(false, Ordering::Relaxed);
         let destinations: Vec<_> =
             config.destinations.iter().filter(|d| d.enabled && d.is_configured()).map(Destination::for_stream).collect();
         if destinations.is_empty() {
@@ -1480,27 +1528,47 @@ impl Engine {
     /// segundo plano los codificadores que falten (sin directo ni alertas de
     /// Twitch: el codificador normal del lienzo). Se puede llamar cuando sea.
     pub fn sync_clip_buffers(&self, config: &Config) {
+        self.sync_clip_buffers_inner(config);
+    }
+
+    /// El botón «Short» está esperando a que se pida el búfer vertical.
+    pub fn shorts_on_demand(&self) -> bool {
+        self.inner.clips.lock().state[ix(Canvas::Vertical)] == shorts_on_demand_state()
+    }
+
+    /// Arranca el búfer vertical de este directo (pulsar «Short» la primera vez).
+    pub fn request_shorts(&self, config: &Config) {
+        self.inner.shorts_requested.store(true, Ordering::Relaxed);
+        self.sync_clip_buffers_inner(config);
+    }
+
+    fn sync_clip_buffers_inner(&self, config: &Config) {
         let streaming = self.is_streaming();
         let mut removed = false;
         let live_on = |canvas| {
             config.destinations.iter().any(|d| d.enabled && d.is_configured() && config.dest_canvas(d) == canvas)
         };
         let main_hardware = self.inner.session.lock().as_ref().and_then(|s| s.pipelines[0].as_ref().map(|p| p.encoder.hardware())).flatten();
+        let vertical_mode = shorts_mode(
+            config.vertical.enabled,
+            live_on(Canvas::Vertical),
+            main_hardware,
+            config.video.light_mode,
+            self.inner.shorts_requested.load(Ordering::Relaxed),
+        );
         for canvas in Canvas::ALL {
             let i = ix(canvas);
             let wanted = streaming
                 && match canvas {
                     Canvas::Main => live_on(Canvas::Main),
-                    Canvas::Vertical => vertical_shorts_wanted(
-                        config.vertical.enabled,
-                        live_on(Canvas::Vertical),
-                        main_hardware,
-                        config.video.light_mode,
-                    ),
+                    Canvas::Vertical => vertical_mode == ShortsMode::Running,
                 };
-            // Shorts que se saltan para no cargar el equipo: el botón dice por qué.
-            let skipped = streaming && canvas == Canvas::Vertical && config.vertical.enabled;
-            let idle = if skipped && !wanted { shorts_skipped_state() } else { ClipState::Off };
+            // Shorts sin búfer: el botón dice por qué (o que basta pulsarlo).
+            let idle = match (streaming && canvas == Canvas::Vertical, vertical_mode) {
+                (true, ShortsMode::Skipped) => shorts_skipped_state(),
+                (true, ShortsMode::OnDemand) => shorts_on_demand_state(),
+                _ => ClipState::Off,
+            };
             let mut slots = self.inner.clips.lock();
             if !wanted {
                 if slots.state[i] != idle {
@@ -1515,7 +1583,11 @@ impl Engine {
                 continue;
             }
             // Uno que falló no se reintenta hasta el siguiente directo.
-            if slots.state[i] != ClipState::Off {
+            // Arranca desde apagado o desde «esperando» (no tras un fallo real).
+            let idle_now = slots.state[i] == ClipState::Off
+                || slots.state[i] == shorts_on_demand_state()
+                || slots.state[i] == shorts_skipped_state();
+            if !idle_now {
                 continue;
             }
             slots.state[i] = ClipState::Starting;
@@ -1709,6 +1781,23 @@ impl Engine {
         }
     }
 
+    /// Vuelve a publicar un destino (Kick dio el directo por terminado
+    /// aunque seguía aceptando el vídeo). Cierra su publicación, espera a que
+    /// cierre (con la misma clave abierta, el servidor se queda con la vieja)
+    /// y la abre de nuevo. Bloquea unos segundos: fuera del hilo de la ventana.
+    /// Si es el único destino de su lienzo, el codificador se para y vuelve.
+    pub fn restart_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
+        if !self.is_streaming() {
+            return Ok(());
+        }
+        log::info!("Se reconecta {}", dest.name);
+        self.remove_destination(dest.id);
+        if !self.wait_stream_closed() {
+            log::warn!("{}: la publicación anterior no terminó de cerrar a tiempo; se reconecta igualmente", dest.name);
+        }
+        self.add_destination(dest, config)
+    }
+
     /// Quita un destino de la emisión en curso. Si su lienzo se queda sin
     /// destinos (y no se graba), se para su codificador.
     pub fn remove_destination(&self, id: u64) {
@@ -1782,6 +1871,13 @@ impl Engine {
         self.sync_record_audio(None);
         self.end_idle_pipelines();
         self.inner.sync_captures();
+    }
+
+    /// Espera a que cierren las conexiones del directo recién detenido (como
+    /// mucho unos segundos; no espera a las grabaciones). Para reconectar con
+    /// otra calidad: si no, la plataforma se queda con la publicación vieja.
+    pub fn wait_stream_closed(&self) -> bool {
+        self.inner.output_workers.wait_network(Duration::from_secs(4))
     }
 
     /// Graba el lienzo principal.
@@ -1944,6 +2040,7 @@ impl Engine {
             mic_clipping: mixer.mic.clipping(),
             apps,
             record: mixer.take_record_peak(),
+            loudness: mixer.loudness(),
         }
     }
 
@@ -2089,6 +2186,8 @@ struct Governor {
     quick_return: bool,
 }
 
+/// Al conectar, TCP aún no va a su ritmo: lo que sale no mide la subida.
+const WARMUP: Duration = Duration::from_secs(10);
 /// Calma antes de subir (se dobla con cada fallo repetido, hasta un minuto).
 const CLIMB_CALM: Duration = Duration::from_secs(10);
 const MAX_CLIMB_CALM: Duration = Duration::from_secs(60);
@@ -2132,7 +2231,7 @@ impl Governor {
         let interval = self.last_sample.replace(now).map(|t| now.saturating_duration_since(t));
         let since_change = self.last_change.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
         let held = now.saturating_duration_since(self.last_change.or(self.started).unwrap_or(now));
-        self.started.get_or_insert(now);
+        let warming = now.saturating_duration_since(*self.started.get_or_insert(now)) < WARMUP;
         let mut next: Option<u32> = None;
         let mut calm = false;
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
@@ -2157,8 +2256,9 @@ impl Governor {
                 if since_change < cooldown {
                     break 'proposal current;
                 }
-                // Sólo una cola con trabajo pendiente permite estimar la capacidad de subida.
-                let measured = throughput.filter(|_| surge || previous.is_some_and(|p| p.fill >= 0.10));
+                // Sólo una cola con trabajo pendiente permite estimar la capacidad de
+                // subida, y no al conectar: TCP aún no va a su ritmo (ver `WARMUP`).
+                let measured = throughput.filter(|_| !warming && (surge || previous.is_some_and(|p| p.fill >= 0.10)));
                 // Tras una bajada pueden quedar fotogramas grandes en la cola. Si ya sale
                 // vídeo al ritmo necesario, deja que se vacíe antes de recortar más calidad.
                 if !full && measured.is_some_and(|kbps| kbps >= current * 95 / 100) {
@@ -2170,6 +2270,8 @@ impl Governor {
                     Some(kbps) => (kbps, self.minimum),
                     None => (ceiling, self.target / 4),
                 };
+                // En el arranque, sin descartes, como mucho a la mitad.
+                let floor = if warming && !full { floor.max(self.target / 2) } else { floor };
                 bitrate.min(if full { ceiling } else { current }).max(floor).max(self.minimum).min(current)
             };
             next = Some(next.map_or(proposal, |n| n.max(proposal)));
@@ -2187,7 +2289,17 @@ impl Governor {
                     Some(_) if since_change < HOLD_BELOW_FAILURE => current,
                     _ => self.target,
                 };
-                let step = if std::mem::take(&mut self.quick_return) { ceiling } else { (self.target / 10).max(100) };
+                let gradual = (self.target / 10).max(100);
+                let step = if std::mem::take(&mut self.quick_return) {
+                    ceiling
+                } else if self.failed_at.is_some() && self.repeats == 0 {
+                    // Se sabe dónde falló: cada subida recorre la mitad de lo que
+                    // falta hasta el 90 % de ese nivel (búsqueda binaria). Si ya
+                    // volvió a fallar tras subir, el enlace va a rachas: poco a poco.
+                    (ceiling.saturating_sub(current) / 2).max(gradual)
+                } else {
+                    gradual
+                };
                 next = (current + step).min(ceiling).min(self.target).max(current);
             }
         }
@@ -2648,6 +2760,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             preview_target[ix(Canvas::Main)] = true;
         }
         let preview_target = preview_target.map(|wanted| wanted && preview_enabled);
+        let background_preview = inner.background_preview.load(Ordering::Relaxed);
         // Modo estudio: cada preview enseña la escena preparada y el del
         // programa va aparte (si es la misma escena, no hay modo estudio).
         let staged = inner.staged.lock().clone().filter(|s| s.id != scene.id);
@@ -2723,6 +2836,14 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 };
                 let comp = &mut comps[i];
                 comp.set_canvas(size.0, size.1);
+                // Un codificador más pequeño que el lienzo (calidad rebajada)
+                // recibe su copia ya reducida en la GPU.
+                #[cfg(not(target_os = "macos"))]
+                // MIDULIVE_GPU_SCALE=0 reduce en el procesador, como antes (para
+                // comparar en el banco o si un controlador de la gráfica falla).
+                comp.set_rendition(encoder.as_ref().filter(|_| gpu_scale_enabled()).and_then(|(encoders, _)| {
+                    encoders.iter().map(|(e, _, _)| e.output_size()).find(|s| *s != (size.0 & !1, size.1 & !1))
+                }));
                 let refresh = slots_changed || scenes[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, &scene));
                 if refresh {
                     scenes[i] = Some(RenderScene::resolve(&scene, canvas, size, &last_slots));
@@ -2742,7 +2863,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let preview_changed = shows_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
                 // En directo, con el modo ahorro, el preview se refresca a 30 fps
                 // aunque el lienzo vaya a 60: la emisión no cambia.
-                let wants_preview = shows_preview && (preview_changed || preview_due(any_live, video.eco(), fps, frame_index));
+                let wants_preview = shows_preview && (preview_changed || preview_due_in(any_live, video.eco(), background_preview, fps, frame_index));
                 if rerender || preview_changed {
                     if encoder.is_some() {
                         if rerender {
@@ -2933,7 +3054,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 || comp.waiting_for_images() || comp.has_fresh_images() || comp.animating()
                 || comp.needs_chat_settle() || feeds;
             let resized = preview_size[i] != last_preview_size[i];
-            if (studio_dirty[i] && preview_due(any_live, video.eco(), fps, frame_index)) || resized {
+            if (studio_dirty[i] && preview_due_in(any_live, video.eco(), background_preview, fps, frame_index)) || resized {
                 studio_dirty[i] = false;
                 let (w, h) = preview_size[i];
                 new_preview[i] = platform::autoreleasepool(|| {
@@ -3009,15 +3130,22 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let total = end.saturating_duration_since(begin);
             let other = total.saturating_sub(program).saturating_sub(preview).saturating_sub(submit);
             let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-            log::info!(
-                "frame live={is_live:?} saltados={skipped} programa={:.2} preview={:.2} envío_vt={:.2} otros={:.2} total={:.2} margen={:.2} ms",
-                ms(program),
-                ms(preview),
-                ms(submit),
-                ms(other),
-                ms(total),
-                ms(interval) - ms(end.saturating_duration_since(tick)),
-            );
+            super::perf::record(super::perf::FrameSample {
+                total_ms: ms(total) as f32,
+                program_ms: ms(program) as f32,
+                late: end.saturating_duration_since(tick) > interval,
+            });
+            if super::perf::log_each_frame() {
+                log::info!(
+                    "frame live={is_live:?} saltados={skipped} programa={:.2} preview={:.2} envío_vt={:.2} otros={:.2} total={:.2} margen={:.2} ms",
+                    ms(program),
+                    ms(preview),
+                    ms(submit),
+                    ms(other),
+                    ms(total),
+                    ms(interval) - ms(end.saturating_duration_since(tick)),
+                );
+            }
         }
     }
     // Suelta la GPU con el cerrojo de salida (ver `compositor::gpu_section`):
@@ -3212,7 +3340,7 @@ fn frame_grid_recovers_after_a_stall_without_losing_phase() {
 
 #[cfg(test)]
 mod governor_tests {
-    use super::{ADAPT_INTERVAL, Governor, QueueSample};
+    use super::{ADAPT_INTERVAL, Governor, QueueSample, WARMUP};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -3222,8 +3350,10 @@ mod governor_tests {
 
     #[test]
     fn lowers_on_sustained_backlog_and_recovers_slowly() {
-        let start = Instant::now();
+        let start = Instant::now() + WARMUP;
         let mut g = Governor::new(6000, 1);
+        // Pasado el arranque (ver `the_first_seconds_do_not_take_tcp_warmup_for_the_upload`).
+        assert_eq!(g.step(&[sample(0.0, 0, 0)], 6000, start - WARMUP), None);
         let mut step = |tick, fill, overflows, bytes, current| {
             g.step(&[sample(fill, overflows, bytes)], current, start + ADAPT_INTERVAL * tick)
         };
@@ -3241,11 +3371,14 @@ mod governor_tests {
                 current = next;
             }
         }
-        assert_eq!(raises[0], (49, 2400));
-        assert_eq!(raises[1], (69, 3000));
-        // Sube hasta el 90 % de lo que falló, se queda ahí un minuto y sigue.
-        assert_eq!(raises[5], (149, 5400));
-        assert_eq!(raises[6], (389, 6000));
+        // Cada subida recorre la mitad de lo que falta hasta el 90 % de lo que
+        // falló (5400), nunca menos del 10 % del objetivo: búsqueda binaria.
+        assert_eq!(raises[0], (49, 3600));
+        assert_eq!(raises[1], (69, 4500));
+        assert_eq!(raises[2], (89, 5100));
+        assert_eq!(raises[3], (109, 5400));
+        // Se queda ahí un minuto y sigue.
+        assert_eq!(raises[4], (349, 6000));
         assert_eq!(current, 6000);
     }
 
@@ -3281,6 +3414,42 @@ mod governor_tests {
         let low = current;
         let raise = (561..1400).find_map(|tick| g.step(&[sample(0.0, overflows, 0)], current, at(tick)));
         assert_eq!(raise, Some(low + 560));
+    }
+
+    /// Al conectar, TCP tarda unos segundos en coger ritmo (más con 150 ms
+    /// de ida y vuelta y pérdidas): lo que sale entonces no es la subida. En
+    /// el banco de red, tomarlo por la subida bajaba de 6000 a 1500 kbps y
+    /// costaba 35 s volver. Sin descartes, el arranque baja como mucho a la
+    /// mitad; con la cola desbordada, baja lo que haga falta.
+    #[test]
+    fn the_first_seconds_do_not_take_tcp_warmup_for_the_upload() {
+        let start = Instant::now();
+        let at = |tick: u32| start + ADAPT_INTERVAL * tick;
+        // 2000 kbps de vídeo saliendo (contando el 90 % que mide el gobernador).
+        let bytes = |tick: u32| u64::from(tick) * 69_445;
+        let mut g = Governor::new(6000, 1);
+        let mut current = 6000;
+        let warm_ticks = (WARMUP.as_millis() / ADAPT_INTERVAL.as_millis()) as u32;
+        for tick in 0..warm_ticks {
+            if let Some(next) = g.step(&[sample(0.4, 0, bytes(tick))], current, at(tick)) {
+                assert!(next >= current * 3 / 4, "{current} → {next}: a pasos de 3/4");
+                current = next;
+            }
+        }
+        assert!(current >= 3000, "en el arranque no baja de la mitad sin descartes: {current}");
+        // Pasado el arranque, lo que sale ya es la subida.
+        let cut = (warm_ticks..warm_ticks + 20).find_map(|tick| g.step(&[sample(0.4, 0, bytes(tick))], current, at(tick)));
+        assert_eq!(cut, Some(2000));
+
+        // Con la cola desbordada en el arranque sí baja de la mitad.
+        let mut g = Governor::new(6000, 1);
+        let mut current = 6000;
+        for tick in 0..warm_ticks {
+            if let Some(next) = g.step(&[sample(0.9, u64::from(tick) + 1, 0)], current, at(tick)) {
+                current = next;
+            }
+        }
+        assert!(current < 3000, "{current}");
     }
 
     #[test]
@@ -3353,8 +3522,9 @@ mod governor_tests {
         }
     }
 
-    // Cola FIFO con tres calidades y AAC. Limita la lectura durante 5 s y
-    // cuenta los bytes de vídeo al terminar cada paquete, como el emisor RTMP.
+    // Cola FIFO con tres calidades y AAC. Limita la lectura durante 5 s (pasado
+    // el arranque, ver `WARMUP`) y cuenta los bytes de vídeo al terminar cada
+    // paquete, como el emisor RTMP.
     fn simulate_uplink(track_fps: u32, uplink_kbps: u32) {
         let start = Instant::now();
         let mut governor = Governor::new(12000, 3);
@@ -3367,13 +3537,14 @@ mod governor_tests {
         let mut recovered_peak = 0;
         // Tres pistas de vídeo: la cola de la conexión multipista es tres veces la de una.
         const CAPACITY: usize = super::super::output::QUEUE_CAPACITY * 3;
-        for ms in 0..9000u32 {
+        let drop_at = WARMUP.as_millis() as u32 + 1000;
+        for ms in 0..drop_at + 8000 {
             for (fps, share) in [(track_fps, 65), (track_fps, 25), (track_fps, 10), (47, 0)] {
                 if (ms + 1) * fps / 1000 == ms * fps / 1000 { continue; }
                 let bytes = if share == 0 { 160000 / 8 / fps } else { current * 1000 * share / 100 / 8 / fps };
                 if queue.len() == CAPACITY { lost += 1; } else { queue.push_back((bytes as u64, if share == 0 { 0 } else { bytes as u64 })); }
             }
-            let mut budget = if (1000..6000).contains(&ms) { u64::from(uplink_kbps) / 8 } else { 2000 };
+            let mut budget = if (drop_at..drop_at + 5000).contains(&ms) { u64::from(uplink_kbps) / 8 } else { 2000 };
             while let Some((bytes, video)) = queue.front_mut() {
                 let n = budget.min(*bytes);
                 budget -= n;
@@ -3385,7 +3556,7 @@ mod governor_tests {
                 if budget == 0 { break; }
             }
             peak = peak.max(queue.len());
-            if ms >= 8000 { recovered_peak = recovered_peak.max(queue.len()); }
+            if ms >= drop_at + 7000 { recovered_peak = recovered_peak.max(queue.len()); }
             if ms % 250 == 0 {
                 let input = sample(queue.len() as f32 / CAPACITY as f32, lost, sent_video);
                 if let Some(next) = governor.step(&[input], current, start + Duration::from_millis(ms as u64)) {
@@ -3718,6 +3889,79 @@ fn live_test_config(files: &tempfile::TempDir) -> (Config, std::sync::mpsc::Rece
     (cfg, received)
 }
 
+/// Kick puede dar el directo por terminado mientras sigue aceptando el vídeo:
+/// se reconecta sólo su emisión, con una publicación nueva, y los demás
+/// destinos siguen sin corte.
+#[cfg(test)]
+#[test]
+fn restarting_one_destination_publishes_it_again_and_keeps_the_others() {
+    use crate::config::Platform;
+    let files = tempfile::tempdir().unwrap();
+    let (mut cfg, _received) = live_test_config(&files);
+    let (port, kick_received, _cut) = enhanced_session::tests::fake_publications(None, 1);
+    let mut kick = Destination::new(Platform::Custom);
+    kick.key = "kick".into();
+    kick.enabled = true;
+    kick.server = format!("rtmp://127.0.0.1:{port}/live");
+    cfg.destinations.push(kick.clone());
+    let (engine, _preview) = Engine::new(&cfg);
+    engine.start_stream(&cfg).unwrap();
+    let publishes = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = 0;
+        while seen < n && Instant::now() < deadline {
+            if let Ok(m) = kick_received.recv_timeout(Duration::from_millis(100))
+                && m.type_id == 0
+            {
+                seen += 1;
+            }
+        }
+        seen
+    };
+    assert_eq!(publishes(1), 1, "publica al empezar");
+    let first = cfg.destinations[0].id;
+    engine.restart_destination(&kick, &cfg).unwrap();
+    assert_eq!(publishes(1), 1, "y otra vez tras reconectar");
+    let stats = engine.stats();
+    engine.stop_stream();
+    engine.wait_for_outputs();
+    engine.shutdown();
+    assert!(stats.streaming, "el directo sigue");
+    assert!(stats.dests.iter().any(|d| d.id == first), "el otro destino no se toca");
+    assert!(stats.dests.iter().any(|d| d.id == kick.id));
+}
+
+/// Con Kick como único destino, reconectarlo no termina el directo.
+#[cfg(test)]
+#[test]
+fn restarting_the_only_destination_keeps_the_stream_going() {
+    let files = tempfile::tempdir().unwrap();
+    let (mut cfg, _received) = live_test_config(&files);
+    let (port, received, _cut) = enhanced_session::tests::fake_publications(None, 1);
+    cfg.destinations[0].server = format!("rtmp://127.0.0.1:{port}/live");
+    let only = cfg.destinations[0].clone();
+    let (engine, _preview) = Engine::new(&cfg);
+    engine.start_stream(&cfg).unwrap();
+    let published = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if received.recv_timeout(Duration::from_millis(100)).is_ok_and(|m| m.type_id == 0) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(published());
+    engine.restart_destination(&only, &cfg).unwrap();
+    let again = published();
+    let streaming = engine.is_streaming();
+    engine.stop_stream();
+    engine.wait_for_outputs();
+    engine.shutdown();
+    assert!(streaming, "el directo sigue");
+    assert!(again, "y vuelve a publicar");
+}
+
 #[cfg(test)]
 #[test]
 fn record_mix_runs_while_live_without_recording() {
@@ -3827,6 +4071,12 @@ fn short_buffer_runs_without_vertical_destination() {
     vertical_test_config(&mut cfg);
     let (engine, _preview) = Engine::new(&cfg);
     engine.start_stream(&cfg).unwrap();
+    // Sin pedirlo, el búfer vertical no corre (ni gasta un codificador).
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(engine.stats().clips[1], shorts_on_demand_state());
+    assert!(engine.shorts_on_demand());
+    engine.request_shorts(&cfg);
+    assert!(!engine.shorts_on_demand());
     let ready = wait_until(10, || engine.stats().clips[1] == ClipState::Ready);
     let clip = engine.take_clip(ClipKind::Short);
     engine.stop_stream();
@@ -3864,6 +4114,8 @@ fn stopping_stream_drops_buffers_and_their_encoders() {
     vertical_test_config(&mut cfg);
     let (engine, _preview) = Engine::new(&cfg);
     engine.start_stream(&cfg).unwrap();
+    // El búfer vertical arranca a demanda: como al pulsar «Short».
+    engine.request_shorts(&cfg);
     assert!(wait_until(10, || engine.stats().clips == [ClipState::Ready, ClipState::Ready]));
     engine.stop_stream();
     let stats = engine.stats();
@@ -3882,6 +4134,8 @@ fn turning_vertical_off_mid_stream_closes_its_buffer() {
     vertical_test_config(&mut cfg);
     let (engine, _preview) = Engine::new(&cfg);
     engine.start_stream(&cfg).unwrap();
+    // El búfer vertical arranca a demanda: como al pulsar «Short».
+    engine.request_shorts(&cfg);
     assert!(wait_until(10, || engine.stats().clips == [ClipState::Ready, ClipState::Ready]));
     cfg.vertical.enabled = false;
     engine.sync_clip_buffers(&cfg);
@@ -3941,7 +4195,7 @@ fn closing_waits_for_a_clip_being_saved() {
 /// se emite, su codificador ya está en marcha. Si no, sería uno más sólo para
 /// los shorts: no con el directo por software (dos x264 a la vez) ni en modo
 /// «equipo modesto» (una sola codificación).
-/// Lo que muestra el botón de short cuando `vertical_shorts_wanted` lo salta.
+/// Lo que muestra el botón de short cuando `shorts_mode` lo salta.
 fn shorts_skipped_state() -> ClipState {
     ClipState::Failed(
         tr(
@@ -3952,8 +4206,42 @@ fn shorts_skipped_state() -> ClipState {
     )
 }
 
-fn vertical_shorts_wanted(enabled: bool, vertical_streamed: bool, main_hardware: Option<bool>, light_mode: bool) -> bool {
-    enabled && (vertical_streamed || (!light_mode && main_hardware != Some(false)))
+/// Qué hace el búfer de shorts verticales en un directo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortsMode {
+    /// Sin lienzo vertical.
+    Off,
+    /// Sería una segunda codificación en un equipo sin gráfica o en modo modesto.
+    Skipped,
+    /// Listo para arrancar al pulsar «Short»; hasta entonces no gasta nada.
+    OnDemand,
+    Running,
+}
+
+/// El búfer vertical es un segundo codificador a 1080×1920 durante todo el
+/// directo: sólo corre si el vertical ya se emite o si se pidió.
+fn shorts_mode(enabled: bool, vertical_streamed: bool, main_hardware: Option<bool>, light_mode: bool, requested: bool) -> ShortsMode {
+    if !enabled {
+        ShortsMode::Off
+    } else if vertical_streamed {
+        ShortsMode::Running
+    } else if light_mode || main_hardware == Some(false) {
+        ShortsMode::Skipped
+    } else if requested {
+        ShortsMode::Running
+    } else {
+        ShortsMode::OnDemand
+    }
+}
+
+fn shorts_on_demand_state() -> ClipState {
+    ClipState::Failed(
+        tr(
+            "Pulsa «Short» para empezar a guardar lo último en vertical (usa la gráfica desde entonces hasta el final del directo).",
+            "Press «Short» to start keeping the last minutes in vertical (it uses the GPU from then until the stream ends).",
+        )
+        .to_string(),
+    )
 }
 
 /// ¿La grabación debe usar el vídeo del directo en vez de su propio
@@ -3984,28 +4272,39 @@ mod started_line_tests {
 
 #[cfg(test)]
 mod shorts_buffer_tests {
-    use super::vertical_shorts_wanted;
+    use super::{ShortsMode, shorts_mode};
+
+    /// El búfer vertical (un segundo codificador a 1080×1920) sólo corre si
+    /// se pide pulsando «Short» o si el vertical ya se emite (entonces ya se
+    /// codifica). Antes corría en todo directo con lienzo vertical y GPU.
+    #[test]
+    fn the_shorts_buffer_runs_only_on_demand() {
+        assert_eq!(shorts_mode(true, false, Some(true), false, false), ShortsMode::OnDemand, "sin pedirlo, no corre");
+        assert_eq!(shorts_mode(true, false, Some(true), false, true), ShortsMode::Running, "pedido, con GPU");
+        assert_eq!(shorts_mode(true, true, Some(true), false, false), ShortsMode::Running, "si el vertical se emite, ya se codifica");
+        assert_eq!(shorts_mode(false, false, Some(true), false, true), ShortsMode::Off, "sin lienzo vertical, nunca");
+    }
 
     /// Sin gráfica que codifique, los shorts verticales serían un segundo x264
     /// a 1080p60 junto al del directo: en un equipo modesto lo cortaría.
     #[test]
     fn without_a_gpu_the_shorts_buffer_waits_for_a_vertical_stream() {
-        assert!(!vertical_shorts_wanted(true, false, Some(false), false));
-        assert!(vertical_shorts_wanted(true, true, Some(false), false), "si el vertical se emite, ya se codifica");
-        assert!(vertical_shorts_wanted(true, false, Some(true), false), "con GPU, sí");
-        assert!(!vertical_shorts_wanted(false, false, Some(true), false), "sin lienzo vertical, nunca");
+        assert_eq!(shorts_mode(true, false, Some(false), false, true), ShortsMode::Skipped);
+        assert_eq!(shorts_mode(true, true, Some(false), false, false), ShortsMode::Running);
     }
 
     #[test]
     fn the_skipped_shorts_button_says_why() {
         let super::ClipState::Failed(reason) = super::shorts_skipped_state() else { panic!() };
         assert!(reason.contains("vertical"), "{reason}");
+        let super::ClipState::Failed(reason) = super::shorts_on_demand_state() else { panic!() };
+        assert!(reason.contains("Short"), "{reason}");
     }
 
     #[test]
     fn in_modest_mode_the_shorts_buffer_waits_for_a_vertical_stream() {
-        assert!(!vertical_shorts_wanted(true, false, Some(true), true));
-        assert!(vertical_shorts_wanted(true, true, Some(true), true));
+        assert_eq!(shorts_mode(true, false, Some(true), true, true), ShortsMode::Skipped);
+        assert_eq!(shorts_mode(true, true, Some(true), true, false), ShortsMode::Running);
     }
 }
 

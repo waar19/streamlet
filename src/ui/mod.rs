@@ -6,6 +6,7 @@ mod dialogs;
 mod gpu;
 mod history;
 mod main_view;
+mod prompt;
 mod measured;
 mod meters;
 mod session_keys;
@@ -411,6 +412,8 @@ pub fn run() {
         |cx: &mut App| {
             gpui_kit::init(cx);
             apply_theme(cx);
+            // Las preguntas de confirmación, con el tema de la app (no blancas).
+            prompt::install(cx);
             // El idioma del sistema antes de cargar: una configuración nueva crea
             // su escena por defecto con el nombre en ese idioma.
             crate::i18n::apply(crate::i18n::Language::System);
@@ -433,7 +436,13 @@ pub fn run() {
                     ..TitleBar::window_options()
                 },
                 cx,
-                |window, cx| cx.new(|cx| main_view::Shell::new(config, window, cx)),
+                |window, cx| {
+                    // Antes de abrir las fuentes: el diálogo de captura del
+                    // escritorio sale delante de Streamlet, no escondido detrás.
+                    #[cfg(target_os = "linux")]
+                    ::platform::screencast::set_parent_window(&*window);
+                    cx.new(|cx| main_view::Shell::new(config, window, cx))
+                },
             );
             if let Err(error) = opened {
                 eprintln!("{}", trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}"));

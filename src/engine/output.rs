@@ -191,6 +191,25 @@ impl OutputWorkers {
         workers.push((worker, must_finish));
     }
 
+    /// Espera (como mucho `limit`) a que cierren las conexiones de los destinos
+    /// detenidos, sin esperar a las grabaciones. Al reconectar con la misma
+    /// clave, Twitch y Kick se quedan con la publicación anterior si aún no ha
+    /// cerrado: la nueva conecta y envía, pero el directo no se ve.
+    /// Devuelve si cerraron todas a tiempo.
+    pub fn wait_network(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let closing = self.0.lock().iter().any(|(w, must_finish)| !must_finish && !w.is_finished());
+            if !closing {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Se llama después de detener todas las salidas, sin cerrojos de la sesión.
     pub fn wait(&self) {
         let workers: Vec<_> = self.0.lock().drain(..).collect();
@@ -833,6 +852,23 @@ mod tests {
         delay(r.after_error(false, None, true, Some(2)));
         delay(r.after_error(false, None, true, Some(2)));
         assert!(matches!(r.after_error(false, None, true, Some(2)), Next::GiveUp));
+    }
+
+    #[test]
+    fn a_reconnect_waits_for_old_connections_but_not_for_recordings() {
+        let workers = OutputWorkers::default();
+        let (_hold, recording_blocks) = std::sync::mpsc::channel::<()>();
+        workers.track(std::thread::spawn(move || {
+            let _ = recording_blocks.recv();
+        }));
+        workers.track_network(std::thread::spawn(|| std::thread::sleep(Duration::from_millis(200))));
+        let started = Instant::now();
+        assert!(workers.wait_network(Duration::from_secs(2)), "la conexión vieja cerró");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(200), "esperó al cierre: {took:?}");
+        assert!(took < Duration::from_secs(1), "no esperó a la grabación: {took:?}");
+        workers.track_network(std::thread::spawn(|| std::thread::sleep(Duration::from_secs(5))));
+        assert!(!workers.wait_network(Duration::from_millis(100)), "con plazo agotado avisa");
     }
 
     #[test]

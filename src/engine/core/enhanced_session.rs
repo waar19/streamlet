@@ -538,7 +538,7 @@ pub(super) mod tests {
 
     /// Acepta `cuts + 1` publicaciones; las `cuts` primeras se cortan al recibir
     /// la señal del emisor devuelto.
-    fn fake_publications(
+    pub(crate) fn fake_publications(
         mut resume: Option<mpsc::Receiver<()>>, cuts: usize,
     ) -> (u16, mpsc::Receiver<Message>, mpsc::Sender<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

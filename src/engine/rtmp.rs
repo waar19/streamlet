@@ -468,6 +468,10 @@ impl RtmpClient {
         if !platform::net::limit_unsent(&sock) {
             log::debug!("No se pudo limitar lo pendiente de enviar en el socket");
         }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(control) = platform::net::prefer_bbr(&sock) {
+            log::info!("Control de congestión de la emisión: {control}");
+        }
 
         let io = if url.tls {
             let name = rustls::pki_types::ServerName::try_from(url.host.clone())

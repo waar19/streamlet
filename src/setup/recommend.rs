@@ -1,6 +1,6 @@
 //! Ajustes recomendados a partir del equipo, la conexión y los destinos.
 
-use crate::config::{EncoderKind, Platform};
+use crate::config::{Content, EncoderKind, Platform};
 use crate::i18n::tr;
 
 /// Lo que importa del equipo para recomendar.
@@ -171,6 +171,29 @@ const LADDER: [(u32, u32, u32, u32, u32); 5] = [
     (1280, 720, 30, 3000, 2000),
     (854, 480, 30, 1500, 800),
 ];
+/// Escalones de la calidad automática con pantalla o código: el texto casi
+/// quieto se comprime muy bien y necesita resolución, no fps.
+const SCREEN_LADDER: [(u32, u32, u32, u32, u32); 3] = [
+    (1920, 1080, 30, 4000, 2500),
+    (1280, 720, 30, 2500, 1000),
+    (854, 480, 30, 1200, 500),
+];
+/// Con una cámara (caras, gestos): resolución a 30 fps y más bits por píxel
+/// que una pantalla.
+const TALK_LADDER: [(u32, u32, u32, u32, u32); 3] = [
+    (1920, 1080, 30, 4500, 3000),
+    (1280, 720, 30, 3000, 1500),
+    (854, 480, 30, 1500, 700),
+];
+
+fn ladder(content: Content) -> &'static [(u32, u32, u32, u32, u32)] {
+    match content {
+        Content::Game => &LADDER,
+        Content::Screen => &SCREEN_LADDER,
+        Content::Talk => &TALK_LADDER,
+    }
+}
+
 /// Parte de la subida medida que se usa: el resto, para picos y lo demás.
 const HEADROOM: f64 = 0.75;
 /// Con wifi, datos móviles o satélite la subida cambia más: más margen.
@@ -442,11 +465,12 @@ fn step_fps(canvas_fps: u32, step: u32) -> Option<u32> {
 /// plataforma; si no, el escalón más alto que quepa, con la forma del lienzo.
 /// Sin subida conocida sólo se aplica el tope de las plataformas.
 pub fn auto_plan(canvas: (u32, u32, u32), wanted_kbps: u32, upload_kbps: Option<u32>, destinations: &[Platform], audio_kbps: u32) -> StreamPlan {
-    auto_plan_for(canvas, wanted_kbps, upload_kbps, destinations, destinations.len(), audio_kbps)
+    auto_plan_for(canvas, wanted_kbps, upload_kbps, destinations, destinations.len(), audio_kbps, Content::Game)
 }
 
 /// Como [`auto_plan`], con los topes de `destinations` (los del lienzo) y la
-/// subida repartida entre `copies` (también las del lienzo vertical).
+/// subida repartida entre `copies` (también las del lienzo vertical). Si hay
+/// que rebajar, los escalones dependen de `content` (ver [`ladder`]).
 pub fn auto_plan_for(
     canvas: (u32, u32, u32),
     wanted_kbps: u32,
@@ -454,6 +478,7 @@ pub fn auto_plan_for(
     destinations: &[Platform],
     copies: usize,
     audio_kbps: u32,
+    content: Content,
 ) -> StreamPlan {
     let (cw, ch, cfps) = canvas;
     let cap = destinations.iter().map(|p| p.max_bitrate_kbps()).fold(wanted_kbps, u32::min);
@@ -466,7 +491,7 @@ pub fn auto_plan_for(
     }
     let short = cw.min(ch).max(1);
     let even = |v: f64| ((v / 2.0).round() as u32 * 2).max(2);
-    let steps: Vec<_> = LADDER
+    let steps: Vec<_> = ladder(content)
         .iter()
         .filter(|step| step.1 <= short)
         .filter_map(|&(_, h, fps, ideal, min)| step_fps(cfps, fps).map(|fps| (h, fps, ideal, min)))
@@ -753,6 +778,43 @@ mod tests {
         // 50 fps baja a 25 (un fotograma de cada dos), no a 30.
         let p = auto_plan((1920, 1080, 50), 6000, Some(3000), &[Twitch], 160);
         assert_eq!(p.fps, 25, "{p:?}");
+    }
+
+    /// Lo que se emite decide qué se sacrifica: en un juego, la resolución
+    /// (60 fps se notan más); en pantalla o charla, los fps (el texto y las
+    /// caras necesitan píxeles). Es el caso del directo: ~9 Mbps a dos destinos.
+    #[test]
+    fn the_content_decides_between_fps_and_sharpness() {
+        let plan = |content| {
+            let p = auto_plan_for(HD60, 5600, Some(9000), &[Twitch, Kick], 2, 160, content);
+            (p.width, p.height, p.fps, p.video_kbps)
+        };
+        assert_eq!(plan(Content::Game), (1280, 720, 60, 3000));
+        assert_eq!(plan(Content::Screen), (1920, 1080, 30, 3000));
+        assert_eq!(plan(Content::Talk), (1920, 1080, 30, 3000));
+    }
+
+    /// Con poca subida, la pantalla (texto casi quieto, se comprime muy bien)
+    /// aguanta 720p; una cámara o un juego necesitan más bits por píxel.
+    #[test]
+    fn a_small_upload_keeps_720p_for_a_screen_only() {
+        let plan = |content| {
+            let p = auto_plan_for(HD60, 5600, Some(3500), &[Twitch, Kick], 2, 160, content);
+            (p.height, p.fps)
+        };
+        assert_eq!(plan(Content::Screen), (720, 30));
+        assert_eq!(plan(Content::Talk), (480, 30));
+        assert_eq!(plan(Content::Game), (480, 30));
+    }
+
+    /// Con subida de sobra el contenido no cambia nada: lo elegido.
+    #[test]
+    fn plenty_of_upload_ignores_the_content() {
+        for content in Content::ALL {
+            let p = auto_plan_for(HD60, 6000, Some(50_000), &[Twitch], 1, 160, content);
+            assert!(!p.lowered, "{content:?}");
+            assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60));
+        }
     }
 
     /// Aunque no quepa ni lo más bajo, se emite: a 480p con lo que haya.

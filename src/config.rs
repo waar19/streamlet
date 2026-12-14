@@ -386,6 +386,31 @@ impl RecordQuality {
     }
 }
 
+/// Lo que se emite. Con poca subida, la calidad automática rebaja primero lo
+/// que menos se nota en ese contenido.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Content {
+    /// Juegos: 60 fps antes que resolución.
+    #[default]
+    Game,
+    /// Pantalla, código o presentaciones: el texto necesita resolución.
+    Screen,
+    /// Charla con cámara: resolución y bits para las caras.
+    Talk,
+}
+
+impl Content {
+    pub const ALL: [Content; 3] = [Content::Game, Content::Screen, Content::Talk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Content::Game => tr("Juego", "Gaming"),
+            Content::Screen => tr("Trabajo (pantalla o código)", "Work (screen or code)"),
+            Content::Talk => tr("Charla con cámara", "Talk on camera"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordFormat {
     /// Se abre en cualquier reproductor, móvil o editor.
@@ -623,6 +648,8 @@ pub struct OutputSettings {
     /// todos los destinos, el directo sale con la resolución, los fps y el
     /// bitrate que caben (nunca por encima de lo elegido).
     pub auto_quality: bool,
+    /// Lo que se emite: decide qué rebaja primero la calidad automática.
+    pub content: Content,
 }
 
 impl Default for OutputSettings {
@@ -650,6 +677,7 @@ impl Default for OutputSettings {
             record_with_stream: false,
             record_format: RecordFormat::Mp4,
             auto_quality: true,
+            content: Content::Game,
         }
     }
 }
@@ -2585,6 +2613,7 @@ impl Config {
             &main,
             copies,
             self.output.audio_bitrate_kbps,
+            self.output.content,
         )
     }
 
@@ -3414,6 +3443,7 @@ mod light_mode_tests {
     fn old_configs_get_automatic_quality_without_an_upload() {
         let config: super::Config = serde_json::from_str(r#"{"output":{"video_bitrate_kbps":5600}}"#).unwrap();
         assert!(config.output.auto_quality);
+        assert_eq!(config.output.content, super::Content::Game, "como hasta ahora: prioriza los fps");
         assert_eq!(config.network.upload_kbps, None);
         let plan = config.stream_plan();
         assert!(!plan.lowered);

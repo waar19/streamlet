@@ -549,6 +549,9 @@ const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 pub enum Target {
     Program,
     Preview(u32, u32),
+    /// Como el programa (NV12) pero a otro tamaño: la copia reducida para un
+    /// codificador más pequeño que el lienzo.
+    Scaled(u32, u32),
 }
 
 /// Capas que sólo van a Twitch, para ponerlas encima del frame común.
@@ -728,6 +731,8 @@ pub struct PendingRender {
     submission: wgpu::SubmissionIndex,
     output: (Vec<Readback>, Target),
     preview: Option<(Vec<Readback>, (u32, u32))>,
+    /// La copia reducida del programa para el codificador (ver `set_rendition`).
+    rendition: Option<(Vec<Readback>, (u32, u32))>,
     /// Texturas de destino que vuelven al pool al terminar.
     targets: Vec<wgpu::Texture>,
 }
@@ -756,6 +761,9 @@ pub struct Compositor {
     staging: Vec<wgpu::Buffer>,
     program_pool: Option<BufferPool>,
     preview_pool: Option<BufferPool>,
+    /// Tamaño del codificador si es menor que el lienzo (ver `set_rendition`).
+    rendition: Option<(u32, u32)>,
+    rendition_pool: Option<BufferPool>,
     renders: u64,
     /// Textos, cuentas atrás, mensajes y alertas ya rasterizados, por fuente.
     cards: HashMap<u64, Vec<CachedCard>>,
@@ -797,6 +805,8 @@ impl Compositor {
             staging: Vec::new(),
             program_pool: None,
             preview_pool: None,
+            rendition: None,
+            rendition_pool: None,
             renders: 0,
             cards: HashMap::new(),
             chat: None,
@@ -821,9 +831,21 @@ impl Compositor {
         self.canvas = (width.max(2) & !1, height.max(2) & !1);
     }
 
+    /// El codificador del directo va a `size`, menor que el lienzo: cada
+    /// programa lleva además su copia reducida en la GPU (Lanczos, como las
+    /// fuentes), y el codificador no escala en la CPU. `None` la quita.
+    pub fn set_rendition(&mut self, size: Option<(u32, u32)>) {
+        let size = size.map(|(w, h)| even_size(w, h)).filter(|s| *s != self.canvas);
+        if size != self.rendition {
+            self.rendition = size;
+            self.rendition_pool = None;
+        }
+    }
+
     pub fn release_unused_pools(&mut self, program: bool, preview: bool) {
         if program {
             self.program_pool = None;
+            self.rendition_pool = None;
         }
         if preview {
             self.preview_pool = None;
@@ -1281,16 +1303,29 @@ impl Compositor {
             used.extend(small.textures);
             Some((readback, size))
         });
+        let rendition = self.rendition.filter(|_| target == Target::Program && !targets.rgba).and_then(|(w, h)| {
+            let layer = self.full_canvas_layer(
+                LayerContent::Rendered(RenderedPlanes { views: Arc::new(targets.views.clone()), rgba: false }),
+                1.0,
+            );
+            let small = self.encode_layers(&[layer], Target::Scaled(w, h), &mut encoder)?;
+            let readback = self.read_planes(&small, &mut encoder);
+            used.extend(small.textures);
+            Some((readback, (w, h)))
+        });
         let output = (self.read_planes(&targets, &mut encoder), target);
         used.extend(targets.textures);
         let submission = self.gpu.queue.submit([encoder.finish()]);
-        PendingRender { submission, output, preview, targets: std::mem::take(used) }
+        PendingRender { submission, output, preview, rendition, targets: std::mem::take(used) }
     }
 
     pub fn complete_render(&mut self, pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-        let PendingRender { submission, output, preview, targets } = pending;
+        let PendingRender { submission, output, preview, rendition, targets } = pending;
         let mut all: Vec<&Readback> = output.0.iter().collect();
         if let Some((planes, _)) = &preview {
+            all.extend(planes.iter());
+        }
+        if let Some((planes, _)) = &rendition {
             all.extend(planes.iter());
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1309,6 +1344,13 @@ impl Compositor {
             self.recycle(planes);
             out
         });
+        if let Some((planes, (w, h))) = rendition {
+            let small = mapped.then(|| self.copy_out(&planes, Target::Scaled(w, h))).flatten();
+            if let (Some(frame), Some(small)) = (&frame, small) {
+                frame.attach_rendition(small);
+            }
+            self.recycle(planes);
+        }
         self.recycle(output.0);
         for texture in targets {
             self.textures.put(texture);
@@ -1330,7 +1372,8 @@ impl Compositor {
     fn recycle(&mut self, planes: Vec<Readback>) {
         for readback in planes {
             readback.buffer.unmap();
-            if self.staging.len() < 8 {
+            // Programa, preview y copia reducida: dos planos cada uno y alguno de reserva.
+            if self.staging.len() < 12 {
                 self.staging.push(readback.buffer);
             }
         }
@@ -1344,8 +1387,12 @@ impl Compositor {
                 let (w, h) = even_size(w, h);
                 (w, h, &mut self.preview_pool)
             }
+            Target::Scaled(w, h) => {
+                let (w, h) = even_size(w, h);
+                (w, h, &mut self.rendition_pool)
+            }
         };
-        let pixel_format = if target == Target::Program { format::NV12_VIDEO } else { format::BGRA };
+        let pixel_format = if matches!(target, Target::Preview(..)) { format::BGRA } else { format::NV12_VIDEO };
         if pool.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
             *pool = BufferPool::new(w, h, pixel_format, ColorMatrix::Bt709);
         }
@@ -1407,6 +1454,7 @@ impl Compositor {
         let (size, rgba) = match target {
             Target::Program => (self.canvas, false),
             Target::Preview(w, h) => (even_size(w, h), true),
+            Target::Scaled(w, h) => (even_size(w, h), false),
         };
         let textures = if rgba {
             vec![self.textures.get(&gpu, size, PREVIEW_FORMAT, true)]
@@ -1732,6 +1780,19 @@ mod tests {
         let (mixed, _) = compositor.render_transition(&layers, Some(&[]), 0.5, Target::Program, None).expect("fundido");
         let y = pixel(&mixed, 0, 320, 360)[0];
         assert!((y as i32 - (63 + 16) / 2).abs() <= 3, "Y del fundido: {y}");
+
+        // Con un codificador más pequeño, el programa lleva su copia reducida
+        // en la GPU (NV12, mismos colores): el codificador no escala en la CPU.
+        compositor.set_rendition(Some((640, 360)));
+        let program = compositor.render(&layers, Target::Program).unwrap();
+        let small = program.rendition(640, 360).expect("copia reducida");
+        assert_eq!((small.width(), small.height(), small.pixel_format()), (640, 360, format::NV12_VIDEO));
+        assert!((pixel(small, 0, 160, 180)[0] as i32 - 63).abs() <= 2, "Y rojo reducido");
+        assert!((pixel(small, 0, 480, 180)[0] as i32 - 16).abs() <= 1, "Y negro reducido");
+        assert!(program.rendition(1280, 720).is_none(), "sólo al tamaño pedido");
+        compositor.set_rendition(None);
+        let program = compositor.render(&layers, Target::Program).unwrap();
+        assert!(program.rendition(640, 360).is_none(), "sin codificador pequeño no hay copia");
 
         // Máscara circular: las esquinas del rectángulo quedan negras.
         scene.sources[0].effects.mask = Mask::Circle;

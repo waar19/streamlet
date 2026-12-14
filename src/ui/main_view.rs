@@ -168,6 +168,13 @@ struct Drag {
     start_crop: Crop,
 }
 
+/// La comprobación de que Kick te ve en directo.
+struct KickWatch {
+    live: crate::kick::live::LiveWatch,
+    next: Instant,
+    busy: bool,
+}
+
 /// Estado de la aplicación y toda la lógica de edición. No es una vista.
 pub struct MainView {
     pub config: Config,
@@ -182,6 +189,8 @@ pub struct MainView {
     /// Ya se avisó en el chat de que falta el canal de Kick (hasta que se ponga
     /// o se desactive Kick).
     kick_channel_hint: bool,
+    /// En directo a Kick: comprueba que Kick te ve en directo.
+    kick_watch: Option<KickWatch>,
     /// La calidad con la que salió el directo en curso.
     live_plan: Option<crate::setup::recommend::StreamPlan>,
     /// Ya se avisó de que la subida no da para esa calidad.
@@ -357,6 +366,7 @@ impl MainView {
             drag: None,
             dirty: false,
             kick_channel_hint: false,
+            kick_watch: None,
             live_plan: None,
             link_hint: false,
             upload_at_start: None,
@@ -494,6 +504,7 @@ impl MainView {
             .detach();
         }
         self.sync_chats(cx);
+        self.watch_kick(cx);
         if changed {
             cx.notify();
         } else if live {
@@ -1239,6 +1250,9 @@ impl MainView {
     /// Guarda el último minuto de un lienzo (en directo) junto a las
     /// grabaciones, con el título del directo de Twitch en el nombre.
     pub fn save_clip(&mut self, kind: ClipKind, cx: &mut Context<Self>) {
+        if self.start_shorts_on_demand(kind, cx) {
+            return;
+        }
         let failed = match kind {
             ClipKind::Clip => tr("No se pudo guardar el clip", "Couldn't save the clip"),
             ClipKind::Short => tr("No se pudo guardar el short", "Couldn't save the short"),
@@ -1247,6 +1261,25 @@ impl MainView {
             Ok(clip) => self.write_clip(kind, clip, cx),
             Err(error) => self.toast(Notification::error(format!("{error:#}")).title(failed), cx),
         }
+    }
+
+    /// El primer «Short» de un directo arranca el búfer vertical (que no corre
+    /// sin pedirlo): aún no hay nada que guardar, así que lo dice y vuelve.
+    fn start_shorts_on_demand(&mut self, kind: ClipKind, cx: &mut Context<Self>) -> bool {
+        if kind != ClipKind::Short || !self.engine.shorts_on_demand() {
+            return false;
+        }
+        self.engine.request_shorts(&self.config);
+        self.toast(
+            Notification::info(tr(
+                "Desde ahora se guarda lo último en vertical. Vuelve a pulsar «Short» cuando quieras guardarlo.",
+                "From now on the last minutes are kept in vertical. Press «Short» again when you want to save it.",
+            ))
+            .title(tr("Shorts activados", "Shorts on")),
+            cx,
+        );
+        cx.notify();
+        true
     }
 
     /// Hay un clip (o short) empezado a mano.
@@ -1262,6 +1295,9 @@ impl MainView {
     /// El botón «Clip»/«Short» (mantenido): empieza un clip o, si ya hay uno,
     /// lo para y lo guarda.
     pub fn toggle_take(&mut self, kind: ClipKind, cx: &mut Context<Self>) {
+        if self.start_shorts_on_demand(kind, cx) {
+            return;
+        }
         let failed = match kind {
             ClipKind::Clip => tr("No se pudo guardar el clip", "Couldn't save the clip"),
             ClipKind::Short => tr("No se pudo guardar el short", "Couldn't save the short"),
@@ -2154,6 +2190,70 @@ impl MainView {
         );
     }
 
+    /// Mientras se emite a Kick, pregunta cada minuto si Kick te ve en directo.
+    /// Kick puede dar el directo por terminado sin cerrar la conexión (le pasó
+    /// a uno de casi 6 h): Streamlet no ve ningún error, así que se reconecta
+    /// sólo la emisión a Kick.
+    fn watch_kick(&mut self, cx: &mut Context<Self>) {
+        let dest = self
+            .engine
+            .is_streaming()
+            .then(|| self.config.destinations.iter().find(|d| d.enabled && d.platform == Platform::Kick && d.is_configured()))
+            .flatten()
+            .cloned();
+        let (Some(dest), Some(slug)) = (dest, self.config.kick_reading_channel()) else {
+            self.kick_watch = None;
+            return;
+        };
+        let now = Instant::now();
+        let watch = self.kick_watch.get_or_insert_with(|| KickWatch {
+            live: crate::kick::live::LiveWatch::new(now),
+            next: now + crate::kick::live::CHECK_EVERY,
+            busy: false,
+        });
+        if watch.busy || now < watch.next {
+            return;
+        }
+        watch.busy = true;
+        watch.next = now + crate::kick::live::CHECK_EVERY;
+        cx.spawn(async move |this, cx| {
+            let live = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::kick::live::is_live(&slug)
+                        .map_err(|e| log::debug!("Kick: no se pudo comprobar el directo: {e:#}"))
+                        .ok()
+                })
+                .await;
+            this.update(cx, |m, cx| m.kick_checked(live, dest, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn kick_checked(&mut self, live: Option<bool>, dest: Destination, cx: &mut Context<Self>) {
+        let Some(watch) = self.kick_watch.as_mut() else { return };
+        watch.busy = false;
+        if !watch.live.observe(live, Instant::now()) {
+            return;
+        }
+        log::warn!("Kick dice que el canal no está en directo aunque se le envía vídeo: se reconecta la emisión a Kick");
+        self.chat_notice(
+            tr(
+                "Kick dio tu directo por terminado aunque le seguía llegando el vídeo. Streamlet reconecta la emisión a Kick (unos segundos sin imagen allí); los demás destinos siguen igual.",
+                "Kick ended your stream even though the video was still arriving. Streamlet reconnects the stream to Kick (a few seconds without picture there); the other destinations carry on.",
+            )
+            .to_string(),
+            cx,
+        );
+        let (engine, config) = (self.engine.clone(), self.config.clone());
+        cx.background_spawn(async move {
+            if let Err(e) = engine.restart_destination(&dest, &config) {
+                log::warn!("No se pudo reconectar a Kick: {e:#}");
+            }
+        })
+        .detach();
+    }
+
     fn chat_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.chat.update(cx, |c, cx| c.push(super::chat::Line::Notice(text), cx));
     }
@@ -2198,9 +2298,26 @@ impl MainView {
         self.engine.stop_stream();
         self.live_plan = None;
         self.quality_offer = None;
-        self.start_stream(window, cx);
-        self.stats = self.engine.stats();
         cx.notify();
+        // Reconectar sólo cuando la publicación anterior haya cerrado: con la
+        // misma clave aún abierta, Twitch y Kick se quedan con la vieja y el
+        // directo nuevo no se ve aunque conecte y envíe.
+        let engine = self.engine.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let closed = cx.background_executor().spawn(async move { engine.wait_stream_closed() }).await;
+            if !closed {
+                log::warn!("La emisión anterior no terminó de cerrar a tiempo; se reconecta igualmente");
+            }
+            this.update_in(cx, |m, window, cx| {
+                if !m.engine.is_streaming() {
+                    m.start_stream(window, cx);
+                    m.stats = m.engine.stats();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn upload_test(&self) -> &UploadTest {
@@ -2520,6 +2637,11 @@ impl Shell {
             if !window.is_window_active() {
                 this.dock.update(cx, |dock, cx| dock.set_scene_hints(false, cx));
             }
+            // Modo juego: mientras juegas (Streamlet en segundo plano), el preview
+            // baja de ritmo y deja la gráfica al juego.
+            let main = this.main.read(cx);
+            let playing = !window.is_window_active() && main.config.output.content == crate::config::Content::Game;
+            main.engine.set_background_preview(playing);
         })
         .detach();
 
@@ -3325,6 +3447,8 @@ impl PreviewView {
         const SIZE: f32 = 24.;
         let m = self.main.read(cx);
         let Some(container) = self.bounds.get().filter(|_| m.chat_highlight.is_some()) else { return Vec::new() };
+        let theme = cx.theme();
+        let (fill, border, hover, glyph) = (theme.popover, theme.border, theme.secondary_hover, theme.popover_foreground);
         let button = |(canvas, rect): (Canvas, Bounds<Pixels>)| {
             let (x, y, w, _) = self.engine.chat_rect(canvas)?;
             let k = f32::from(rect.size.width) / m.config.canvas_size(canvas).0.max(1) as f32;
@@ -3342,16 +3466,19 @@ impl PreviewView {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(gpui_kit::white())
+                    // Del tema, como los demás botones; el borde lo separa del vídeo.
+                    .bg(fill)
+                    .border_1()
+                    .border_color(border)
                     .shadow_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xD5D8E0)))
+                    .hover(move |s| s.bg(hover))
                     // Pulsarla no selecciona la fuente que hay debajo.
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| chat.update(cx, |c, cx| c.hide_on_stream(cx)))
                     .tooltip(|window, cx| Tooltip::new(tr("Quitar del directo", "Remove from stream")).build(window, cx))
-                    .child(Icon::new(IconName::Close).with_size(px(14.)).text_color(rgb(0x15171C)))
+                    .child(Icon::new(IconName::Close).with_size(px(14.)).text_color(glyph))
                     .into_any_element(),
             )
         };
@@ -4261,6 +4388,41 @@ struct SourceMenuInfo {
 /// Botones «Directo» y «Grabación» de un canal del mezclador. `n`: único por canal.
 /// Una columna del mezclador en vertical: arriba el nombre, en medio el
 /// vúmetro y el volumen (con todo el alto que haya) y abajo los botones.
+/// Cuánto se oye el directo (LUFS de los últimos 3 s), con su color: bajo,
+/// bien o alto respecto a lo habitual en directos.
+fn loudness_badge(lufs: Option<i32>, cx: &App) -> AnyElement {
+    use crate::engine::loudness::{Verdict, verdict};
+    let theme = cx.theme();
+    let (text, color, tip) = match lufs {
+        None => ("— LUFS".to_string(), theme.muted_foreground, tr("Sin sonido en el directo.", "No sound in the stream.")),
+        Some(l) => {
+            let (color, tip) = match verdict(l as f32) {
+                Verdict::Quiet => (palette::warn(), tr(
+                    "El directo suena bajo: los espectadores tendrán que subir el volumen. Lo habitual está entre −20 y −12 LUFS.",
+                    "The stream sounds quiet: viewers will have to turn it up. The usual range is −20 to −12 LUFS.",
+                )),
+                Verdict::Good => (palette::ok(), tr(
+                    "Volumen como el de otros directos (entre −20 y −12 LUFS).",
+                    "Loudness like other streams (between −20 and −12 LUFS).",
+                )),
+                Verdict::Loud => (palette::warn(), tr(
+                    "El directo suena alto: puede cansar y saturar. Lo habitual está entre −20 y −12 LUFS.",
+                    "The stream sounds loud: it can tire listeners and distort. The usual range is −20 to −12 LUFS.",
+                )),
+            };
+            (format!("{} LUFS", l.to_string().replace('-', "−")), color, tip)
+        }
+    };
+    div()
+        .id("stream-loudness")
+        .debug_selector(|| "stream-loudness".into())
+        .text_xs()
+        .text_color(color)
+        .child(text)
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .into_any_element()
+}
+
 fn mixer_column(top: Div, meter: Div, slider: Option<AnyElement>, bottom: Div) -> Div {
     v_flex()
         .flex_none()
@@ -5097,6 +5259,7 @@ impl Dock {
         let label = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
         let not_recording = (!m.stats.recording).then(|| label(tr("sin grabar", "not recording")));
         let master_meter = self.meter(4, true, vertical, cx);
+        let loudness = loudness_badge(meters.lufs, cx);
         // Si la grabación no suena como el directo, se ve lo que se graba.
         let record_meter = audio.split_mixes().then(|| self.meter(meters::RECORD_SLOT, true, vertical, cx));
         let body = if vertical {
@@ -5108,7 +5271,12 @@ impl Dock {
                 }
                 row = row.child(column);
             }
-            row = row.child(divider()).child(mixer_column(v_flex().child(label(tr("Máster", "Master"))), master_meter, None, div()));
+            row = row.child(divider()).child(mixer_column(
+                v_flex().items_center().child(label(tr("Máster", "Master"))).child(loudness),
+                master_meter,
+                None,
+                div(),
+            ));
             if let Some(meter) = record_meter {
                 let top = v_flex().items_center().child(label(tr("Grabación", "Recording"))).children(not_recording);
                 row = row
@@ -5130,7 +5298,14 @@ impl Dock {
                 list = list.child(row);
             }
             list.child(separator())
-                .child(v_flex().gap_1p5().px_3().py_2().child(label(tr("Salida (máster)", "Output (master)"))).child(master_meter))
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .px_3()
+                        .py_2()
+                        .child(h_flex().justify_between().child(label(tr("Salida (máster)", "Output (master)"))).child(loudness))
+                        .child(master_meter),
+                )
                 .when_some(record_meter, |el, meter| {
                     el.child(separator()).child(
                         v_flex()
@@ -5531,7 +5706,7 @@ impl Dock {
                 let shared = m.engine.recording_shares_stream();
                 let (label, tip) = match change {
                     QualityChange::Up { plan: p, .. } => (
-                        trf!("Subir calidad a {}p{}", "Raise quality to {}p{}", p.height, p.fps),
+                        trf!("Subir calidad a {}p{} ({} kbps)", "Raise quality to {}p{} ({} kbps)", p.height, p.fps, p.video_kbps),
                         trf!(
                             "Tu conexión lleva un rato holgada: el directo se reconecta un escalón más arriba, a {}p{} con {} kbps (se corta 2-3 s). Si aguanta, podrás subir otro.",
                             "Your connection has had room to spare for a while: the stream reconnects one step up, at {}p{} with {} kbps (2-3 s gap). If it holds, you can go up again.",
@@ -5539,7 +5714,7 @@ impl Dock {
                         ),
                     ),
                     QualityChange::Down(p) => (
-                        trf!("Bajar calidad a {}p{}", "Lower quality to {}p{}", p.height, p.fps),
+                        trf!("Bajar calidad a {}p{} ({} kbps)", "Lower quality to {}p{} ({} kbps)", p.height, p.fps, p.video_kbps),
                         trf!(
                             "Tu subida no da para lo que sale ahora: el directo se reconecta a {}p{} con {} kbps (se corta 2-3 s) y deja de ir a saltos.",
                             "Your upload can't carry what goes out now: the stream reconnects at {}p{} with {} kbps (2-3 s gap) and stops stuttering.",

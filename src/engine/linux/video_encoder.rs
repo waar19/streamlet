@@ -246,7 +246,16 @@ impl VideoEncoder {
         self.encode_at(frame, pts_ms, duration_ms, tick)
     }
 
+    /// Tamaño de lo que sale codificado.
+    pub fn output_size(&self) -> (u32, u32) {
+        (even(self.cfg.width), even(self.cfg.height))
+    }
+
     pub fn encode_at(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64, tick: FrameTick) -> bool {
+        // La copia ya reducida en la GPU, si el compositor la hizo: así no
+        // se escala en la CPU.
+        let (w, h) = self.output_size();
+        let frame = frame.rendition(w, h).unwrap_or(frame);
         let keyframe = self.keyframes.decide(tick, self.cfg.keyframe_sec);
         let ok = {
             let encoder = self.encoder.lock();

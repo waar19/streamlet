@@ -128,6 +128,8 @@ pub struct Meters {
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
+    /// Sonoridad del directo (LUFS a corto plazo, redondeada a 1 dB).
+    pub lufs: Option<i32>,
     /// Pico retenido de cada barra (dB).
     held: [f32; BARS],
     /// Niveles del último repintado.
@@ -167,6 +169,7 @@ impl Meters {
             mic_live: false,
             system_live: false,
             mic_clipping: false,
+            lufs: None,
             held: [FLOOR_DB; BARS],
             drawn: [FLOOR_DB; BARS],
             last: Instant::now(),
@@ -216,6 +219,9 @@ impl Meters {
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
         self.mic_clipping = raw.mic_clipping;
+        let lufs = raw.loudness.map(|l| l.round() as i32);
+        changed |= self.lufs != lufs;
+        self.lufs = lufs;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {
             *held = hold(*held, to_db(peak), dt);
             *shown = follow(*shown, *held, dt);

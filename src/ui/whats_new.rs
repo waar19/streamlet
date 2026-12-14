@@ -88,6 +88,69 @@ fn release_0_7_0() -> Vec<Item> {
         "If your upload can't carry the chosen quality to all your destinations, the stream goes out with the resolution, fps and bitrate that fit, never above each platform's maximum. The upload is learned in each stream (or with the assistant) and, if it falls short mid-stream, the chat tells you. Settings → Output → Network shows the saved upload and turns it off.",
     ));
     items.push(item(
+        New,
+        || AppIcon::SlidersHorizontal.icon(),
+        ["Modos Juego, Trabajo y Charla", "Gaming, Work and Talk modes"],
+        "En Ajustes → Salida → Red eliges el modo. Si la subida no da para todo, en Juego se mantienen los 60 fps y en Trabajo o Charla la resolución a 30 fps, para que el texto y las caras se vean nítidos. En Juego, mientras juegas con Streamlet en segundo plano, la vista previa baja a 15 fps y deja la gráfica al juego.",
+        "In Settings → Output → Network you pick the mode. If the upload can't carry everything, Gaming keeps 60 fps and Work or Talk keep the resolution at 30 fps, so text and faces stay sharp. In Gaming, while you play with Streamlet in the background, the preview drops to 15 fps and leaves the graphics card to the game.",
+    ));
+    items.push(item(
+        Fixed,
+        || AppIcon::Monitor.icon(),
+        ["El diálogo para elegir ventana ya no se esconde", "The window picker no longer hides"],
+        "Cuando el sistema tenía que preguntar qué pantalla o ventana compartir, su diálogo podía abrirse detrás de Streamlet y la captura se quedaba esperando. Ahora sale siempre delante.",
+        "When the system had to ask which screen or window to share, its dialog could open behind Streamlet and the capture kept waiting. Now it always shows up in front.",
+    ));
+    items.push(item(
+        Fixed,
+        || AppIcon::Radio.icon(),
+        ["Kick ya no te deja fuera del directo sin avisar", "Kick no longer drops your stream silently"],
+        "Kick podía dar el directo por terminado mientras seguía aceptando el vídeo, y Streamlet no se enteraba. Ahora comprueba cada minuto que Kick te ve en directo y, si no, reconecta sólo la emisión a Kick. Además, el chat de Kick se reconecta solo si se queda callado más de un minuto.",
+        "Kick could end the stream while still accepting the video, and Streamlet never noticed. Now it checks every minute that Kick shows you live and, if not, reconnects just the stream to Kick. The Kick chat also reconnects by itself if it goes quiet for over a minute.",
+    ));
+    items.push(item(
+        New,
+        || AppIcon::Volume.icon(),
+        ["Cuánto se oye tu directo", "How loud your stream is"],
+        "Junto al máster del mezclador ves la sonoridad del directo en LUFS (los últimos 3 s, como los medidores de radio y streaming), en verde si está en la zona habitual de los directos (de −20 a −12) y en amarillo si suena bajo o alto.",
+        "Next to the mixer's master you see the stream's loudness in LUFS (the last 3 s, like radio and streaming meters), green when it's in the usual range for streams (−20 to −12) and yellow when it's quiet or loud.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Monitor.icon(),
+        ["Menos procesador con la calidad rebajada", "Less CPU when quality is lowered"],
+        "Cuando el directo sale a menos resolución que el lienzo, la imagen ya se reduce en la gráfica, con el mismo filtro nítido que las fuentes, en vez de en el procesador.",
+        "When the stream goes out below the canvas resolution, the picture is now shrunk on the graphics card, with the same sharp filter as sources, instead of on the CPU.",
+    ));
+    items.push(item(
+        Fixed,
+        || AppIcon::Radio.icon(),
+        ["Subir o bajar la calidad ya no deja el directo invisible", "Raising or lowering quality no longer hides the stream"],
+        "Al cambiar de calidad en directo, Streamlet volvía a conectar antes de que cerrara la conexión anterior y Twitch o Kick se quedaban con la vieja: el directo enviaba pero no se veía. Ahora espera a que cierre (un par de segundos). El botón dice también el bitrate, para que se vea qué cambia.",
+        "When changing quality live, Streamlet reconnected before the old connection had closed and Twitch or Kick kept the old one: the stream was sending but couldn't be seen. Now it waits for it to close (a couple of seconds). The button also shows the bitrate, so you can see what changes.",
+    ));
+    items.push(item(
+        Fixed,
+        || AppIcon::BadgeCheck.icon(),
+        ["Preguntas con el aspecto de la app", "Questions that match the app"],
+        "Las confirmaciones (emitir con el micrófono apagado, detener el directo, borrar una escena, salir…) salían en un cuadro blanco en Linux y Windows. Ahora usan los colores de la app, Intro acepta y Escape cancela.",
+        "Confirmations (streaming with the mic off, stopping the stream, deleting a scene, quitting…) showed up in a white box on Linux and Windows. Now they use the app's colors, Enter accepts and Escape cancels.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Record.icon(),
+        ["Shorts sólo cuando los pides", "Shorts only when you ask"],
+        "Guardar lo último en vertical es una segunda codificación a 1080×1920 durante todo el directo. Ahora no arranca hasta que pulsas «Short» la primera vez (desde entonces guarda como siempre); si emites también en vertical, funciona desde el principio.",
+        "Keeping the last minutes in vertical is a second 1080×1920 encode for the whole stream. Now it doesn't start until you press «Short» the first time (from then on it saves as usual); if you also stream vertically, it works from the start.",
+    ));
+    items.push(item(
+        Improved,
+        || AppIcon::Radio.icon(),
+        ["El directo vuelve antes a su calidad", "The stream gets back to its quality sooner"],
+        "Al conectar, la subida aún no va a su ritmo y antes se tomaba por la capacidad real: el directo bajaba a lo mínimo y tardaba medio minuto en volver. Ahora los primeros segundos no cuentan así, y tras un atasco sube a saltos cada vez más cortos hasta cerca de donde iba. Además, la composición y el audio piden prioridad alta y el equipo no se suspende mientras emites o grabas.",
+        "Right after connecting the upload isn't at full speed yet, and it used to be taken for the real capacity: the stream dropped to the minimum and took half a minute to come back. Now those first seconds don't count that way, and after a jam it climbs in ever smaller jumps to near where it was. Composition and audio also ask for high priority, and the computer won't sleep while you stream or record.",
+    ));
+    items.push(item(
         Fixed,
         || AppIcon::MessageSquare.icon(),
         ["Siempre ves a qué chat escribes", "You always see which chat you're writing to"],

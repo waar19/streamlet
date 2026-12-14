@@ -286,6 +286,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "getrandom 0.4.3",
+ "raw-window-handle",
  "serde",
  "serde_repr",
  "wayland-backend",
@@ -4322,6 +4323,7 @@ dependencies = [
  "objc2-vision",
  "objc2-web-kit",
  "pollster 0.4.0",
+ "raw-window-handle",
  "serde_json",
  "windows-sys 0.61.2",
 ]

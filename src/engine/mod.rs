@@ -15,6 +15,8 @@ pub mod gpu;
 #[cfg_attr(not(target_os = "macos"), path = "linux/media.rs")]
 pub mod media;
 pub mod output;
+pub mod loudness;
+pub mod perf;
 pub mod recorder;
 pub mod rtmp;
 #[cfg_attr(not(target_os = "macos"), path = "linux/segment.rs")]
@@ -35,7 +37,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub(super) fn frame_timings_enabled() -> bool {
-    std::env::var_os("MIDULIVE_FRAME_TIMINGS").is_some_and(|v| v == "1")
+    perf::enabled()
 }
 
 /// Arranca la captura de vídeo para `key`. La sesión se detiene al soltar el valor devuelto.

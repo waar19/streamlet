@@ -412,11 +412,13 @@ fn mixer_switches_to_vertical_columns(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
     assert!(vcx.debug_bounds("mixer-columns").is_none(), "empieza en filas");
+    assert!(vcx.debug_bounds("stream-loudness").is_some(), "el máster dice cuánto se oye (filas)");
     let toggle = vcx.debug_bounds("mixer-layout").expect("botón de diseño del mezclador");
     vcx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
     vcx.update(|window, cx| frame(window, cx));
     assert!(main.read_with(&vcx, |m, _| m.config.ui.mixer_vertical), "se recuerda");
     let columns = vcx.debug_bounds("mixer-columns").expect("columnas");
+    assert!(vcx.debug_bounds("stream-loudness").is_some(), "y en columnas");
     let mic = vcx.debug_bounds("mixer-route-mic-record").expect("rutas del micro");
     let app = vcx.debug_bounds("mixer-route-app-0-record").expect("rutas de la app");
     assert!(app.origin.x > mic.origin.x, "los canales van uno al lado del otro");
@@ -1372,6 +1374,13 @@ fn save_short_writes_file_named_after_stream_title(cx: &mut TestAppContext) {
         t.channel = Some(crate::twitch::api::ChannelInfo { title: "Jugando Elden Ring".into(), ..Default::default() });
     });
     start_live(handle, &main, cx);
+    // El búfer vertical no corre hasta pulsar «Short» la primera vez.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !main.read_with(cx, |m, _| m.engine.shorts_on_demand()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(main.read_with(cx, |m, _| m.engine.shorts_on_demand()), "sin pedirlo, el short espera");
+    main.update(cx, |m, cx| m.save_clip(ClipKind::Short, cx));
     assert!(wait_clip_ready(&main, 1, cx));
     refresh(handle, &main, cx);
     assert!(gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("save-short").is_some());
@@ -2286,6 +2295,38 @@ fn deleting_the_active_scene_goes_to_the_next(cx: &mut TestAppContext) {
 }
 
 
+/// Ajustes → Salida, junto a la calidad automática, deja decir qué se emite
+/// (juegos, pantalla o charla) y la calidad rebajada lo sigue.
+#[gpui_kit::test]
+fn the_output_tab_asks_what_you_stream(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("stream-content").is_some(), "falta el selector de contenido");
+    main.update(&mut vcx, |m, _| {
+        m.config.network.upload_kbps = Some(9000);
+        (m.config.video.width, m.config.video.height, m.config.video.fps) = (1920, 1080, 60);
+        m.config.output.video_bitrate_kbps = 5600;
+        for d in m.config.destinations.iter_mut().filter(|d| matches!(d.platform, Platform::Twitch | Platform::Kick)) {
+            d.server = "rtmp://127.0.0.1:9/app".into();
+            d.key = "test".into();
+            d.enabled = true;
+        }
+        m.config.output.content = crate::config::Content::Game;
+        let game = m.config.stream_plan();
+        m.config.output.content = crate::config::Content::Screen;
+        let screen = m.config.stream_plan();
+        assert!(game.lowered && screen.lowered, "{game:?} {screen:?}");
+        assert!(game.fps > screen.fps && game.height < screen.height, "{game:?} {screen:?}");
+        m.engine.shutdown();
+    });
+}
+
 /// Ajustes → Grabación deja elegir el formato y dice cuál está puesto.
 #[gpui_kit::test]
 fn the_recording_tab_offers_mkv(cx: &mut TestAppContext) {
@@ -2530,6 +2571,8 @@ fn changing_quality_reconnects_at_the_new_plan(cx: &mut TestAppContext) {
     let full = main.read_with(cx, |m, _| m.config.stream_plan_with(None));
     cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Up { plan: full, upload: None }, window, cx)))
         .unwrap();
+    // Reconecta cuando la publicación anterior ha cerrado.
+    cx.run_until_parked();
     main.read_with(cx, |m, _| {
         assert!(m.engine.is_streaming() && m.engine.is_recording());
         assert_eq!(m.live_plan(), Some(full));
@@ -2541,6 +2584,8 @@ fn changing_quality_reconnects_at_the_new_plan(cx: &mut TestAppContext) {
     assert!(fits.height * fits.fps < full.height * full.fps);
     cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Down(fits), window, cx)))
         .unwrap();
+    // Reconecta cuando la publicación anterior ha cerrado.
+    cx.run_until_parked();
     main.read_with(cx, |m, _| {
         assert!(m.engine.is_streaming() && m.engine.is_recording());
         assert_eq!(m.live_plan(), Some(fits));
@@ -2551,4 +2596,33 @@ fn changing_quality_reconnects_at_the_new_plan(cx: &mut TestAppContext) {
         m.engine.stop_record();
         m.engine.shutdown();
     });
+}
+
+/// Las preguntas de confirmación usan el tema de la app (no la blanca de
+/// GPUI): Escape cancela e Intro elige el botón principal.
+#[gpui_kit::test]
+fn the_confirmation_prompt_follows_the_theme_and_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    cx.update(super::prompt::install);
+    let ask = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.prompt(gpui_kit::PromptLevel::Warning, "¿Emitir?", Some("Micrófono apagado"), &["Emitir igualmente", "Cancelar"], cx)
+        })
+        .unwrap()
+    };
+    let mut answer = ask(cx);
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("prompt").is_some(), "la pregunta se dibuja con la app");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(answer.try_recv().ok().flatten(), Some(1), "Escape es Cancelar");
+    let mut answer = ask(cx);
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(answer.try_recv().ok().flatten(), Some(0), "Intro es el botón principal");
+    let main = shell.read_with(&vcx, |s, _| s.main().clone());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
 }

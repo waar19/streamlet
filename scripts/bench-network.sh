@@ -88,7 +88,7 @@ run_scenario() {
         nice -n 19 "$BIN" --selftest rtmp://127.0.0.1:1935/live --1080p60 --video "$VIDEO" --video-full --secs "$SECS" \
         >"$dir/envio.txt" 2>"$dir/envio.err" || echo "  (el selftest salió con error, ver $dir/envio.err)"
     if [[ $jams == 1 ]]; then kill "$jammer" 2>/dev/null || true; fi
-    kill "$rx" 2>/dev/null; wait "$rx" 2>/dev/null || true
+    kill "$rx" 2>/dev/null || true; wait "$rx" 2>/dev/null || true
     rm -rf "$dir/tmp"
     summarize "$name" "$dir" | tee -a "$OUT/resumen.txt"
 }
@@ -104,6 +104,7 @@ summarize() {
             kbps = f[2] + 0; drop = f[3] + 0; sub(/\).*/, "", drop)
             if (t > 10) { n++; sum += kbps; if (kbps < target / 2) low++; ks[n] = kbps }
             dropped = drop
+            if ($0 ~ /fps=[1-9]/) frames_seen = 1
         }
         FILENAME ~ /receptor.txt$/ && /^frame=/ { split($0, g, "="); fr = g[2] + 0; sec++; if (sec > 10) { r++; got = fr - prev; if (got < 30) stall++ } prev = fr }
         FILENAME ~ /midulive.log$/ && /Bitrate dinámico:/ {
@@ -114,6 +115,7 @@ summarize() {
             # p10 sin asort (mawk no lo tiene): inserción, son pocos segundos.
             for (i = 2; i <= n; i++) { v = ks[i]; j = i - 1; while (j > 0 && ks[j] > v) { ks[j + 1] = ks[j]; j-- } ks[j + 1] = v }
             p10 = n ? ks[int(n * 0.1) + 1] : 0
+            if (!frames_seen) { printf "%-9s NO VÁLIDO: la fuente de vídeo no dio imágenes\n", name; exit }
             printf "%-9s envío medio %5d kbps · p10 %5d · s<50%% %3d/%d · descartadas %5d · recortes %2d subidas %2d · s a saltos en el servidor %3d/%d\n",
                 name, n ? sum / n : 0, p10, low, n, dropped, cuts, ups, stall, r
         }' "$dir/envio.txt" "$dir/receptor.txt" "$dir/midulive.log" 2>/dev/null

@@ -23,6 +23,15 @@ const POLL: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Antes de que caduque la sesión, se abre otra.
 const RENEW_BEFORE: Duration = Duration::from_secs(60);
+/// Kick manda un ping cada 25 s: tanto tiempo sin recibir nada es una
+/// conexión muerta que no llegó a cerrarse (sin esto, el chat se queda
+/// callado para siempre sin ningún aviso).
+const SILENCE: Duration = Duration::from_secs(75);
+
+/// ¿Lleva la conexión demasiado tiempo sin recibir nada?
+fn silent(last_received: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_received) > SILENCE
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
@@ -194,15 +203,20 @@ impl Drop for Feed {
 /// Conecta, lee y vuelve a conectar con espera creciente hasta que se pare.
 fn run(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool) {
     let mut backoff = Duration::from_secs(1);
+    let mut recovering = false;
     while !stop.load(Ordering::Relaxed) {
         if tx.send_blocking(FeedStatus::Connecting).is_err() {
             return;
         }
         let mut connected = false;
-        match session(slug, tx, stop, &mut connected) {
+        match session(slug, tx, stop, &mut connected, recovering) {
             // Sesión caducada o parada: se abre otra enseguida.
-            Ok(()) => backoff = Duration::from_secs(1),
+            Ok(()) => {
+                backoff = Duration::from_secs(1);
+                recovering = false;
+            }
             Err(e) => {
+                recovering = true;
                 log::warn!("Kick ({slug}): {e:#}");
                 if tx.send_blocking(FeedStatus::Error(format!("{e:#}"))).is_err() {
                     return;
@@ -227,7 +241,7 @@ fn post_json(url: &str, body: &Value) -> Result<Value> {
 }
 
 /// Una conexión: vuelve con `Ok` cuando la sesión está por caducar o se para.
-fn session(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool, connected: &mut bool) -> Result<()> {
+fn session(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool, connected: &mut bool, recovering: bool) -> Result<()> {
     let response = http::request("GET", &format!("https://kick.com/api/v2/channels/{}", http::encode(slug)), &[UA], Body::None)?;
     if response.status == 404 {
         bail!("{}", trf!("El canal de Kick «{slug}» no existe", "The Kick channel “{slug}” doesn't exist"));
@@ -251,6 +265,7 @@ fn session(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool
     socket.send(text(serde_json::json!({"id": 2, "subscribe": {"channel": format!("chatrooms.{}.v2", channel.chatroom_id)}})))?;
 
     let mut renew_at: Option<Instant> = None;
+    let mut last_received = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             socket.close(None).ok();
@@ -262,8 +277,17 @@ fn session(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool
             return Ok(());
         }
         let message = match socket.read() {
-            Ok(message) => message,
-            Err(e) if crate::ws::is_timeout(&e) => continue,
+            Ok(message) => {
+                last_received = Instant::now();
+                message
+            }
+            Err(e) if crate::ws::is_timeout(&e) => {
+                if silent(last_received, Instant::now()) {
+                    socket.close(None).ok();
+                    bail!("{}", tr("Kick dejó de responder (chat)", "Kick stopped responding (chat)"));
+                }
+                continue;
+            }
             Err(e) => return Err(e).context(tr("Se cortó el chat de Kick", "The Kick chat connection dropped")),
         };
         let tungstenite::Message::Text(body) = message else { continue };
@@ -273,6 +297,9 @@ fn session(slug: &str, tx: &async_channel::Sender<FeedStatus>, stop: &AtomicBool
                 Frame::Connected { ttl_secs } => renew_at = Some(Instant::now() + renew_after(ttl_secs)),
                 // «Conectado» sólo cuando de verdad van a llegar mensajes.
                 Frame::Subscribed => {
+                    if recovering && !*connected {
+                        log::info!("Kick ({slug}): chat reconectado");
+                    }
                     *connected = true;
                     if tx.send_blocking(FeedStatus::Connected).is_err() {
                         return Ok(());
@@ -318,6 +345,18 @@ pub fn emote_url(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Kick manda un ping cada 25 s: más de un minuto sin nada es una
+    /// conexión muerta que no se cerró, y el chat se vuelve a abrir.
+    #[test]
+    fn a_silent_chat_is_reconnected() {
+        use super::{SILENCE, silent};
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        assert!(!silent(t, t + Duration::from_secs(60)), "dos pings perdidos no bastan");
+        assert!(silent(t, t + Duration::from_secs(76)));
+        assert!(SILENCE >= Duration::from_secs(50) && SILENCE <= Duration::from_secs(90));
+    }
+
     #[test]
     fn odd_ttls_neither_hammer_nor_overflow() {
         assert_eq!(renew_after(2700), Duration::from_secs(2640), "lo normal: un minuto antes");

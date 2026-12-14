@@ -11,6 +11,7 @@
 
 use super::cv::PixelBuffer;
 use super::gst_util;
+use ashpd::WindowIdentifier;
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use gstreamer as gst;
@@ -18,6 +19,39 @@ use gstreamer::prelude::*;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// La ventana delante de la que el escritorio abre su diálogo de captura,
+/// como texto del portal (`wayland:…`, `x11:…`).
+static PARENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// El diálogo de captura sale delante de `window` (la principal de Streamlet).
+/// Sin padre, GNOME lo abre como una ventana más y puede quedar detrás:
+/// la captura se queda esperando sin que se vea qué elegir. Llamar una vez,
+/// desde el hilo de la ventana, cuando ya está abierta.
+pub fn set_parent_window(window: &(impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle)) {
+    let (Ok(handle), Ok(display)) = (window.window_handle(), window.display_handle()) else {
+        log::warn!("Captura: la ventana no tiene identificador; el diálogo del sistema puede abrirse detrás");
+        return;
+    };
+    let Some(identifier) = pollster::block_on(WindowIdentifier::from_raw_handle(&handle.as_raw(), Some(&display.as_raw()))) else {
+        log::warn!("Captura: el escritorio no exporta la ventana; el diálogo del sistema puede abrirse detrás");
+        return;
+    };
+    let text = identifier.to_string();
+    log::info!("Captura: el diálogo del sistema se abrirá delante de Streamlet ({})", text.split(':').next().unwrap_or("?"));
+    *PARENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    // En Wayland la ventana deja de estar exportada al soltarlo: vive lo que la app.
+    std::mem::forget(identifier);
+}
+
+/// El identificador del portal a partir de su texto.
+fn parent_identifier(text: &str) -> Option<WindowIdentifier> {
+    if let Some(handle) = text.strip_prefix("wayland:").filter(|h| !h.is_empty()) {
+        return Some(WindowIdentifier::from_xdg_foreign_exported(handle.to_string()));
+    }
+    let xid = text.strip_prefix("x11:")?;
+    std::os::raw::c_ulong::from_str_radix(xid, 16).ok().map(WindowIdentifier::from_xid)
+}
 
 /// Qué se comparte.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,6 +121,7 @@ impl ScreenCapture {
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
         let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
         let token = restore_token.map(str::to_string);
+        let parent = PARENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // La sesión del portal tiene que seguir abierta mientras se captura: vive
         // en su propio hilo y se cierra cuando se suelta `close_tx`.
         super::process::spawn_detached("midulive-portal", move || {
@@ -110,7 +145,8 @@ impl ScreenCapture {
                                 .set_restore_token(token.as_deref()),
                         )
                         .await?;
-                    let streams = proxy.start(&session, None, Default::default()).await?.response()?;
+                    let parent = parent.as_deref().and_then(parent_identifier);
+                    let streams = proxy.start(&session, parent.as_ref(), Default::default()).await?.response()?;
                     let stream = streams.streams().first().ok_or(ashpd::Error::NoResponse)?.clone();
                     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
                     let opened = Opened {
@@ -199,6 +235,17 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    /// El texto del portal vuelve a dar la misma ventana; uno raro, ninguna.
+    #[test]
+    fn the_parent_window_survives_its_text() {
+        for text in ["wayland:abc-123", "x11:1a2b3c"] {
+            assert_eq!(parent_identifier(text).map(|w| w.to_string()).as_deref(), Some(text));
+        }
+        for text in ["", "wayland:", "x11:zz", "quartz:1"] {
+            assert!(parent_identifier(text).is_none(), "{text}");
+        }
+    }
 
     fn grab(token: Option<&str>) -> (Option<String>, Vec<PixelBuffer>, Duration) {
         let frames = Arc::new(Mutex::new(Vec::new()));

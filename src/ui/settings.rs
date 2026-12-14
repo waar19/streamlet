@@ -8,7 +8,7 @@ use crate::shortcuts::ShortcutAction;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl,
-    RecordCodec, RecordFormat, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
+    Content, RecordCodec, RecordFormat, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -253,6 +253,10 @@ pub fn bbr_hint(current: Option<&str>, installed: bool) -> Option<String> {
 fn bbr_hint_here() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
+        // Si la app puede elegir BBR por su cuenta, ya lo usa: nada que pedir.
+        if ::platform::net::bbr_allowed() {
+            return None;
+        }
         bbr_hint(::platform::net::congestion_control().as_deref(), ::platform::net::bbr_installed())
     }
     #[cfg(not(target_os = "linux"))]
@@ -1485,6 +1489,24 @@ impl SettingsView {
                         m.config.output.auto_quality = *on;
                         m.settings_changed(cx);
                     })),
+                    cx,
+                ), row(
+                    tr("Modo", "Mode"),
+                    Some(tr(
+                        "Ajusta Streamlet a lo que emites. Juego: si hay que rebajar la calidad se mantienen los 60 fps, y mientras juegas (Streamlet en segundo plano) la vista previa baja a 15 fps para dejar la gráfica al juego. Trabajo y charla: se mantiene la resolución a 30 fps, para que el texto y las caras se vean nítidos.",
+                        "Tunes Streamlet to what you stream. Gaming: if quality has to come down, 60 fps is kept, and while you play (Streamlet in the background) the preview drops to 15 fps to leave the graphics card to the game. Work and talk: resolution is kept at 30 fps, so text and faces stay sharp.",
+                    )),
+                    div().debug_selector(|| "stream-content".into()).child(choice(
+                        "stream-content",
+                        main,
+                        Content::ALL.iter().map(|c| (c.label().to_string(), *c)).collect(),
+                        out.content,
+                        false,
+                        |m, v, cx| {
+                            m.config.output.content = v;
+                            m.settings_changed(cx);
+                        },
+                    )),
                     cx,
                 ), row(
                     tr("Bitrate dinámico", "Dynamic bitrate"),

@@ -33,6 +33,8 @@ struct Frame {
     planes: Vec<PlaneData>,
     /// Pool al que vuelve su memoria al soltarse (ver `BufferPool`).
     recycle: Option<Weak<Spare>>,
+    /// La misma imagen ya reducida en la GPU para un codificador más pequeño.
+    rendition: std::sync::OnceLock<PixelBuffer>,
 }
 
 /// Memoria de frames ya soltados, lista para el siguiente.
@@ -68,7 +70,7 @@ impl Frame {
             }
             _ => return None,
         };
-        Some(Self { width, height, pixel_format, matrix, planes, recycle: None })
+        Some(Self { width, height, pixel_format, matrix, planes, recycle: None, rendition: std::sync::OnceLock::new() })
     }
 }
 
@@ -103,6 +105,16 @@ impl PixelBuffer {
 
     pub fn pixel_format(&self) -> u32 {
         self.0.pixel_format
+    }
+
+    /// Guarda junto a la imagen su copia reducida (la primera que se dé).
+    pub fn attach_rendition(&self, smaller: PixelBuffer) {
+        let _ = self.0.rendition.set(smaller);
+    }
+
+    /// La copia reducida de `width`×`height`, si la hay.
+    pub fn rendition(&self, width: u32, height: u32) -> Option<&PixelBuffer> {
+        self.0.rendition.get().filter(|r| (r.width(), r.height()) == (width as usize, height as usize))
     }
 
     pub fn is_planar(&self) -> bool {
@@ -240,6 +252,7 @@ impl BufferPool {
                 matrix: self.matrix,
                 planes,
                 recycle: None,
+                rendition: std::sync::OnceLock::new(),
             },
             None => Frame::new(self.width as usize, self.height as usize, self.pixel_format, self.matrix)?,
         };
@@ -266,6 +279,20 @@ mod tests {
         assert_eq!((y.width, y.height, y.stride), (5, 3, 5));
         assert_eq!((cbcr.width, cbcr.height, cbcr.stride), (3, 2, 6));
         assert!(frame.is_planar());
+    }
+
+    /// La copia reducida viaja con su imagen y sólo se encuentra por su tamaño.
+    #[test]
+    fn a_frame_carries_its_smaller_rendition() {
+        let big = BufferPool::new(8, 4, format::NV12_VIDEO, ColorMatrix::Bt709).unwrap().next().unwrap();
+        let small = BufferPool::new(4, 2, format::NV12_VIDEO, ColorMatrix::Bt709).unwrap().next().unwrap();
+        assert!(big.rendition(4, 2).is_none());
+        big.attach_rendition(small.clone());
+        assert_eq!(big.clone().rendition(4, 2), Some(&small), "las copias de la imagen la comparten");
+        assert!(big.rendition(8, 4).is_none());
+        let pool = BufferPool::new(8, 4, format::NV12_VIDEO, ColorMatrix::Bt709).unwrap();
+        drop(pool.next().unwrap());
+        assert!(pool.next().unwrap().rendition(4, 2).is_none(), "una imagen reutilizada empieza sin copia");
     }
 
     #[test]
