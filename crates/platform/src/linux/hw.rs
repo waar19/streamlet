@@ -113,6 +113,13 @@ pub struct Gpu {
     /// «NVIDIA GeForce RTX 4060 Laptop GPU», «AMD Radeon 780M Graphics»…
     pub name: String,
     pub vendor: Vendor,
+    /// Id PCI del modelo (0x28e0…); 0 si no se sabe. Twitch lo pide para
+    /// Enhanced Broadcasting y rechaza el 0.
+    pub device_id: u16,
+    /// Memoria propia de la gráfica y memoria del sistema que puede usar, en
+    /// bytes (0 si no se sabe).
+    pub dedicated_memory: u64,
+    pub shared_memory: u64,
     /// Dirección PCI («0000:01:00.0»).
     pub pci: String,
     /// Driver del kernel («nvidia», «amdgpu», «i915», «xe», «nouveau»…).
@@ -371,6 +378,9 @@ mod windows_gpus {
             gpus.push(Gpu {
                 name: text(&desc.description),
                 vendor: Vendor::from_pci(desc.vendor_id as u16),
+                device_id: desc.device_id as u16,
+                dedicated_memory: desc.dedicated_video_memory as u64,
+                shared_memory: desc.shared_system_memory as u64,
                 pci: luid_key(desc.luid_high as u32, desc.luid_low),
                 driver: "WDDM".into(),
                 render_node: PathBuf::new(),
@@ -454,6 +464,10 @@ fn list_gpus() -> Vec<Gpu> {
             Some(Gpu {
                 name: String::new(),
                 vendor,
+                device_id: read_hex(&device.join("device")).unwrap_or(0),
+                // amdgpu dice la VRAM; los demás drivers, no.
+                dedicated_memory: read_trim(&device.join("mem_info_vram_total")).and_then(|v| v.parse().ok()).unwrap_or(0),
+                shared_memory: 0,
                 pci,
                 driver,
                 render_node: Path::new("/dev/dri").join(&node),
@@ -978,6 +992,9 @@ mod tests {
         Gpu {
             name: format!("{vendor:?}"),
             vendor,
+            device_id: 0,
+            dedicated_memory: 0,
+            shared_memory: 0,
             pci: String::new(),
             driver: String::new(),
             render_node: PathBuf::new(),

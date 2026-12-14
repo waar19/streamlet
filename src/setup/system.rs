@@ -176,6 +176,9 @@ mod tests {
         Gpu {
             name: name.into(),
             vendor,
+            device_id: 0,
+            dedicated_memory: 0,
+            shared_memory: 0,
             pci: String::new(),
             driver: String::new(),
             render_node: Default::default(),
