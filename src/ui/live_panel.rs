@@ -100,6 +100,26 @@ pub fn hidden_chats(streaming: bool, active: &[Platform]) -> Vec<Platform> {
     CHAT_PLATFORMS.into_iter().filter(|p| !active.contains(p)).collect()
 }
 
+/// Qué se ve junto al campo del chat: el menú para elegir destino (dos o más
+/// chats en los que escribir), el logo del único chat al que va, o los chats
+/// que sólo se leen (sin cuenta conectada no se puede escribir en ellos).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetControl {
+    Hidden,
+    Fixed(Platform),
+    Menu,
+    ReadOnly(Vec<Platform>),
+}
+
+pub fn target_control(shown: &[Platform], writable: &[Platform]) -> TargetControl {
+    match writable {
+        [] if shown.is_empty() => TargetControl::Hidden,
+        [] => TargetControl::ReadOnly(shown.to_vec()),
+        [only] => TargetControl::Fixed(*only),
+        _ => TargetControl::Menu,
+    }
+}
+
 /// A qué chats va un mensaje: el elegido si se muestra (vacío si no se puede
 /// escribir en él: el chat lo explica) y, con «Todos» o si el elegido ya no
 /// se muestra, todos los mostrados en los que se puede escribir.
@@ -868,13 +888,38 @@ impl LivePanel {
             )
     }
 
-    /// Selector de destino del mensaje, con dos o más chats en los que escribir.
+    /// A qué chat va el mensaje: con dos o más, un menú para elegir; con uno,
+    /// su logo; si sólo se leen, sus logos y por qué no se puede escribir.
     fn target_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let writable = self.writable(cx);
-        if writable.len() < 2 {
-            return None;
-        }
         let muted = cx.theme().muted_foreground;
+        let badge = |platforms: &[Platform], tip: String| {
+            div()
+                .id("chat-target")
+                .flex_none()
+                .px_1()
+                .child(h_flex().h_full().items_center().gap_0p5().children(platforms.iter().map(|p| super::platform_logo_sized(*p, 14., muted))))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .into_any_element()
+        };
+        match target_control(&self.shown(cx), &writable) {
+            TargetControl::Hidden => return None,
+            TargetControl::Fixed(p) => {
+                return Some(badge(&[p], trf!("Escribes en el chat de {}", "You're writing in the {} chat", p.label())));
+            }
+            TargetControl::ReadOnly(platforms) => {
+                let names = platforms.iter().map(|p| p.label()).collect::<Vec<_>>().join(", ");
+                return Some(badge(
+                    &platforms,
+                    trf!(
+                        "Se lee el chat de {}, pero para escribir conecta tu cuenta en Ajustes → Emisión",
+                        "The {} chat is read-only: connect your account in Settings → Stream to write",
+                        names
+                    ),
+                ));
+            }
+            TargetControl::Menu => {}
+        }
         let route = self.targets(cx);
         let logos = h_flex().gap_0p5().children(route.iter().map(|p| super::platform_logo_sized(*p, 14., muted)));
         let weak = cx.entity().downgrade();
@@ -2029,6 +2074,18 @@ mod tests {
 
     fn yt(connected: bool, live: bool) -> ChatAvailability {
         ChatAvailability { platform: Platform::YouTube, connected, writable: connected, live_only: true, live }
+    }
+
+    /// Con un solo chat también se ve a cuál se escribe (antes, con Kick solo,
+    /// no aparecía nada y parecía que su chat no estaba).
+    #[test]
+    fn the_chat_box_always_says_where_messages_go() {
+        use Platform::*;
+        assert_eq!(target_control(&[Kick], &[Kick]), TargetControl::Fixed(Kick));
+        assert_eq!(target_control(&[Twitch, Kick], &[Twitch, Kick]), TargetControl::Menu);
+        assert_eq!(target_control(&[Twitch, Kick], &[Kick]), TargetControl::Fixed(Kick));
+        assert_eq!(target_control(&[Kick], &[]), TargetControl::ReadOnly(vec![Kick]), "se lee pero no se puede escribir");
+        assert_eq!(target_control(&[], &[]), TargetControl::Hidden);
     }
 
     #[test]

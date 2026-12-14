@@ -2473,25 +2473,37 @@ fn a_stream_lowers_the_saved_upload_at_most_by_half() {
     assert_eq!(upload_to_save(LinkEstimate::Measured(4600), at_start, Some(4500)), None);
 }
 
-/// «Subir calidad» y «Bajar calidad»: cuándo se ofrecen.
+/// «Subir calidad» y «Bajar calidad»: cuándo se ofrecen. Subir va un
+/// escalón cada vez (con dos destinos, saltar a lo elegido duplica de golpe
+/// lo que se sube y puede atascar).
 #[test]
 fn quality_changes_are_offered_only_when_they_help() {
     use super::main_view::{QualityChange, quality_change};
     use crate::setup::recommend::StreamPlan;
     let plan = |height, fps, video_kbps, lowered| StreamPlan { width: height * 16 / 9, height, fps, video_kbps, lowered };
     let full = plan(1080, 60, 5600, false);
+    let mid = plan(720, 60, 3100, true);
     let low = plan(480, 30, 1500, true);
-    // Salió bajo por una subida guardada que se quedó corta y el enlace va holgado: subir.
-    assert_eq!(quality_change(low, low, full, true), Some(QualityChange::Up(full)));
+    let ladder = |u: Option<u32>| match u {
+        None => full,
+        Some(u) if u >= 12_000 => full,
+        Some(u) if u >= 7_000 => mid,
+        Some(_) => low,
+    };
+    // Salió bajo y el enlace va holgado: subir al escalón siguiente, no a lo elegido.
+    assert_eq!(quality_change(low, Some(5789), true, ladder), Some(QualityChange::Up { plan: mid, upload: Some(7_000) }));
+    assert_eq!(quality_change(mid, Some(7_000), true, ladder), Some(QualityChange::Up { plan: full, upload: Some(12_000) }));
+    // Sin subida guardada (se borró a mano en pleno directo): directamente lo elegido.
+    assert_eq!(quality_change(low, None, true, ladder), Some(QualityChange::Up { plan: full, upload: None }));
     // Sin un minuto de calma no se sabe si aguanta más.
-    assert_eq!(quality_change(low, low, full, false), None);
+    assert_eq!(quality_change(low, Some(5789), false, ladder), None);
     // Ya sale a lo elegido: nada que subir.
-    assert_eq!(quality_change(full, full, full, true), None);
+    assert_eq!(quality_change(full, Some(12_000), true, ladder), None);
     // Lo aprendido en directo no da para lo que sale: bajar a lo que cabe.
-    let fits = plan(720, 60, 3100, true);
-    assert_eq!(quality_change(full, fits, full, false), Some(QualityChange::Down(fits)));
+    assert_eq!(quality_change(full, Some(4_200), false, ladder), Some(QualityChange::Down(low)));
     // Un poco menos de bitrate no merece un corte.
-    assert_eq!(quality_change(full, plan(1080, 60, 5000, true), full, false), None);
+    let near = plan(1080, 60, 5000, true);
+    assert_eq!(quality_change(full, Some(11_000), false, |_| near), None);
 }
 
 /// Al pulsarlos, el directo se reconecta con la calidad nueva sin parar la
@@ -2516,7 +2528,7 @@ fn changing_quality_reconnects_at_the_new_plan(cx: &mut TestAppContext) {
     let low = main.read_with(cx, |m, _| m.live_plan().expect("en directo"));
     assert!(low.lowered && low.height < 1080, "{low:?}");
     let full = main.read_with(cx, |m, _| m.config.stream_plan_with(None));
-    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Up(full), window, cx)))
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Up { plan: full, upload: None }, window, cx)))
         .unwrap();
     main.read_with(cx, |m, _| {
         assert!(m.engine.is_streaming() && m.engine.is_recording());

@@ -88,11 +88,18 @@ fn release_0_7_0() -> Vec<Item> {
         "If your upload can't carry the chosen quality to all your destinations, the stream goes out with the resolution, fps and bitrate that fit, never above each platform's maximum. The upload is learned in each stream (or with the assistant) and, if it falls short mid-stream, the chat tells you. Settings → Output → Network shows the saved upload and turns it off.",
     ));
     items.push(item(
+        Fixed,
+        || AppIcon::MessageSquare.icon(),
+        ["Siempre ves a qué chat escribes", "You always see which chat you're writing to"],
+        "Con un solo chat (por ejemplo, Kick) no aparecía su logo junto al campo y parecía que no estaba. Ahora se ve siempre, y si un chat sólo se puede leer, el aviso dice dónde conectar la cuenta.",
+        "With a single chat (Kick, for example) its logo didn't show next to the box, so it looked missing. Now it always shows, and if a chat is read-only, the hint says where to connect the account.",
+    ));
+    items.push(item(
         New,
         || AppIcon::Radio.icon(),
         ["Subir o bajar la calidad sin parar el directo", "Raise or lower quality without stopping the stream"],
-        "Si el directo salió rebajado y la conexión va holgada, Controles ofrece «Subir calidad»; si la subida no da para lo que sale, «Bajar calidad». El directo se reconecta solo (se corta 2-3 s) y la grabación sigue.",
-        "If the stream went out lowered and the connection has room, Controls offers «Raise quality»; if the upload can't carry it, «Lower quality». The stream reconnects by itself (2-3 s gap) and the recording keeps going.",
+        "Si el directo salió rebajado y la conexión va holgada, Controles ofrece «Subir calidad», un escalón cada vez; si la subida no da para lo que sale, «Bajar calidad». El directo se reconecta solo (se corta 2-3 s) y la grabación sigue.",
+        "If the stream went out lowered and the connection has room, Controls offers «Raise quality», one step at a time; if the upload can't carry it, «Lower quality». The stream reconnects by itself (2-3 s gap) and the recording keeps going.",
     ));
     items.push(item(
         Fixed,

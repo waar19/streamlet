@@ -2172,8 +2172,8 @@ impl MainView {
             return;
         };
         let calm = matches!(self.engine.link_estimate(), Some(crate::engine::LinkEstimate::AtLeast(_)));
-        self.quality_offer =
-            quality_change(live, self.config.stream_plan(), self.config.stream_plan_with(None), calm);
+        let config = &self.config;
+        self.quality_offer = quality_change(live, config.network.upload_kbps, calm, |upload| config.stream_plan_with(upload));
     }
 
     /// Reconecta el directo con otra calidad (corte de unos segundos). La
@@ -2190,8 +2190,8 @@ impl MainView {
             }
         }
         self.learn_link(cx);
-        if let QualityChange::Up(_) = change {
-            self.config.network.upload_kbps = None;
+        if let QualityChange::Up { upload, .. } = change {
+            self.config.network.upload_kbps = upload;
             self.dirty = true;
         }
         log::info!("Cambio de calidad en directo: {change:?}");
@@ -3882,31 +3882,47 @@ pub fn upload_to_save(estimate: crate::engine::LinkEstimate, at_start: Option<u3
     Some(kbps)
 }
 
-/// Reconectar el directo con otra calidad: la elegida (subir) o la que cabe
-/// en la subida aprendida (bajar).
+/// Reconectar el directo con otra calidad. Subir guarda `upload` como subida
+/// (la que da el escalón siguiente; `None`: la olvida y sale lo elegido); en
+/// el directo se vuelve a aprender. Bajar sale a lo que cabe en la aprendida.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityChange {
-    Up(crate::setup::recommend::StreamPlan),
+    Up { plan: crate::setup::recommend::StreamPlan, upload: Option<u32> },
     Down(crate::setup::recommend::StreamPlan),
 }
 
-/// Qué ofrecer, con lo que sale (`live`), lo que cabe con la subida guardada
-/// (`fits`), lo elegido (`chosen`) y si el enlace lleva un rato holgado (`calm`).
-/// Bajar si lo que cabe es claramente menos (menos píxeles por segundo o un
-/// 20 % menos de bitrate); subir si salió rebajado, va holgado y lo elegido
-/// es claramente más. Un retoque pequeño no merece cortar el directo.
+/// Qué ofrecer, con lo que sale (`live`), la subida guardada (`saved`), si
+/// el enlace lleva un rato holgado (`calm`) y la calidad para cada subida
+/// (`plan_for`; `None`: la elegida). Bajar si lo que cabe es claramente menos
+/// (menos píxeles por segundo o un 20 % menos de bitrate). Subir, si salió
+/// rebajado y va holgado, al escalón siguiente: la menor subida que da algo
+/// claramente mejor. Un retoque pequeño no merece cortar el directo.
 pub fn quality_change(
     live: crate::setup::recommend::StreamPlan,
-    fits: crate::setup::recommend::StreamPlan,
-    chosen: crate::setup::recommend::StreamPlan,
+    saved: Option<u32>,
     calm: bool,
+    plan_for: impl Fn(Option<u32>) -> crate::setup::recommend::StreamPlan,
 ) -> Option<QualityChange> {
     let pixels = |p: crate::setup::recommend::StreamPlan| p.height * p.fps;
+    let fits = plan_for(saved);
     if pixels(fits) < pixels(live) || fits.video_kbps * 10 < live.video_kbps * 8 {
         return Some(QualityChange::Down(fits));
     }
-    let more = pixels(chosen) > pixels(live) || chosen.video_kbps * 10 > live.video_kbps * 12;
-    (live.lowered && calm && more).then_some(QualityChange::Up(chosen))
+    let better = |p: crate::setup::recommend::StreamPlan| pixels(p) > pixels(live) || p.video_kbps * 10 > live.video_kbps * 12;
+    let chosen = plan_for(None);
+    if !(live.lowered && calm && better(chosen)) {
+        return None;
+    }
+    let Some(saved) = saved else { return Some(QualityChange::Up { plan: chosen, upload: None }) };
+    const STEP: u32 = 250;
+    let first = (saved / STEP + 1) * STEP;
+    (first..=first.max(60_000))
+        .step_by(STEP as usize)
+        .map(|upload| (upload, plan_for(Some(upload))))
+        .find(|(_, plan)| better(*plan))
+        .map_or(Some(QualityChange::Up { plan: chosen, upload: None }), |(upload, plan)| {
+            Some(QualityChange::Up { plan, upload: Some(upload) })
+        })
 }
 
 /// Estado de «Medir subida» (Ajustes → Salida → Red).
@@ -5514,11 +5530,11 @@ impl Dock {
             .when_some(m.quality_offer().filter(|_| streaming), |body, change| {
                 let shared = m.engine.recording_shares_stream();
                 let (label, tip) = match change {
-                    QualityChange::Up(p) => (
+                    QualityChange::Up { plan: p, .. } => (
                         trf!("Subir calidad a {}p{}", "Raise quality to {}p{}", p.height, p.fps),
                         trf!(
-                            "Tu conexión lleva un rato holgada: el directo se reconecta a {}p{} con {} kbps (se corta 2-3 s) y vuelve a medir la subida.",
-                            "Your connection has had room to spare for a while: the stream reconnects at {}p{} with {} kbps (2-3 s gap) and measures the upload again.",
+                            "Tu conexión lleva un rato holgada: el directo se reconecta un escalón más arriba, a {}p{} con {} kbps (se corta 2-3 s). Si aguanta, podrás subir otro.",
+                            "Your connection has had room to spare for a while: the stream reconnects one step up, at {}p{} with {} kbps (2-3 s gap). If it holds, you can go up again.",
                             p.height, p.fps, p.video_kbps
                         ),
                     ),
@@ -5543,9 +5559,9 @@ impl Dock {
                 let button = Button::new("change-quality")
                     .w_full()
                     .small()
-                    .icon(if matches!(change, QualityChange::Up(_)) { IconName::ArrowUp } else { IconName::ArrowDown })
+                    .icon(if matches!(change, QualityChange::Up { .. }) { IconName::ArrowUp } else { IconName::ArrowDown })
                     .label(label)
-                    .map(|b| if matches!(change, QualityChange::Up(_)) { b.primary() } else { b.warning() })
+                    .map(|b| if matches!(change, QualityChange::Up { .. }) { b.primary() } else { b.warning() })
                     .tooltip(tip)
                     .disabled(shared)
                     .on_click(on(main, move |m, _: &ClickEvent, window, cx| m.change_quality(change, window, cx)));
