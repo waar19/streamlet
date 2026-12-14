@@ -22,6 +22,7 @@ mod setup;
 mod shortcuts;
 mod kick;
 mod twitch;
+mod update;
 mod ws;
 mod youtube;
 mod ui;

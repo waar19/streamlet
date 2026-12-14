@@ -19,6 +19,7 @@ mod live_panel;
 mod linux_preview;
 mod kick;
 mod twitch;
+mod updates;
 mod whats_new;
 mod youtube;
 #[cfg(test)]

@@ -198,6 +198,8 @@ pub struct MainView {
     /// «Subir calidad» o «Bajar calidad» que se ofrece en Controles (se
     /// recalcula cada segundo de directo).
     quality_offer: Option<QualityChange>,
+    /// Versiones nuevas en GitHub (Windows): avisa y actualiza.
+    updater: super::updates::Updater,
     /// Subida guardada al empezar el directo: lo aprendido en él la baja
     /// como mucho a la mitad de esta (ver `upload_to_save`).
     upload_at_start: Option<u32>,
@@ -381,6 +383,7 @@ impl MainView {
             link_hint: false,
             upload_at_start: None,
             quality_offer: None,
+            updater: super::updates::Updater::start(),
             upload_test: UploadTest::Idle,
             upload_stop: None,
             saving: Default::default(),
@@ -474,6 +477,9 @@ impl MainView {
         if stats.streaming {
             self.learn_link(cx);
             self.update_quality_offer();
+        }
+        if let Some(notification) = self.updater.tick(live) {
+            self.toast(notification, cx);
         }
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording

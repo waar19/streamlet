@@ -206,14 +206,94 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
             && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = location
         {
-            current_url = if loc.starts_with('/') {
-                if port == 443 { format!("https://{host}{loc}") } else { format!("https://{host}:{port}{loc}") }
-            } else {
-                loc
-            };
+            current_url = redirect_url(host, port, loc);
             continue;
         }
         return Ok(resp);
+    }
+    bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
+}
+
+/// La URL a la que lleva una redirección (`Location` puede ser una ruta).
+fn redirect_url(host: &str, port: u16, location: String) -> String {
+    if !location.starts_with('/') {
+        location
+    } else if port == 443 {
+        format!("https://{host}{location}")
+    } else {
+        format!("https://{host}:{port}{location}")
+    }
+}
+
+/// Descarga un archivo grande (el instalador de una actualización) en trozos
+/// hacia `out`, sin guardarlo en memoria, hasta `max` bytes. Sigue
+/// redirecciones: GitHub sirve los archivos de una release desde otro
+/// servidor. `progress` recibe lo escrito y el total, si se conoce.
+pub fn download_to(url: &str, out: &mut dyn Write, max: u64, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<u64> {
+    let mut current_url = url.to_string();
+    for _ in 0..=5 {
+        let (host, port, path) = split_url(&current_url)?;
+        let mut head = request_head("GET", host, path, &[("Accept", "application/octet-stream")]);
+        head.push_str("Connection: close\r\n\r\n");
+        let mut stream = tls_connect(host, port, TIMEOUT)?;
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let mut chunk = vec![0u8; 64 * 1024];
+        let parsed = loop {
+            if let Some(h) = parse_head(&buf)? {
+                break h;
+            }
+            if buf.len() > 64 * 1024 {
+                bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => bail!("{}", tr("La conexión se cerró antes de recibir la respuesta", "The connection closed before the response arrived")),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
+            }
+        };
+        if matches!(parsed.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = parsed.location
+        {
+            current_url = redirect_url(host, port, loc);
+            continue;
+        }
+        if !(200..300).contains(&parsed.status) {
+            bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", parsed.status));
+        }
+        if parsed.chunked {
+            bail!("{}", tr("Descarga en trozos HTTP no admitida", "Chunked HTTP downloads aren't supported"));
+        }
+        let total = parsed.content_length.map(|len| len as u64);
+        if total.is_some_and(|len| len > max) {
+            bail!("{}", tr("Archivo demasiado grande", "File too large"));
+        }
+        let mut written = 0u64;
+        let mut write = |data: &[u8], written: &mut u64| -> Result<()> {
+            *written += data.len() as u64;
+            if *written > max {
+                bail!("{}", tr("Archivo demasiado grande", "File too large"));
+            }
+            out.write_all(data)?;
+            progress(*written, total);
+            Ok(())
+        };
+        write(&buf[parsed.body_start..], &mut written)?;
+        while total.is_none_or(|len| written < len) {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => write(&chunk[..n], &mut written)?,
+                // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
+            }
+        }
+        if total.is_some_and(|len| written != len) {
+            bail!("{}", tr("La descarga se cortó a medias", "The download was cut off halfway"));
+        }
+        out.flush()?;
+        return Ok(written);
     }
     bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
 }
