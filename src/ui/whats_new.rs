@@ -88,6 +88,20 @@ fn release_0_7_0() -> Vec<Item> {
         "If your upload can't carry the chosen quality to all your destinations, the stream goes out with the resolution, fps and bitrate that fit, never above each platform's maximum. The upload is learned in each stream (or with the assistant) and, if it falls short mid-stream, the chat tells you. Settings → Output → Network shows the saved upload and turns it off.",
     ));
     items.push(item(
+        New,
+        || AppIcon::Radio.icon(),
+        ["Subir o bajar la calidad sin parar el directo", "Raise or lower quality without stopping the stream"],
+        "Si el directo salió rebajado y la conexión va holgada, Controles ofrece «Subir calidad»; si la subida no da para lo que sale, «Bajar calidad». El directo se reconecta solo (se corta 2-3 s) y la grabación sigue.",
+        "If the stream went out lowered and the connection has room, Controls offers «Raise quality»; if the upload can't carry it, «Lower quality». The stream reconnects by itself (2-3 s gap) and the recording keeps going.",
+    ));
+    items.push(item(
+        Fixed,
+        || AppIcon::Radio.icon(),
+        ["La subida aprendida ya no se hunde con atascos", "Learned upload no longer sinks after jams"],
+        "Unos atascos de segundos podían guardar menos de la mitad de tu subida real y el siguiente directo salía a 480p. Ahora cuenta lo que la conexión llevó sin problemas y un directo baja la cifra como mucho a la mitad.",
+        "A few seconds of jams could save less than half your real upload, and the next stream went out at 480p. Now it counts what the connection carried without trouble, and a stream lowers the figure by half at most.",
+    ));
+    items.push(item(
         Improved,
         || AppIcon::Radio.icon(),
         ["Vuelta rápida tras un atasco", "Quick return after a jam"],

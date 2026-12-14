@@ -186,6 +186,12 @@ pub struct MainView {
     live_plan: Option<crate::setup::recommend::StreamPlan>,
     /// Ya se avisó de que la subida no da para esa calidad.
     link_hint: bool,
+    /// «Subir calidad» o «Bajar calidad» que se ofrece en Controles (se
+    /// recalcula cada segundo de directo).
+    quality_offer: Option<QualityChange>,
+    /// Subida guardada al empezar el directo: lo aprendido en él la baja
+    /// como mucho a la mitad de esta (ver `upload_to_save`).
+    upload_at_start: Option<u32>,
     /// «Medir subida» en Ajustes → Salida → Red.
     upload_test: UploadTest,
     /// Para la medición en curso (al empezar a emitir o al pedir otra).
@@ -353,6 +359,8 @@ impl MainView {
             kick_channel_hint: false,
             live_plan: None,
             link_hint: false,
+            upload_at_start: None,
+            quality_offer: None,
             upload_test: UploadTest::Idle,
             upload_stop: None,
             saving: Default::default(),
@@ -437,6 +445,7 @@ impl MainView {
         }
         if stats.streaming {
             self.learn_link(cx);
+            self.update_quality_offer();
         }
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
@@ -2021,6 +2030,7 @@ impl MainView {
             self.engine.stop_stream();
             self.learn_link(cx);
             self.live_plan = None;
+            self.quality_offer = None;
             if std::mem::take(&mut self.record_by_stream) {
                 self.stop_recording(window, cx);
             }
@@ -2125,6 +2135,7 @@ impl MainView {
     /// Recuerda con qué calidad salió el directo y, si la calidad automática
     /// la bajó, lo dice en el chat.
     fn started_with_plan(&mut self, cx: &mut Context<Self>) {
+        self.upload_at_start = self.config.network.upload_kbps;
         let plan = self.config.stream_plan();
         self.live_plan = Some(plan);
         self.link_hint = false;
@@ -2145,6 +2156,51 @@ impl MainView {
 
     fn chat_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.chat.update(cx, |c, cx| c.push(super::chat::Line::Notice(text), cx));
+    }
+
+    pub fn live_plan(&self) -> Option<crate::setup::recommend::StreamPlan> {
+        self.live_plan
+    }
+
+    pub fn quality_offer(&self) -> Option<QualityChange> {
+        self.quality_offer
+    }
+
+    fn update_quality_offer(&mut self) {
+        let Some(live) = self.live_plan.filter(|_| self.config.output.auto_quality) else {
+            self.quality_offer = None;
+            return;
+        };
+        let calm = matches!(self.engine.link_estimate(), Some(crate::engine::LinkEstimate::AtLeast(_)));
+        self.quality_offer =
+            quality_change(live, self.config.stream_plan(), self.config.stream_plan_with(None), calm);
+    }
+
+    /// Reconecta el directo con otra calidad (corte de unos segundos). La
+    /// grabación sigue. Subir olvida la subida guardada: se vuelve a aprender
+    /// en este directo, con la calidad elegida.
+    pub fn change_quality(&mut self, change: QualityChange, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.engine.is_streaming() || self.engine.recording_shares_stream() {
+            return;
+        }
+        // Un clip empezado a mano se guarda antes de cortar.
+        for kind in [ClipKind::Clip, ClipKind::Short] {
+            if self.taking(kind) {
+                self.toggle_take(kind, cx);
+            }
+        }
+        self.learn_link(cx);
+        if let QualityChange::Up(_) = change {
+            self.config.network.upload_kbps = None;
+            self.dirty = true;
+        }
+        log::info!("Cambio de calidad en directo: {change:?}");
+        self.engine.stop_stream();
+        self.live_plan = None;
+        self.quality_offer = None;
+        self.start_stream(window, cx);
+        self.stats = self.engine.stats();
+        cx.notify();
     }
 
     pub fn upload_test(&self) -> &UploadTest {
@@ -2228,12 +2284,7 @@ impl MainView {
     /// el siguiente directo ya sale ajustado.
     fn learn_link(&mut self, cx: &mut Context<Self>) {
         let Some(estimate) = self.engine.link_estimate() else { return };
-        let previous = self.config.network.upload_kbps;
-        let Some(kbps) = estimate.learned(previous) else { return };
-        // Cada segundo cambia algo: sólo se guarda un cambio de más del 10 %.
-        if previous.is_some_and(|p| p.abs_diff(kbps) * 10 < p) {
-            return;
-        }
+        let Some(kbps) = upload_to_save(estimate, self.upload_at_start, self.config.network.upload_kbps) else { return };
         log::info!("Subida aprendida en directo: {kbps} kbps");
         self.config.network.upload_kbps = Some(kbps);
         self.dirty = true;
@@ -2246,8 +2297,8 @@ impl MainView {
         self.link_hint = true;
         self.chat_notice(
             trf!(
-                "Tu subida real ronda {:.1} Mbps y no da para {}p{} a {} kbps con estos destinos: por eso se ve o se oye a saltos. Detén y vuelve a emitir: la calidad automática saldrá a {}p{} con {} kbps.",
-                "Your real upload is about {:.1} Mbps, not enough for {}p{} at {} kbps with these destinations: that's why it stutters. Stop and stream again: automatic quality will go out at {}p{} with {} kbps.",
+                "Tu subida real ronda {:.1} Mbps y no da para {}p{} a {} kbps con estos destinos: por eso se ve o se oye a saltos. Pulsa «Bajar calidad» en Controles: el directo se reconecta a {}p{} con {} kbps.",
+                "Your real upload is about {:.1} Mbps, not enough for {}p{} at {} kbps with these destinations: that's why it stutters. Press «Lower quality» in Controls: the stream reconnects at {}p{} with {} kbps.",
                 kbps as f64 / 1000.0, live.height, live.fps, live.video_kbps, next.height, next.fps, next.video_kbps
             ),
             cx,
@@ -3819,6 +3870,45 @@ pub enum RouteChannel {
     App(u64),
 }
 
+/// La subida que guardar con lo aprendido en directo, o nada si no cambia
+/// lo bastante (más de un 10 %; se aprende cada segundo). La cota de la mitad
+/// es respecto a `at_start`, la guardada al empezar: respecto a la de cada
+/// momento se encadenaba y un mal rato la hundía en un segundo.
+pub fn upload_to_save(estimate: crate::engine::LinkEstimate, at_start: Option<u32>, saved: Option<u32>) -> Option<u32> {
+    let kbps = estimate.learned(at_start)?;
+    if saved.is_some_and(|p| p.abs_diff(kbps) * 10 < p) {
+        return None;
+    }
+    Some(kbps)
+}
+
+/// Reconectar el directo con otra calidad: la elegida (subir) o la que cabe
+/// en la subida aprendida (bajar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityChange {
+    Up(crate::setup::recommend::StreamPlan),
+    Down(crate::setup::recommend::StreamPlan),
+}
+
+/// Qué ofrecer, con lo que sale (`live`), lo que cabe con la subida guardada
+/// (`fits`), lo elegido (`chosen`) y si el enlace lleva un rato holgado (`calm`).
+/// Bajar si lo que cabe es claramente menos (menos píxeles por segundo o un
+/// 20 % menos de bitrate); subir si salió rebajado, va holgado y lo elegido
+/// es claramente más. Un retoque pequeño no merece cortar el directo.
+pub fn quality_change(
+    live: crate::setup::recommend::StreamPlan,
+    fits: crate::setup::recommend::StreamPlan,
+    chosen: crate::setup::recommend::StreamPlan,
+    calm: bool,
+) -> Option<QualityChange> {
+    let pixels = |p: crate::setup::recommend::StreamPlan| p.height * p.fps;
+    if pixels(fits) < pixels(live) || fits.video_kbps * 10 < live.video_kbps * 8 {
+        return Some(QualityChange::Down(fits));
+    }
+    let more = pixels(chosen) > pixels(live) || chosen.video_kbps * 10 > live.video_kbps * 12;
+    (live.lowered && calm && more).then_some(QualityChange::Up(chosen))
+}
+
 /// Estado de «Medir subida» (Ajustes → Salida → Red).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UploadTest {
@@ -5364,12 +5454,12 @@ impl Dock {
             .label(if recording { tr("Detener grabación", "Stop recording") } else { tr("Iniciar grabación", "Start recording") })
             .map(|b| if recording { b.danger() } else { b.outline() })
             .on_click(on(main, |m, _: &ClickEvent, window, cx| m.toggle_record(window, cx)));
-        let summary = format!(
-            "{} · {} kbps · AAC {} kbps",
-            if m.config.output.encoder.is_hevc() { "HEVC" } else { "H.264" },
-            m.config.output.video_bitrate_kbps,
-            m.config.output.audio_bitrate_kbps
-        );
+        // En directo, lo que sale de verdad (la calidad automática puede rebajarlo).
+        let codec = if m.config.output.encoder.is_hevc() { "HEVC" } else { "H.264" };
+        let summary = match m.live_plan().filter(|_| streaming) {
+            Some(p) => format!("{codec} · {}p{} · {} kbps · AAC {} kbps", p.height, p.fps, p.video_kbps, m.config.output.audio_bitrate_kbps),
+            None => format!("{codec} · {} kbps · AAC {} kbps", m.config.output.video_bitrate_kbps, m.config.output.audio_bitrate_kbps),
+        };
         let transition = m.config.transition;
         let transition_label = match transition.kind {
             TransitionKind::Cut => transition.kind.label().to_string(),
@@ -5421,6 +5511,46 @@ impl Dock {
                     .text_color(if self.stream_hint() || active == 0 { palette::warn() } else { theme.muted_foreground })
                     .child(stream_hint(active, streaming, self.stream_hint())),
             )
+            .when_some(m.quality_offer().filter(|_| streaming), |body, change| {
+                let shared = m.engine.recording_shares_stream();
+                let (label, tip) = match change {
+                    QualityChange::Up(p) => (
+                        trf!("Subir calidad a {}p{}", "Raise quality to {}p{}", p.height, p.fps),
+                        trf!(
+                            "Tu conexión lleva un rato holgada: el directo se reconecta a {}p{} con {} kbps (se corta 2-3 s) y vuelve a medir la subida.",
+                            "Your connection has had room to spare for a while: the stream reconnects at {}p{} with {} kbps (2-3 s gap) and measures the upload again.",
+                            p.height, p.fps, p.video_kbps
+                        ),
+                    ),
+                    QualityChange::Down(p) => (
+                        trf!("Bajar calidad a {}p{}", "Lower quality to {}p{}", p.height, p.fps),
+                        trf!(
+                            "Tu subida no da para lo que sale ahora: el directo se reconecta a {}p{} con {} kbps (se corta 2-3 s) y deja de ir a saltos.",
+                            "Your upload can't carry what goes out now: the stream reconnects at {}p{} with {} kbps (2-3 s gap) and stops stuttering.",
+                            p.height, p.fps, p.video_kbps
+                        ),
+                    ),
+                };
+                let tip = if shared {
+                    tr(
+                        "La grabación usa el mismo codificador que el directo: detén la grabación para cambiar la calidad.",
+                        "The recording uses the stream's encoder: stop recording to change the quality.",
+                    )
+                    .to_string()
+                } else {
+                    tip
+                };
+                let button = Button::new("change-quality")
+                    .w_full()
+                    .small()
+                    .icon(if matches!(change, QualityChange::Up(_)) { IconName::ArrowUp } else { IconName::ArrowDown })
+                    .label(label)
+                    .map(|b| if matches!(change, QualityChange::Up(_)) { b.primary() } else { b.warning() })
+                    .tooltip(tip)
+                    .disabled(shared)
+                    .on_click(on(main, move |m, _: &ClickEvent, window, cx| m.change_quality(change, window, cx)));
+                body.child(div().w_full().debug_selector(|| "change-quality".into()).child(button))
+            })
             .when(streaming, |body| {
                 let resync = Button::new("resync-stream")
                     .w_full()

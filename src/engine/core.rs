@@ -1790,6 +1790,15 @@ impl Engine {
         self.inner.record_fell_back.swap(false, Ordering::Relaxed)
     }
 
+    /// La grabación en curso usa el codificador del directo (sin GPU o en
+    /// modo equipo modesto): reconectar el directo con otra calidad no lo
+    /// rehace, así que cambiarla pide parar antes la grabación.
+    pub fn recording_shares_stream(&self) -> bool {
+        self.inner.session.lock().as_ref().is_some_and(|s| {
+            s.recording.is_none() && s.pipelines[0].as_ref().is_some_and(|p| p.hub.recorder.read().is_some())
+        })
+    }
+
     /// La última grabación usa el vídeo del directo por falta de GPU (una vez).
     pub fn take_record_shared(&self) -> bool {
         self.inner.record_shared.swap(false, Ordering::Relaxed)

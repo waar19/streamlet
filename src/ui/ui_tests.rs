@@ -2453,3 +2453,90 @@ fn measuring_the_upload_only_saves_the_upload(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("measure-upload").is_some(), "botón «Medir subida»");
     main.update(&mut vcx, |m, _| m.engine.shutdown());
 }
+
+/// Lo que se aprende cada segundo de directo baja lo guardado como mucho a la
+/// mitad de lo que había al empezar: antes se encadenaba (9000 → 4500 → 2623
+/// en un segundo) y el siguiente directo salió a 480p.
+#[test]
+fn a_stream_lowers_the_saved_upload_at_most_by_half() {
+    use super::main_view::upload_to_save;
+    use crate::engine::LinkEstimate;
+    let at_start = Some(9000);
+    let mut saved = at_start;
+    for kbps in [4000, 2600, 1500] {
+        if let Some(next) = upload_to_save(LinkEstimate::Measured(kbps), at_start, saved) {
+            saved = Some(next);
+        }
+    }
+    assert_eq!(saved, Some(4500));
+    // Un cambio de menos del 10 % no se guarda.
+    assert_eq!(upload_to_save(LinkEstimate::Measured(4600), at_start, Some(4500)), None);
+}
+
+/// «Subir calidad» y «Bajar calidad»: cuándo se ofrecen.
+#[test]
+fn quality_changes_are_offered_only_when_they_help() {
+    use super::main_view::{QualityChange, quality_change};
+    use crate::setup::recommend::StreamPlan;
+    let plan = |height, fps, video_kbps, lowered| StreamPlan { width: height * 16 / 9, height, fps, video_kbps, lowered };
+    let full = plan(1080, 60, 5600, false);
+    let low = plan(480, 30, 1500, true);
+    // Salió bajo por una subida guardada que se quedó corta y el enlace va holgado: subir.
+    assert_eq!(quality_change(low, low, full, true), Some(QualityChange::Up(full)));
+    // Sin un minuto de calma no se sabe si aguanta más.
+    assert_eq!(quality_change(low, low, full, false), None);
+    // Ya sale a lo elegido: nada que subir.
+    assert_eq!(quality_change(full, full, full, true), None);
+    // Lo aprendido en directo no da para lo que sale: bajar a lo que cabe.
+    let fits = plan(720, 60, 3100, true);
+    assert_eq!(quality_change(full, fits, full, false), Some(QualityChange::Down(fits)));
+    // Un poco menos de bitrate no merece un corte.
+    assert_eq!(quality_change(full, plan(1080, 60, 5000, true), full, false), None);
+}
+
+/// Al pulsarlos, el directo se reconecta con la calidad nueva sin parar la
+/// grabación; subir olvida la subida guardada (se vuelve a aprender).
+#[gpui_kit::test]
+fn changing_quality_reconnects_at_the_new_plan(cx: &mut TestAppContext) {
+    use super::main_view::QualityChange;
+    let mut config = test_config();
+    config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
+    config.network.upload_kbps = Some(2623);
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap();
+    dest.server = "rtmp://127.0.0.1:9/app".into();
+    dest.key = "test".into();
+    dest.enabled = true;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| {
+        m.start_stream(window, cx);
+        m.toggle_record(window, cx);
+    }))
+    .unwrap();
+    let low = main.read_with(cx, |m, _| m.live_plan().expect("en directo"));
+    assert!(low.lowered && low.height < 1080, "{low:?}");
+    let full = main.read_with(cx, |m, _| m.config.stream_plan_with(None));
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Up(full), window, cx)))
+        .unwrap();
+    main.read_with(cx, |m, _| {
+        assert!(m.engine.is_streaming() && m.engine.is_recording());
+        assert_eq!(m.live_plan(), Some(full));
+        assert_eq!(m.config.network.upload_kbps, None, "se vuelve a aprender");
+    });
+    // Bajar: con lo aprendido, a lo que cabe.
+    main.update(cx, |m, _| m.config.network.upload_kbps = Some(4200));
+    let fits = main.read_with(cx, |m, _| m.config.stream_plan());
+    assert!(fits.height * fits.fps < full.height * full.fps);
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Down(fits), window, cx)))
+        .unwrap();
+    main.read_with(cx, |m, _| {
+        assert!(m.engine.is_streaming() && m.engine.is_recording());
+        assert_eq!(m.live_plan(), Some(fits));
+        assert_eq!(m.config.network.upload_kbps, Some(4200));
+    });
+    main.update(cx, |m, _| {
+        m.engine.stop_stream();
+        m.engine.stop_record();
+        m.engine.shutdown();
+    });
+}

@@ -118,7 +118,10 @@ impl LinkMeter {
 
     pub fn estimate(&self) -> Option<LinkEstimate> {
         if self.saturated.len() >= SATURATED_SAMPLES {
-            Some(LinkEstimate::Measured(sustained(&self.saturated)))
+            // Lo que llevó un buen rato sin cola también lo da: unos atascos
+            // de segundos (pérdidas en la ruta) no la dejan por debajo.
+            let carried = (self.calm.len() >= CALM_SAMPLES).then(|| percentile(&self.calm, 1, 2));
+            Some(LinkEstimate::Measured(sustained(&self.saturated).max(carried.unwrap_or(0))))
         } else if self.calm.len() >= CALM_SAMPLES {
             Some(LinkEstimate::AtLeast(percentile(&self.calm, 1, 2)))
         } else {
@@ -152,6 +155,34 @@ mod tests {
         let Some(LinkEstimate::Measured(kbps)) = m.estimate() else { panic!("{:?}", m.estimate()) };
         let expected = ((1600 + 160) * 2) as f64 * OVERHEAD;
         assert!((kbps as f64 - expected).abs() < 20.0, "{kbps} ≈ {expected}");
+    }
+
+    /// Lo de hoy en Kick: minutos a 5600 kbps sin cola y, entre medias,
+    /// atascos de segundos (pérdidas en la ruta) con la cola llena y casi
+    /// nada saliendo. La subida es al menos lo que llevó tranquila: los
+    /// atascos no la hunden (guardó 2623 y el siguiente directo salió a 480p).
+    #[test]
+    fn short_jams_do_not_hide_what_the_link_carried() {
+        let start = Instant::now();
+        let mut m = LinkMeter::default();
+        let mut bytes = 0;
+        let mut tick = 0u64;
+        let mut push = |m: &mut LinkMeter, fill: f32, kbps: u64| {
+            bytes += kbps * 1000 / 8 / 4;
+            m.observe(&[q(1, fill, bytes)], 160, start + TICK * tick as u32);
+            tick += 1;
+        };
+        for _ in 0..3 {
+            for _ in 0..480 {
+                push(&mut m, 0.0, 5600);
+            }
+            for _ in 0..20 {
+                push(&mut m, 0.6, 1200);
+            }
+        }
+        let Some(LinkEstimate::Measured(kbps)) = m.estimate() else { panic!("{:?}", m.estimate()) };
+        let carried = ((5600 + 160) as f64 * OVERHEAD) as u32;
+        assert!(kbps >= carried * 95 / 100, "{kbps} < {carried}");
     }
 
     /// Con un servidor lejano y pérdidas (Kick a 110 ms), TCP sale a

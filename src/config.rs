@@ -2552,6 +2552,13 @@ impl Config {
     /// destinos y, con la calidad automática, lo que cabe en la subida
     /// guardada repartida entre todas las copias del directo.
     pub fn stream_plan(&self) -> crate::setup::recommend::StreamPlan {
+        let upload = if self.output.auto_quality { self.network.upload_kbps } else { None };
+        self.stream_plan_with(upload)
+    }
+
+    /// La calidad del directo con `upload` como subida (`None`: la elegida,
+    /// sin rebajar por la subida; sí por el máximo de cada plataforma).
+    pub fn stream_plan_with(&self, upload: Option<u32>) -> crate::setup::recommend::StreamPlan {
         let active = |d: &&Destination| d.enabled && d.is_configured();
         let main: Vec<Platform> = self
             .destinations
@@ -2561,7 +2568,6 @@ impl Config {
             .map(|d| d.platform)
             .collect();
         let copies = self.destinations.iter().filter(active).count();
-        let upload = if self.output.auto_quality { self.network.upload_kbps } else { None };
         crate::setup::recommend::auto_plan_for(
             (self.video.width, self.video.height, self.video.fps),
             self.canvas_bitrate(Canvas::Main),
