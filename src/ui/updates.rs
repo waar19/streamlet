@@ -111,10 +111,13 @@ fn available_notification(release: &Release, shared: &Arc<Shared>) -> Notificati
     ))
     .id::<Release>()
     .title(trf!("Hay una versión nueva: {} {}", "A new version is out: {} {}", crate::APP_NAME, version))
-    .action(move |_, _, _| {
+    .action(move |_, _, cx| {
         let (release, shared) = (release.clone(), shared.clone());
+        let notice = cx.entity().downgrade();
         Button::new("update-download").small().primary().label(tr("Actualizar", "Update")).on_click(move |_, window, cx| {
             start_download(&release, &shared);
+            // Ya está en marcha: el aviso sobra.
+            notice.update(cx, |n, cx| n.dismiss(window, cx)).ok();
             window.push_notification(
                 Notification::info(tr(
                     "Te avisamos cuando esté lista para instalar. Puedes seguir usando la app.",
@@ -134,8 +137,9 @@ fn ready_notification(release: &Release, path: PathBuf, shared: &Arc<Shared>) ->
         "The app closes, the new version installs and it reopens.",
     ))
     .title(trf!("La versión {} está lista", "Version {} is ready", release.version_text()))
-    .action(move |_, _, _| {
+    .action(move |_, _, cx| {
         let (path, shared) = (path.clone(), shared.clone());
+        let notice = cx.entity().downgrade();
         Button::new("update-install").small().primary().label(tr("Reiniciar y actualizar", "Restart and update")).on_click(move |_, window, cx| {
             if shared.live.load(Ordering::Relaxed) {
                 window.push_notification(
@@ -147,7 +151,10 @@ fn ready_notification(release: &Release, path: PathBuf, shared: &Arc<Shared>) ->
             }
             match update::install(&path) {
                 // Al cerrar se guarda todo (`on_app_quit`); el instalador espera a que termine.
-                Ok(()) => cx.quit(),
+                Ok(()) => {
+                    notice.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                    cx.quit();
+                }
                 Err(e) => window.push_notification(Notification::error(format!("{e:#}")).title(tr("No se pudo actualizar", "Couldn't update")), cx),
             }
         })
