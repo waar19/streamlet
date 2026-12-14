@@ -361,8 +361,18 @@ impl MainView {
             engine,
             selected: None,
             stats: Stats::default(),
+            // Fuera de macOS, listar micrófonos inicia GStreamer: la primera vez
+            // escanea todos sus plugins (minutos en Windows con el antivirus) y la
+            // ventana se quedaba transparente hasta entonces. La lista llega del
+            // sondeo en segundo plano que se lanza al final de `new`.
+            #[cfg(target_os = "macos")]
             mics: devices::list_microphones(),
+            #[cfg(target_os = "macos")]
             default_mic: devices::default_microphone(),
+            #[cfg(not(target_os = "macos"))]
+            mics: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
+            default_mic: None,
             drag: None,
             dirty: false,
             kick_channel_hint: false,
@@ -416,29 +426,37 @@ impl MainView {
         this.engine.set_preview_canvases(this.shown_canvases());
         this.apply_mouse_buttons(cx);
         this.sync_app_sliders(cx);
+        #[cfg(not(target_os = "macos"))]
+        this.probe_devices(cx);
         this
+    }
+
+    /// Consulta los dispositivos de audio en segundo plano: AVFoundation puede
+    /// tardar mientras se conecta uno (Bluetooth, USB) y GStreamer, la primera
+    /// vez, mientras escanea sus plugins; en el hilo de la interfaz congelarían
+    /// la ventana. Lo leído llega en el siguiente tick.
+    fn probe_devices(&self, cx: &mut Context<Self>) {
+        if self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
+        cx.background_spawn(async move {
+            ::platform::autoreleasepool(|| {
+                // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
+                engine.check_audio_devices();
+                *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
+            });
+            probing.store(false, std::sync::atomic::Ordering::Release);
+        })
+        .detach();
     }
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_displays(cx);
         let stats = self.engine.stats();
-        // Los dispositivos se consultan en segundo plano: AVFoundation puede
-        // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
-        // ventana. Lo leído llega en el siguiente tick.
         let probed = self.device_probe.lock().take();
         let (mics, default_mic) = probed.unwrap_or_else(|| (self.mics.clone(), self.default_mic.clone()));
-        if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
-            cx.background_spawn(async move {
-                ::platform::autoreleasepool(|| {
-                    // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
-                    engine.check_audio_devices();
-                    *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
-                });
-                probing.store(false, std::sync::atomic::Ordering::Release);
-            })
-            .detach();
-        }
+        self.probe_devices(cx);
         let running = self.running_countdowns();
         // En directo cambian cada segundo el reloj, los kbps y el estado de los
         // destinos: sólo se rehacen las vistas que los muestran (`live_signal`).
