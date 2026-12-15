@@ -52,12 +52,45 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.1", items: release_0_8_1 },
     Release { version: "0.8.0", items: release_0_8_0 },
     Release { version: "0.7.0", items: release_0_7_0 },
     Release { version: "0.6.0", items: release_0_6_0 },
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_1() -> Vec<Item> {
+    use Kind::Fixed;
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = Vec::new();
+    if !cfg!(target_os = "macos") {
+        items.push(item(
+            Fixed,
+            || AppIcon::Monitor.icon(),
+            ["La ventana se ve nada más abrir", "The window shows up right away"],
+            "Al abrir la app, la ventana podía quedarse transparente varios segundos mientras se preparaban los micrófonos. Ahora aparece al instante y abajo dice «Preparando audio, vídeo y codificadores…» hasta que todo está listo.",
+            "When opening the app, the window could stay transparent for several seconds while the microphones got ready. Now it shows up right away and the bottom bar says “Getting audio, video and encoders ready…” until everything is set.",
+        ));
+        items.push(item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["Twitch en calidad mejorada", "Twitch in enhanced quality"],
+            "Twitch rechazaba los datos de la tarjeta gráfica y el directo se quedaba en amarillo, en la calidad de respaldo. Ahora se envían bien y Enhanced Broadcasting puede activarse.",
+            "Twitch rejected the graphics card details and the stream stayed yellow, in fallback quality. Now they're sent correctly and Enhanced Broadcasting can turn on.",
+        ));
+    }
+    if cfg!(windows) {
+        items.push(item(
+            Fixed,
+            || super::twitch::lucide("refresh-cw"),
+            ["El aviso de actualización se cierra al pulsarlo", "The update notice closes when you click it"],
+            "Al pulsar «Actualizar» o «Reiniciar y actualizar», el aviso se quedaba en pantalla.",
+            "After clicking “Update” or “Restart and update”, the notice stayed on screen.",
+        ));
+    }
+    items
+}
 
 fn release_0_8_0() -> Vec<Item> {
     use Kind::{Fixed, Improved, New};
@@ -781,10 +814,19 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_0_tell_about_updates() {
-        assert_eq!(RELEASES[0].version, "0.8.0", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0", "y es la de la app");
+    fn news_for_0_8_1_tell_about_startup_and_twitch() {
+        assert_eq!(RELEASES[0].version, "0.8.1", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.1", "y es la de la app");
         let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        if !cfg!(target_os = "macos") {
+            assert!(titles.iter().any(|t| t.contains("nada más abrir")), "{titles:?}");
+            assert!(titles.iter().any(|t| t.contains("Twitch")), "{titles:?}");
+        }
+    }
+
+    #[test]
+    fn news_for_0_8_0_tell_about_updates() {
+        let titles: Vec<&str> = (release("0.8.0").items)().iter().map(|i| i.title[0]).collect();
         assert!(titles.iter().any(|t| t.contains("codificadores") || t.contains("driver")), "{titles:?}");
         if cfg!(windows) {
             assert!(titles.contains(&"Actualizaciones desde la app"), "{titles:?}");
