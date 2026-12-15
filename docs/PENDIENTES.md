@@ -306,11 +306,17 @@ visibles; atajo del micrófono y retraso del micrófono.
     180 s, añadiendo los cambios uno a uno): ninguna imagen perdida; por debajo
     de 1500 kbps, del 25 % al 15 % del tiempo; media de 2198 a 2280 kbps, una
     diferencia menor que la que hay entre dos emisiones iguales.
-- **Por mirar: un cuelgue raro en una prueba (15-12-2026)**.
-  `captures_of_other_scenes_idle_until_shown` se quedó esperando 8 minutos una
-  vez, en la tanda completa, con el compositor aún dibujando. Después pasó 40 de
-  40 veces sola y en 3 tandas completas. La prueba cambia de escena en directo;
-  no se sabe si se paró ahí o al cerrar el motor, ni si puede pasar en la app.
+  - Primer directo real con la 0.8.5 (15-12-2026, 19 min a 2800 kbps): objetivo
+    medio de 2691 kbps, 6 bajadas, mínimo 867, 36 s por debajo de 1500 y sin
+    descartes. Desde el minuto 8 no bajó de 2800.
+- **Cambio de escena con la ventana oculta (15-12-2026, después de la 0.8.5)**.
+  Sin emitir ni grabar y con el preview sin pintar 1,5 s, el compositor no
+  dibuja, y tampoco terminaba las transiciones: las capturas de la escena
+  anterior seguían abiertas hasta volver a ver la ventana. Ahora terminan. Se vio
+  porque `captures_of_other_scenes_idle_until_shown` esperaba sin límite y se
+  colgó una vez. En la app nada espera así: no se colgaba. Con 20 copias a la
+  vez compitiendo por la GPU, la prueba antigua se cuelga 18 de 80 veces y la
+  corregida, ninguna de 80.
 - **Atascos cortos (13-12-2026, segundo directo a Kick)**: con la ruta peor
   (RTT 190 ms, ~1,6 % de bytes reenviados) hubo atascos de pocos segundos cada
   pocos minutos (5600 → 1050 kbps, ~60 imágenes perdidas) y la subida

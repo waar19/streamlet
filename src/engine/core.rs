@@ -2759,7 +2759,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         inner.set_consuming(any_live || preview_enabled);
 
         if !any_live && !preview_enabled {
-            // Nada que renderizar: ventana oculta y sin emisión.
+            // Nada que renderizar: ventana oculta y sin emisión. Un cambio de
+            // escena termina igual, para cerrar las capturas de la anterior.
+            if inner.transition_progress().1 {
+                inner.sync_captures();
+            }
             if was_live.contains(&true) || was_preview.contains(&true) {
                 outputs = [None, None];
                 twitch_outputs = [None, None];
@@ -3838,11 +3842,34 @@ fn live_keeps_captures_of_other_scenes_open() {
     engine.set_scene(&cfg.scenes[1]);
     assert_eq!(open(), [CaptureKey::Window(1), CaptureKey::Window(2)]);
     engine.stop_stream();
-    while engine.in_transition() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(wait_until(20, || !engine.in_transition()), "la transición no termina");
     engine.inner.sync_captures();
     assert_eq!(open(), [CaptureKey::Window(2)]);
+    engine.shutdown();
+}
+
+/// Con la ventana oculta y sin emitir no se dibuja nada, pero un cambio de
+/// escena (un atajo, p. ej.) tiene que terminar: si no, las capturas de la
+/// escena anterior siguen abiertas hasta que la ventana vuelve a verse.
+#[cfg(test)]
+#[test]
+fn a_scene_change_ends_with_the_window_hidden() {
+    let mut cfg = Config::default();
+    cfg.audio.mic_enabled = false;
+    cfg.audio.system_enabled = false;
+    let window = |id| Source::new("Ventana", SourceKind::Window { window_id: id, title: String::new() }, (1920, 1080));
+    let mut other = Scene::new("Otra");
+    other.sources = vec![window(2)];
+    cfg.scenes[0].sources = vec![window(1)];
+    cfg.scenes.push(other);
+    let (engine, _preview) = Engine::new(&cfg);
+    // Nadie llama a `preview_seen`: al rato, la ventana cuenta como oculta.
+    assert!(wait_until(20, || !engine.inner.consuming.load(Ordering::Relaxed)), "el compositor no se paró");
+    engine.set_scene(&cfg.scenes[1]);
+    assert!(engine.in_transition(), "por defecto, fundido");
+    assert!(wait_until(20, || !engine.in_transition()), "la transición no termina");
+    let only_new = || engine.inner.captures.lock().keys().eq([&CaptureKey::Window(2)]);
+    assert!(wait_until(5, only_new), "la captura de la anterior sigue abierta");
     engine.shutdown();
 }
 
@@ -3861,21 +3888,21 @@ fn captures_of_other_scenes_idle_until_shown() {
     cfg.scenes.push(other);
     let (engine, _preview) = Engine::new(&cfg);
     let shown = |id| engine.inner.captures.lock().get(&CaptureKey::Window(id)).map(|e| e.shown.load(Ordering::Relaxed));
+    // Ventana siempre a la vista, aunque el equipo vaya lento.
+    let visible = || engine.inner.preview_seen_ns.store(u64::MAX, Ordering::Relaxed);
+    visible();
     *engine.inner.stream_started.lock() = Some(Instant::now());
     engine.set_scenes(&cfg.scenes);
     engine.set_scene(&cfg.scenes[0]);
-    assert_eq!((shown(1), shown(2)), (Some(true), Some(false)), "la de la otra escena, en espera");
+    assert!(wait_until(20, || (shown(1), shown(2)) == (Some(true), Some(false))), "la de la otra escena, en espera");
     engine.set_scene(&cfg.scenes[1]);
-    while engine.in_transition() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    engine.inner.sync_captures();
-    assert_eq!((shown(1), shown(2)), (Some(false), Some(true)), "al cambiar, se cruzan");
+    assert!(wait_until(20, || !engine.in_transition()), "la transición no termina");
+    assert!(wait_until(20, || (shown(1), shown(2)) == (Some(false), Some(true))), "al cambiar, se cruzan");
     // Sin nadie mirando (ventana oculta y sin emitir) tampoco se copian.
-    engine.inner.set_consuming(false);
-    assert_eq!(shown(2), Some(false));
-    engine.inner.set_consuming(true);
-    assert_eq!(shown(2), Some(true));
+    engine.inner.preview_seen_ns.store(0, Ordering::Relaxed);
+    assert!(wait_until(20, || shown(2) == Some(false)), "ventana oculta: en espera");
+    visible();
+    assert!(wait_until(20, || shown(2) == Some(true)), "ventana a la vista: se despierta");
     engine.shutdown();
 }
 
