@@ -266,11 +266,24 @@ visibles; atajo del micrófono y retraso del micrófono.
     pérdidas. Medido el mismo día: con cubic, 1,5–2 Mbps y caídas a 1400
     cada medio minuto; con BBR, 1080p60 a 5600 kbps estable (5,4–6,1 Mbps
     confirmados por Kick, ninguna caída en 8 min). Ajustes → Salida → Red lo
-    sugiere en Linux si está instalado y no activo (`bbr_hint`). En Windows el
-    algoritmo se elige por socket antes de conectar (`connect_stream` en
-    `crates/platform/src/linux/net.rs`): la emisión pide BBR2, salvo con
-    `MIDULIVE_TCP=cubic`. Al cortar, el registro dice cuánto se reenvió
-    («Red de la emisión»). Falta medirlo en un directo real a Twitch y Kick.
+    sugiere en Linux si está instalado y no activo (`bbr_hint`). Windows no
+    trae BBR y sigue con cubic. Al cortar, el registro dice cuánto se reenvió
+    («Red de la emisión»).
+  - **BBR2 en Windows, descartado (15-12-2026)**. Se puede elegir por socket
+    antes de conectar (`TCP_CONGESTION_ALGORITHM` = 6, sin documentar).
+    Directos de 2 min a Twitch en modo prueba, 720p30 a 2800 kbps, por
+    Starlink (RTT ~100 ms), alternando: cubic 2409 kbps de media y ninguna
+    imagen perdida; BBR2 1624 y pérdidas en 3 de 4, porque arranca muy
+    despacio. Esa mañana, en WSL: BBR 2757 y cubic 2088; cubic en Windows,
+    2231. La diferencia con Linux es el algoritmo, no el equipo ni el códec.
+    Se mide con `--selftest --twitch-test --kbps N` (no sale en directo),
+    `MIDULIVE_IP=4|6`, `MIDULIVE_TCP_TRACE=1` (Windows) y, en Linux,
+    `MIDULIVE_TCP=cubic`.
+  - **Por probar**: enviar desde Windows a través de WSL, que sí tiene BBR
+    (sólo para equipos con WSL). Y la medida del gobernador: `video_bytes_sent`
+    avanza por lotes completos y se mira cada ~267 ms a 30 fps, así que un
+    parón corto puede medir 0 y bajar a la mitad. Es una hipótesis: el
+    registro no guarda la cola ni lo medido en cada decisión.
 - **Atascos cortos (13-12-2026, segundo directo a Kick)**: con la ruta peor
   (RTT 190 ms, ~1,6 % de bytes reenviados) hubo atascos de pocos segundos cada
   pocos minutos (5600 → 1050 kbps, ~60 imágenes perdidas) y la subida

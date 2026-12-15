@@ -224,9 +224,13 @@ pub fn queued_bytes(_sock: &TcpStream) -> Option<u64> {
 /// de red (`scripts/bench-network.sh`: 150 ms y 1,5 % de pérdidas, 6 Mbps)
 /// sostuvo lo mismo que cubic, porque lo que limitaba era el gobernador de
 /// bitrate; no cuesta nada y no empeora. Devuelve el que queda en uso.
+/// `MIDULIVE_TCP=cubic` deja el del sistema, para comparar.
 #[cfg(target_os = "linux")]
 pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
     use std::os::fd::AsRawFd;
+    if std::env::var_os("MIDULIVE_TCP").is_some_and(|v| v == "cubic") {
+        return socket_congestion_control(sock);
+    }
     let name = b"bbr";
     // SAFETY: el descriptor es de un socket abierto que `sock` mantiene vivo
     // y el nombre es un búfer de la longitud indicada (sin nulo: lo admite).
@@ -236,8 +240,9 @@ pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
     socket_congestion_control(sock)
 }
 
-/// En Windows el algoritmo se elige antes de conectar ([`connect_stream`]):
-/// aquí sólo se mira cuál quedó.
+/// En Windows se queda el del sistema (CUBIC): aquí sólo se mira cuál es. No
+/// hay BBR, y BBR2 salió peor en directos de prueba a Twitch (15-12-2026, ver
+/// `docs/PENDIENTES.md`): arranca tan despacio que se pierden imágenes.
 #[cfg(windows)]
 pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
     socket_congestion_control(sock)
@@ -248,53 +253,6 @@ pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
 /// admite, BBR2).
 #[cfg(windows)]
 const ALGORITHMS: [&str; 7] = ["default", "newreno", "ctcp", "dctcp", "ledbat", "cubic", "bbr2"];
-#[cfg(windows)]
-const BBR2: u32 = 6;
-
-/// Conecta el socket de la emisión. En Windows pide BBR2 antes de conectar
-/// (después ya no deja, y no hace falta ser administrador): CUBIC toma cada
-/// pérdida por un atasco, y con una ruta larga que pierde paquetes (Starlink)
-/// la subida se desploma. Sólo en este socket, y nunca con el propio equipo:
-/// en Windows 11 BBR2 atasca las conexiones locales. `MIDULIVE_TCP=cubic` deja
-/// el del sistema, para comparar.
-#[cfg(windows)]
-pub fn connect_stream(addr: &std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<TcpStream> {
-    let sock = stream_socket(addr, std::env::var_os("MIDULIVE_TCP").is_none_or(|v| v != "cubic"))?;
-    sock.connect_timeout(&(*addr).into(), timeout)?;
-    Ok(sock.into())
-}
-
-#[cfg(target_os = "linux")]
-pub fn connect_stream(addr: &std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(addr, timeout)
-}
-
-/// El socket de la emisión, sin conectar. Si Windows no admite BBR2 se queda
-/// con el suyo.
-#[cfg(windows)]
-fn stream_socket(addr: &std::net::SocketAddr, bbr: bool) -> std::io::Result<socket2::Socket> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, TCP_CONGESTION_ALGORITHM, setsockopt};
-    let sock = socket2::Socket::new(socket2::Domain::for_address(*addr), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-    if bbr && !addr.ip().to_canonical().is_loopback() {
-        let value = BBR2;
-        // SAFETY: el socket está abierto mientras vive `sock` y el valor es un
-        // `u32` del tamaño indicado.
-        let result = unsafe {
-            setsockopt(
-                sock.as_raw_socket() as usize,
-                IPPROTO_TCP,
-                TCP_CONGESTION_ALGORITHM,
-                (&raw const value).cast(),
-                size_of::<u32>() as i32,
-            )
-        };
-        if result != 0 {
-            log::info!("Windows no admite BBR2 en la emisión: {}", std::io::Error::last_os_error());
-        }
-    }
-    Ok(sock)
-}
 
 /// El control de congestión del socket («cubic», «bbr2»…).
 #[cfg(windows)]
@@ -336,12 +294,13 @@ fn tcp_info(sock: &TcpStream) -> Option<windows_sys::Win32::Networking::WinSock:
 }
 
 /// Una línea por segundo para diagnosticar (`MIDULIVE_TCP_TRACE=1`). Los
-/// tiempos de freno son acumulados: ventana del servidor, red y la propia app.
+/// tiempos de freno son acumulados: la ventana del servidor, el control de
+/// congestión (no dice por qué frenó) y la propia app.
 #[cfg(windows)]
 pub fn stream_trace(sock: &TcpStream) -> Option<String> {
     let i = tcp_info(sock)?;
     Some(format!(
-        "out={} retrans={} rtt={} vuelo={} cwnd={} ventana={} to={} freno: servidor={} red={} app={}",
+        "out={} retrans={} rtt={} vuelo={} cwnd={} ventana={} to={} freno: servidor={} congestión={} app={}",
         i.BytesOut, i.BytesRetrans, i.RttUs / 1000, i.BytesInFlight, i.Cwnd, i.SndWnd, i.TimeoutEpisodes,
         i.SndLimTimeRwin, i.SndLimTimeCwnd, i.SndLimTimeSnd,
     ))
@@ -414,20 +373,11 @@ mod windows_tests {
     use std::io::{Read, Write};
 
     #[test]
-    fn the_stream_socket_asks_for_bbr2() {
-        for addr in ["192.0.2.1:443", "[2001:db8::1]:443"] {
-            let addr = addr.parse().unwrap();
-            assert_eq!(socket_congestion_control(&stream_socket(&addr, true).unwrap()).as_deref(), Some("bbr2"), "{addr}");
-            assert_ne!(socket_congestion_control(&stream_socket(&addr, false).unwrap()).as_deref(), Some("bbr2"), "{addr}");
-        }
-    }
-
-    /// Con el propio equipo, el del sistema; y la conexión funciona.
-    #[test]
-    fn local_streams_keep_the_system_algorithm() {
+    fn streams_keep_the_system_algorithm_and_report_their_health() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut sock = connect_stream(&listener.local_addr().unwrap(), std::time::Duration::from_secs(5)).unwrap();
-        assert_ne!(socket_congestion_control(&sock).as_deref(), Some("bbr2"));
+        let mut sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let before = socket_congestion_control(&sock).expect("todo socket TCP tiene uno");
+        assert_eq!(prefer_bbr(&sock), Some(before));
         let (mut peer, _) = listener.accept().unwrap();
         sock.write_all(b"hola").unwrap();
         let mut got = [0; 4];

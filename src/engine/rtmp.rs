@@ -459,11 +459,7 @@ impl RtmpClient {
             if left.is_zero() {
                 break;
             }
-            #[cfg(target_os = "macos")]
-            let connected = TcpStream::connect_timeout(&addr, per_addr.min(left));
-            #[cfg(not(target_os = "macos"))]
-            let connected = platform::net::connect_stream(&addr, per_addr.min(left));
-            match connected {
+            match TcpStream::connect_timeout(&addr, per_addr.min(left)) {
                 Ok(s) => {
                     sock = Some(s);
                     break;
