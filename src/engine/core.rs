@@ -2184,12 +2184,17 @@ struct Governor {
     /// El corte llegó tras un rato estable (un atasco puntual, no un enlace
     /// que no da más): con calma se vuelve de un salto cerca de donde iba.
     quick_return: bool,
+    /// Se bajó en el arranque sin perder nada: TCP aún cogía ritmo, no es un
+    /// fallo del enlace. En cuanto se vacía la cola se vuelve al objetivo.
+    slow_start: bool,
 }
 
 /// Al conectar, TCP aún no va a su ritmo: lo que sale no mide la subida.
 const WARMUP: Duration = Duration::from_secs(10);
 /// Calma antes de subir (se dobla con cada fallo repetido, hasta un minuto).
 const CLIMB_CALM: Duration = Duration::from_secs(10);
+/// Calma antes de volver al objetivo tras un arranque lento (ver `slow_start`).
+const SLOW_START_CALM: Duration = Duration::from_secs(2);
 const MAX_CLIMB_CALM: Duration = Duration::from_secs(60);
 /// Lo que se espera justo por debajo del nivel que falló antes de probarlo.
 const HOLD_BELOW_FAILURE: Duration = Duration::from_secs(60);
@@ -2215,6 +2220,7 @@ impl Governor {
             last_cut: None,
             started: None,
             quick_return: false,
+            slow_start: false,
         }
     }
 
@@ -2234,10 +2240,12 @@ impl Governor {
         let warming = now.saturating_duration_since(*self.started.get_or_insert(now)) < WARMUP;
         let mut next: Option<u32> = None;
         let mut calm = false;
+        let mut lost = false;
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
         for &sample in samples {
             let previous = self.previous.insert(sample.id, sample);
             let full = previous.map_or(sample.overflows > 0, |p| sample.overflows > p.overflows);
+            lost |= full;
             calm |= !full && sample.fill <= 0.05;
             let draining = previous.is_some_and(|p| sample.fill + 0.02 < p.fill);
             let sustained = sample.fill >= 0.16 && previous.is_some_and(|p| p.fill >= 0.10);
@@ -2282,7 +2290,13 @@ impl Governor {
         } else {
             let since = *self.calm_since.get_or_insert(now);
             let needed = (CLIMB_CALM * 2u32.pow(self.repeats.min(3))).min(MAX_CLIMB_CALM);
-            if current < self.target && now.saturating_duration_since(since) >= needed
+            if self.slow_start {
+                if now.saturating_duration_since(since) >= SLOW_START_CALM {
+                    self.slow_start = false;
+                    self.last_change = Some(now);
+                    return (current < self.target).then_some(self.target);
+                }
+            } else if current < self.target && now.saturating_duration_since(since) >= needed
                 && since_change >= Duration::from_secs(5) {
                 let ceiling = match self.failed_at {
                     Some(failed) if current < failed * 9 / 10 => failed * 9 / 10,
@@ -2306,7 +2320,10 @@ impl Governor {
         if next == current {
             return None;
         }
-        if next < current {
+        if next < current && warming && !lost && self.failed_at.is_none() {
+            self.slow_start = true;
+        } else if next < current {
+            self.slow_start = false;
             self.remember_cut(current, held >= STEADY_BEFORE_JAM, now);
         } else {
             if self.failed_at.is_some_and(|failed| next > failed * 9 / 10) {
@@ -3450,6 +3467,49 @@ mod governor_tests {
             }
         }
         assert!(current < 3000, "{current}");
+    }
+
+    /// Una conexión que tarda unos 4 s en coger ritmo (medida con BBR2 en
+    /// directos de prueba a Twitch). Eso bastaba para ir a 2800 → 2100 → 1575 → 1400 y tardar más de
+    /// un minuto en volver. El bache del arranque no dice nada de la subida:
+    /// vacía la cola y, en cuanto lo hace, se vuelve de un salto.
+    #[test]
+    fn a_slow_start_returns_to_the_target_as_soon_as_the_queue_drains() {
+        let start = Instant::now();
+        let at = |tick: u32| start + ADAPT_INTERVAL * tick;
+        let mut g = Governor::new(2800, 1);
+        let current = slow_start(&mut g, start);
+        assert_eq!(current, 1400);
+        let raise = (SLOW_START_TICKS..200).find_map(|tick| g.step(&[sample(0.0, 0, 0)], current, at(tick)).map(|n| (tick, n)));
+        assert_eq!(raise, Some((SLOW_START_TICKS + 8, 2800)), "2 s de calma");
+    }
+
+    /// Un atasco posterior al arranque es el primero: la subida espera los 10 s
+    /// de siempre, no el doble.
+    #[test]
+    fn a_slow_start_does_not_count_as_a_failure_of_the_link() {
+        let start = Instant::now();
+        let at = |tick: u32| start + ADAPT_INTERVAL * tick;
+        let mut g = Governor::new(2800, 1);
+        let mut current = slow_start(&mut g, start);
+        for tick in SLOW_START_TICKS..100 {
+            current = g.step(&[sample(0.0, 0, 0)], current, at(tick)).unwrap_or(current);
+        }
+        assert_eq!(current, 2800);
+        current = g.step(&[sample(0.9, 1, 0)], current, at(100)).expect("baja");
+        let raise = (101..400).find(|tick| g.step(&[sample(0.0, 1, 0)], current, at(*tick)).is_some());
+        assert_eq!(raise, Some(101 + 40));
+    }
+
+    const SLOW_START_TICKS: u32 = 20;
+
+    /// Cinco segundos de cola sin descartes al conectar; devuelve el bitrate.
+    fn slow_start(g: &mut Governor, start: Instant) -> u32 {
+        let mut current = 2800;
+        for tick in 0..SLOW_START_TICKS {
+            current = g.step(&[sample(0.3, 0, 0)], current, start + ADAPT_INTERVAL * tick).unwrap_or(current);
+        }
+        current
     }
 
     #[test]
