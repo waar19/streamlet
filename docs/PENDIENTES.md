@@ -280,10 +280,22 @@ visibles; atajo del micrófono y retraso del micrófono.
     `MIDULIVE_IP=4|6`, `MIDULIVE_TCP_TRACE=1` (Windows) y, en Linux,
     `MIDULIVE_TCP=cubic`.
   - **Por probar**: enviar desde Windows a través de WSL, que sí tiene BBR
-    (sólo para equipos con WSL). Y la medida del gobernador: `video_bytes_sent`
-    avanza por lotes completos y se mira cada ~267 ms a 30 fps, así que un
-    parón corto puede medir 0 y bajar a la mitad. Es una hipótesis: el
-    registro no guarda la cola ni lo medido en cada decisión.
+    (sólo para equipos con WSL).
+  - **La medida al bajar, corregida (15-12-2026)**: `video_bytes_sent` avanza
+    por lotes y se miraba cada ~267 ms, así que se bajaba a cerca de la mitad
+    de lo que daba la conexión (a 1256 cuando salían 2295). Ahora el
+    gobernador mide los últimos 2 s (`MEASURE`). Con 2800 fijos
+    (`--fixed-bitrate`) se perdieron imágenes en 3 de 4 pruebas de 150 s (243,
+    106 y 92): bajar sí hace falta. Alternando 4 y 4 en Twitch, ninguna imagen
+    perdida; los peores cortes pasan de ~50 % a ~82 % de lo que salía y el mínimo, de
+    700 a 1058 kbps. La media sube de 2066 a 2206, pero la conexión varió
+    tanto entre pruebas que esa diferencia no demuestra nada.
+  - El registro dice el motivo de cada bajada («cola 18 %, salían 1861 kbps»).
+    Con `MIDULIVE_TCP_TRACE=1` anota además la cola en cada muestra (`COLA
+    ocupación desbordes bytes`).
+  - **Por mirar**: la espera antes de subir se dobla con cada fallo (10, 20,
+    40 s). En la peor prueba con la medida nueva, de 76 s por debajo de 1500,
+    unos 60 fueron esperas con la cola ya vacía.
 - **Atascos cortos (13-12-2026, segundo directo a Kick)**: con la ruta peor
   (RTT 190 ms, ~1,6 % de bytes reenviados) hubo atascos de pocos segundos cada
   pocos minutos (5600 → 1050 kbps, ~60 imágenes perdidas) y la subida

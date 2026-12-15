@@ -11,6 +11,7 @@
 //! [--video-full] el vídeo de --video llena el lienzo (ver scripts/bench-network.sh).
 //! [--twitch-test] emite a tu Twitch en modo prueba (`bandwidthtest`: no sale en
 //!     directo) con la clave guardada, para medir la red. [--kbps N] el bitrate.
+//! [--fixed-bitrate] sin bitrate dinámico, para comparar.
 //! [--perf] banco de rendimiento: al final, percentiles de cada imagen, CPU,
 //!     memoria y CPU por hilo (Linux), sin los 5 primeros segundos.
 
@@ -237,6 +238,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Some(kbps) = value_of("--kbps").and_then(|v| v.parse().ok()) {
         config.output.video_bitrate_kbps = kbps;
+    }
+    if args.iter().any(|a| a == "--fixed-bitrate") {
+        config.output.dynamic_bitrate = false;
     }
     let snapshot = value_of("--snapshot");
     let preview_canvas =

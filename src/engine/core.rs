@@ -25,7 +25,7 @@ use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -2187,8 +2187,31 @@ struct Governor {
     /// Se bajó en el arranque sin perder nada: TCP aún cogía ritmo, no es un
     /// fallo del enlace. En cuanto se vacía la cola se vuelve al objetivo.
     slow_start: bool,
+    /// Vídeo enviado a cada destino en los últimos `MEASURE`.
+    history: HashMap<u64, VecDeque<(Instant, u64)>>,
+    /// Lo que se vio en la última muestra, para explicar una bajada.
+    seen: Seen,
 }
 
+/// La cola y lo que salía por la red (ver `MEASURE`).
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    fill: f32,
+    /// Vídeo que salió, en kbps. Sin muestra anterior no se sabe.
+    sent_kbps: Option<u32>,
+    lost: bool,
+}
+
+impl Seen {
+    fn why(&self) -> String {
+        let sent = self.sent_kbps.map_or("sin medida".to_string(), |kbps| format!("salían {kbps} kbps"));
+        format!("cola {:.0} %, {sent}{}", self.fill * 100.0, if self.lost { ", con descartes" } else { "" })
+    }
+}
+
+/// Rato en el que se mide lo que da la subida. El vídeo sale a golpes: entre
+/// dos muestras puede no salir nada, o la mitad de lo que da la conexión.
+const MEASURE: Duration = Duration::from_secs(2);
 /// Al conectar, TCP aún no va a su ritmo: lo que sale no mide la subida.
 const WARMUP: Duration = Duration::from_secs(10);
 /// Calma antes de subir (se dobla con cada fallo repetido, hasta un minuto).
@@ -2221,6 +2244,8 @@ impl Governor {
             started: None,
             quick_return: false,
             slow_start: false,
+            history: HashMap::new(),
+            seen: Seen::default(),
         }
     }
 
@@ -2242,6 +2267,7 @@ impl Governor {
         let mut calm = false;
         let mut lost = false;
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
+        self.history.retain(|id, _| samples.iter().any(|s| s.id == *id));
         for &sample in samples {
             let previous = self.previous.insert(sample.id, sample);
             let full = previous.map_or(sample.overflows > 0, |p| sample.overflows > p.overflows);
@@ -2249,12 +2275,24 @@ impl Governor {
             calm |= !full && sample.fill <= 0.05;
             let draining = previous.is_some_and(|p| sample.fill + 0.02 < p.fill);
             let sustained = sample.fill >= 0.16 && previous.is_some_and(|p| p.fill >= 0.10);
-            let throughput = previous.zip(interval).filter(|(_, dt)| !dt.is_zero()).map(|(p, dt)| {
-                let bytes = sample.video_bytes.saturating_sub(p.video_bytes);
-                (bytes as f64 * 8.0 * 0.90 / (1000.0 * dt.as_secs_f64())) as u32
-            });
+            let rate = |bytes: u64, dt: Duration| (bytes as f64 * 8.0 * 0.90 / (1000.0 * dt.as_secs_f64())) as u32;
+            // Lo último que salió: sirve para ver un parón, no para medir la subida.
+            let instant = previous.zip(interval).filter(|(_, dt)| !dt.is_zero())
+                .map(|(p, dt)| rate(sample.video_bytes.saturating_sub(p.video_bytes), dt));
+            let history = self.history.entry(sample.id).or_default();
+            history.retain(|(t, _)| now.saturating_duration_since(*t) <= MEASURE);
+            let throughput = history.front().filter(|(t, _)| *t < now)
+                .map(|(t, bytes)| rate(sample.video_bytes.saturating_sub(*bytes), now.saturating_duration_since(*t)))
+                .or(instant);
+            history.push_back((now, sample.video_bytes));
+            // `throughput` ya lleva el 10 % de margen: aquí, lo que salió de verdad.
+            let seen = Seen { fill: sample.fill, sent_kbps: throughput.map(|kbps| kbps * 10 / 9), lost: full };
+            // Con varios destinos manda el más sano.
+            if sample.id == samples[0].id || seen.fill < self.seen.fill {
+                self.seen = seen;
+            }
             let surge = previous.is_some_and(|p| sample.fill - p.fill > 0.10)
-                && throughput.is_some_and(|kbps| kbps < current / 3);
+                && instant.is_some_and(|kbps| kbps < current / 3);
             let urgent = full || surge || sample.fill >= 0.55;
             let proposal = 'proposal: {
                 if !full && (draining || !(sustained || urgent)) {
@@ -2370,16 +2408,23 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
     if !all.is_empty() {
         inner.link.lock().observe(&all, audio_kbps, now);
     }
+    if super::rtmp::tracing() {
+        for s in &all {
+            log::info!("COLA {:.3} {} {}", s.fill, s.overflows, s.video_bytes);
+        }
+    }
     for pipeline in session.pipelines.iter().flatten() {
         let Some(governor) = &pipeline.governor else { continue };
         let broadcaster = pipeline.hub.broadcaster.read();
         let Some(broadcaster) = broadcaster.as_ref() else { continue };
         let samples = broadcaster.queue_samples();
         let current = pipeline.encoder.bitrate_kbps();
-        if let Some(kbps) = governor.lock().step(&samples, current, now)
+        let mut governor = governor.lock();
+        if let Some(kbps) = governor.step(&samples, current, now)
             && pipeline.encoder.set_bitrate(kbps)
         {
-            log::info!("Bitrate dinámico: {current} → {kbps} kbps ({}×{})", pipeline.info.width, pipeline.info.height);
+            let why = if kbps < current { format!(": {}", governor.seen.why()) } else { String::new() };
+            log::info!("Bitrate dinámico: {current} → {kbps} kbps ({}×{}){why}", pipeline.info.width, pipeline.info.height);
         }
     }
 }
@@ -3365,6 +3410,43 @@ mod governor_tests {
         QueueSample { id: 1, fill, overflows, video_bytes }
     }
 
+    /// El registro dice por qué bajó: sin eso no se sabe si hacía falta.
+    #[test]
+    fn a_cut_tells_what_it_saw() {
+        let start = Instant::now() + WARMUP;
+        let mut g = Governor::new(6000, 1);
+        g.step(&[sample(0.0, 0, 0)], 6000, start - WARMUP);
+        g.step(&[sample(0.0, 0, 0)], 6000, start);
+        g.step(&[sample(0.3, 0, 100_000)], 6000, start + ADAPT_INTERVAL);
+        assert_eq!(g.step(&[sample(0.4, 0, 225_000)], 6000, start + ADAPT_INTERVAL * 2), Some(3240));
+        assert_eq!(g.seen.why(), "cola 40 %, salían 3600 kbps");
+        g.step(&[sample(0.8, 2, 225_000)], 3240, start + ADAPT_INTERVAL * 4);
+        assert_eq!(g.seen.why(), "cola 80 %, salían 1800 kbps, con descartes");
+    }
+
+    /// Muestras de dos emisiones de prueba a Twitch, justo antes de bajar (una
+    /// cada 267 ms). El vídeo sale a golpes: en la última sólo salieron unos
+    /// 1300 kbps, pero en dos segundos la conexión daba 2000 y 2300. Se
+    /// bajaba a 1152 y 1256, y luego se tardaba en volver.
+    #[test]
+    fn a_cut_goes_to_what_the_link_really_gives() {
+        let jams: [(&[(f32, u64)], std::ops::RangeInclusive<u32>); 2] = [
+            (&[(0.066, 19838041), (0.059, 19941471), (0.100, 19994918), (0.094, 20103983), (0.106, 20172092), (0.100, 20277722),
+               (0.116, 20345865), (0.131, 20412621), (0.147, 20478816), (0.141, 20592830), (0.156, 20669606), (0.188, 20716245)], 1950..=2300),
+            (&[(0.009, 9056768), (0.038, 9108474), (0.050, 9181135), (0.094, 9219497), (0.106, 9291211), (0.147, 9327471),
+               (0.138, 9400863), (0.053, 9488868), (0.034, 9551529), (0.084, 9591305), (0.122, 9708568), (0.172, 9751105)], 1650..=2000),
+        ];
+        for (samples, expected) in jams {
+            let start = Instant::now();
+            let mut g = Governor::new(2800, 1);
+            assert_eq!(g.step(&[sample(0.0, 0, samples[0].1)], 2800, start), None);
+            let cut = samples.iter().enumerate().find_map(|(i, (fill, bytes))| {
+                g.step(&[sample(*fill, 0, *bytes)], 2800, start + WARMUP + Duration::from_micros(266_700) * i as u32)
+            });
+            assert!(cut.is_some_and(|kbps| expected.contains(&kbps)), "{cut:?}, se esperaba {expected:?}: {}", g.seen.why());
+        }
+    }
+
     #[test]
     fn lowers_on_sustained_backlog_and_recovers_slowly() {
         let start = Instant::now() + WARMUP;
@@ -3376,11 +3458,11 @@ mod governor_tests {
         };
         assert_eq!(step(0, 0.0, 0, 0, 6000), None);
         assert_eq!(step(1, 0.3, 0, 100_000, 6000), None, "tolera una ráfaga");
-        assert_eq!(step(2, 0.4, 0, 225_000, 6000), Some(3600), "90 % de los 4000 kbps enviados");
-        assert_eq!(step(3, 0.6, 1, 225_000, 3600), None, "no baja dos veces seguidas");
-        assert_eq!(step(4, 0.8, 2, 225_000, 3600), Some(1800));
-        assert_eq!(step(8, 0.4, 2, 500_000, 1800), None, "ya está vaciándose");
-        let mut current = 1800;
+        assert_eq!(step(2, 0.4, 0, 225_000, 6000), Some(3240), "90 % de los 3600 kbps enviados en medio segundo");
+        assert_eq!(step(3, 0.6, 1, 225_000, 3240), None, "no baja dos veces seguidas");
+        assert_eq!(step(4, 0.8, 2, 225_000, 3240), Some(1620), "90 % de los 1800 kbps enviados en un segundo");
+        assert_eq!(step(8, 0.4, 2, 500_000, 1620), None, "ya está vaciándose");
+        let mut current = 1620;
         let mut raises = Vec::new();
         for tick in 9..600 {
             if let Some(next) = step(tick, 0.0, 2, 500_000, current) {
@@ -3390,9 +3472,9 @@ mod governor_tests {
         }
         // Cada subida recorre la mitad de lo que falta hasta el 90 % de lo que
         // falló (5400), nunca menos del 10 % del objetivo: búsqueda binaria.
-        assert_eq!(raises[0], (49, 3600));
-        assert_eq!(raises[1], (69, 4500));
-        assert_eq!(raises[2], (89, 5100));
+        assert_eq!(raises[0], (49, 3510));
+        assert_eq!(raises[1], (69, 4455));
+        assert_eq!(raises[2], (89, 5055));
         assert_eq!(raises[3], (109, 5400));
         // Se queda ahí un minuto y sigue.
         assert_eq!(raises[4], (349, 6000));

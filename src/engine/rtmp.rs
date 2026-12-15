@@ -420,6 +420,13 @@ pub struct RtmpClient {
     pub bytes_sent: u64,
 }
 
+/// Con `MIDULIVE_TCP_TRACE` se anota la red cada segundo y la cola de envío en
+/// cada muestra del bitrate dinámico.
+pub(super) fn tracing() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("MIDULIVE_TCP_TRACE").is_some())
+}
+
 /// Al soltar la conexión, cómo fue la red: sirve para saber si los atascos
 /// vienen de paquetes perdidos por el camino.
 #[cfg(not(target_os = "macos"))]
@@ -702,8 +709,7 @@ impl RtmpClient {
     pub fn poll_incoming(&mut self) -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         {
-            static TRACE: OnceLock<bool> = OnceLock::new();
-            if *TRACE.get_or_init(|| std::env::var_os("MIDULIVE_TCP_TRACE").is_some())
+            if tracing()
                 && let Some(line) = platform::net::stream_trace(self.io.socket())
             {
                 log::info!("TCP {line}");
