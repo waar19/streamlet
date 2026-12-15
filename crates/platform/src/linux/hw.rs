@@ -1069,10 +1069,8 @@ mod windows_tests {
     #[test]
     fn driver_versions_read_like_device_manager() {
         assert_eq!(windows_gpus::version_text(0x0020_0000_000F_17E6), "32.0.15.6118");
-        // Y las GPUs de verdad la traen (Twitch la pide).
-        let gpus = windows_gpus::list();
-        assert!(!gpus.is_empty());
-        for gpu in gpus {
+        // Y las GPUs de verdad la traen (Twitch la pide). En GitHub no hay ninguna.
+        for gpu in windows_gpus::list() {
             println!("{}: {}", gpu.name, gpu.driver_version);
             assert_eq!(gpu.driver_version.split('.').count(), 4, "{}: {:?}", gpu.name, gpu.driver_version);
         }
