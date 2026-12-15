@@ -83,6 +83,7 @@ En el equipo de Windows del proyecto, estas pruebas de `midulive` fallan o van y
 - `a_window_source_can_pick_another_window`
 - `a_page_that_moves_to_another_site_keeps_drawing` (a veces)
 - `an_animated_page_reaches_the_source_fps` (a veces)
+- `two_pages_draw_at_the_same_time` (a veces)
 
 Haz el commit `Streamlet X.Y.Z` antes de compilar los paquetes, para que salgan de él.
 

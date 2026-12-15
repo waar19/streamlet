@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.6", items: release_0_8_6 },
     Release { version: "0.8.5", items: release_0_8_5 },
     Release { version: "0.8.4", items: release_0_8_4 },
     Release { version: "0.8.3", items: release_0_8_3 },
@@ -63,6 +64,18 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_6() -> Vec<Item> {
+    use Kind::Fixed;
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    vec![item(
+        Fixed,
+        || AppIcon::Monitor.icon(),
+        ["Cambios de escena con la ventana oculta", "Scene changes with the window hidden"],
+        "Si cambiabas de escena con la ventana oculta y sin emitir ni grabar, las capturas de la escena anterior seguían abiertas hasta volver a ver Streamlet. Ahora se cierran al terminar el cambio.",
+        "If you changed scenes with the window hidden and without streaming or recording, the captures of the previous scene stayed open until you saw Streamlet again. Now they close when the change ends.",
+    )]
+}
 
 fn release_0_8_5() -> Vec<Item> {
     use Kind::Fixed;
@@ -883,10 +896,16 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_5_tell_about_the_dynamic_bitrate() {
-        assert_eq!(RELEASES[0].version, "0.8.5", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.5", "y es la de la app");
+    fn news_for_0_8_6_tell_about_hidden_scene_changes() {
+        assert_eq!(RELEASES[0].version, "0.8.6", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.6", "y es la de la app");
         let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        assert!(titles.iter().any(|t| t.contains("escena")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_for_0_8_5_tell_about_the_dynamic_bitrate() {
+        let titles: Vec<&str> = (release("0.8.5").items)().iter().map(|i| i.title[0]).collect();
         assert!(titles.iter().any(|t| t.contains("calidad")), "{titles:?}");
     }
 

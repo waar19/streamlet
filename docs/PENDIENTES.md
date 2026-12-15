@@ -309,7 +309,7 @@ visibles; atajo del micrófono y retraso del micrófono.
   - Primer directo real con la 0.8.5 (15-12-2026, 19 min a 2800 kbps): objetivo
     medio de 2691 kbps, 6 bajadas, mínimo 867, 36 s por debajo de 1500 y sin
     descartes. Desde el minuto 8 no bajó de 2800.
-- **Cambio de escena con la ventana oculta (15-12-2026, después de la 0.8.5)**.
+- **Cambio de escena con la ventana oculta (15-12-2026, en la 0.8.6)**.
   Sin emitir ni grabar y con el preview sin pintar 1,5 s, el compositor no
   dibuja, y tampoco terminaba las transiciones: las capturas de la escena
   anterior seguían abiertas hasta volver a ver la ventana. Ahora terminan. Se vio
