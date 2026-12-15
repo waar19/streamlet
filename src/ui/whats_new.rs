@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.5", items: release_0_8_5 },
     Release { version: "0.8.4", items: release_0_8_4 },
     Release { version: "0.8.3", items: release_0_8_3 },
     Release { version: "0.8.2", items: release_0_8_2 },
@@ -62,6 +63,27 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_5() -> Vec<Item> {
+    use Kind::Fixed;
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    vec![
+        item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["Menos tiempo con la calidad por los suelos", "Less time at very low quality"],
+            "Con el bitrate dinámico, cuando la conexión se atasca la calidad baja a lo que de verdad da la subida, no a la mitad, y empieza a volver a los 10 segundos aunque se haya atascado varias veces.",
+            "With dynamic bitrate, when the connection jams quality drops to what the upload really gives, not to half of it, and it starts coming back after 10 seconds even after several jams.",
+        ),
+        item(
+            Fixed,
+            || AppIcon::Monitor.icon(),
+            ["Una parada del PC no baja la calidad", "A PC freeze no longer lowers quality"],
+            "Si el ordenador se queda parado un momento, las imágenes atrasadas salen de golpe y parecía un fallo de la conexión. Ahora sólo se baja la calidad si se pierden imágenes o si el atasco sigue.",
+            "If the computer freezes for a moment, the late frames go out all at once, which looked like a connection problem. Now quality only drops if frames are lost or the jam continues.",
+        ),
+    ]
+}
 
 fn release_0_8_4() -> Vec<Item> {
     use Kind::Fixed;
@@ -861,10 +883,16 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_4_tell_about_the_slow_start() {
-        assert_eq!(RELEASES[0].version, "0.8.4", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.4", "y es la de la app");
+    fn news_for_0_8_5_tell_about_the_dynamic_bitrate() {
+        assert_eq!(RELEASES[0].version, "0.8.5", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.5", "y es la de la app");
         let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        assert!(titles.iter().any(|t| t.contains("calidad")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_for_0_8_4_tell_about_the_slow_start() {
+        let titles: Vec<&str> = (release("0.8.4").items)().iter().map(|i| i.title[0]).collect();
         assert!(titles.iter().any(|t| t.contains("arranque lento")), "{titles:?}");
     }
 
