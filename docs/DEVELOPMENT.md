@@ -115,6 +115,8 @@ A build without them still signs in: Settings → Stream asks for the Twitch Cli
 
 ## Releases
 
+**Streamlet (Windows and Linux):** follow [PUBLICAR.md](PUBLICAR.md) (in Spanish), which covers the builds, the file names and the tag the updater looks for. The rest of this section is about Midulive on macOS and doesn't apply to Streamlet.
+
 ```sh
 ./scripts/release.sh 0.2.0       # build, sign, notarize and publish v0.2.0
 ./scripts/release.sh --dry-run   # only build and zip the current version in dist/
