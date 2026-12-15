@@ -2189,6 +2189,8 @@ struct Governor {
     slow_start: bool,
     /// Vídeo enviado a cada destino en los últimos `MEASURE`.
     history: HashMap<u64, VecDeque<(Instant, u64)>>,
+    /// Última vez que la app estuvo parada (ver `FREEZE`).
+    frozen: Option<Instant>,
     /// Lo que se vio en la última muestra, para explicar una bajada.
     seen: Seen,
 }
@@ -2212,13 +2214,16 @@ impl Seen {
 /// Rato en el que se mide lo que da la subida. El vídeo sale a golpes: entre
 /// dos muestras puede no salir nada, o la mitad de lo que da la conexión.
 const MEASURE: Duration = Duration::from_secs(2);
+/// Las muestras llegan cada ~270 ms. Si tardan más que esto, el PC ha estado
+/// parado: al volver salen de golpe las imágenes atrasadas y llenan la cola, y
+/// lo que no salió mientras tanto no dice nada de la subida.
+const FREEZE: Duration = Duration::from_millis(600);
 /// Al conectar, TCP aún no va a su ritmo: lo que sale no mide la subida.
 const WARMUP: Duration = Duration::from_secs(10);
-/// Calma antes de subir (se dobla con cada fallo repetido, hasta un minuto).
+/// Calma antes de subir.
 const CLIMB_CALM: Duration = Duration::from_secs(10);
 /// Calma antes de volver al objetivo tras un arranque lento (ver `slow_start`).
 const SLOW_START_CALM: Duration = Duration::from_secs(2);
-const MAX_CLIMB_CALM: Duration = Duration::from_secs(60);
 /// Lo que se espera justo por debajo del nivel que falló antes de probarlo.
 const HOLD_BELOW_FAILURE: Duration = Duration::from_secs(60);
 /// Sin cortes durante este tiempo, el enlace se da por sano otra vez.
@@ -2245,6 +2250,7 @@ impl Governor {
             quick_return: false,
             slow_start: false,
             history: HashMap::new(),
+            frozen: None,
             seen: Seen::default(),
         }
     }
@@ -2268,6 +2274,12 @@ impl Governor {
         let mut lost = false;
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
         self.history.retain(|id, _| samples.iter().any(|s| s.id == *id));
+        if interval.is_some_and(|dt| dt > FREEZE) {
+            self.frozen = Some(now);
+            self.history.clear();
+        }
+        // Hasta poder medir otra vez, sólo se baja si se pierden imágenes.
+        let unmeasured = self.frozen.is_some_and(|t| now.saturating_duration_since(t) < MEASURE);
         for &sample in samples {
             let previous = self.previous.insert(sample.id, sample);
             let full = previous.map_or(sample.overflows > 0, |p| sample.overflows > p.overflows);
@@ -2295,7 +2307,7 @@ impl Governor {
                 && instant.is_some_and(|kbps| kbps < current / 3);
             let urgent = full || surge || sample.fill >= 0.55;
             let proposal = 'proposal: {
-                if !full && (draining || !(sustained || urgent)) {
+                if !full && (unmeasured || draining || !(sustained || urgent)) {
                     break 'proposal current;
                 }
                 let cooldown = if urgent { Duration::from_millis(500) } else { Duration::from_secs(1) };
@@ -2327,14 +2339,13 @@ impl Governor {
             self.calm_since = None;
         } else {
             let since = *self.calm_since.get_or_insert(now);
-            let needed = (CLIMB_CALM * 2u32.pow(self.repeats.min(3))).min(MAX_CLIMB_CALM);
             if self.slow_start {
                 if now.saturating_duration_since(since) >= SLOW_START_CALM {
                     self.slow_start = false;
                     self.last_change = Some(now);
                     return (current < self.target).then_some(self.target);
                 }
-            } else if current < self.target && now.saturating_duration_since(since) >= needed
+            } else if current < self.target && now.saturating_duration_since(since) >= CLIMB_CALM
                 && since_change >= Duration::from_secs(5) {
                 let ceiling = match self.failed_at {
                     Some(failed) if current < failed * 9 / 10 => failed * 9 / 10,
@@ -3415,7 +3426,7 @@ mod governor_tests {
     fn a_cut_tells_what_it_saw() {
         let start = Instant::now() + WARMUP;
         let mut g = Governor::new(6000, 1);
-        g.step(&[sample(0.0, 0, 0)], 6000, start - WARMUP);
+        g.started = Some(start - WARMUP);
         g.step(&[sample(0.0, 0, 0)], 6000, start);
         g.step(&[sample(0.3, 0, 100_000)], 6000, start + ADAPT_INTERVAL);
         assert_eq!(g.step(&[sample(0.4, 0, 225_000)], 6000, start + ADAPT_INTERVAL * 2), Some(3240));
@@ -3439,7 +3450,7 @@ mod governor_tests {
         for (samples, expected) in jams {
             let start = Instant::now();
             let mut g = Governor::new(2800, 1);
-            assert_eq!(g.step(&[sample(0.0, 0, samples[0].1)], 2800, start), None);
+            g.started = Some(start);
             let cut = samples.iter().enumerate().find_map(|(i, (fill, bytes))| {
                 g.step(&[sample(*fill, 0, *bytes)], 2800, start + WARMUP + Duration::from_micros(266_700) * i as u32)
             });
@@ -3447,12 +3458,60 @@ mod governor_tests {
         }
     }
 
+    /// Veinte segundos a 2800 kbps sin cola; devuelve el instante y los bytes.
+    fn steady(g: &mut Governor, start: Instant) -> (Instant, u64) {
+        for tick in 0..80u32 {
+            assert_eq!(g.step(&[sample(0.0, 0, u64::from(tick) * 87_500)], 2800, start + ADAPT_INTERVAL * tick), None);
+        }
+        (start + ADAPT_INTERVAL * 79, 79 * 87_500)
+    }
+
+    /// El PC se quedó parado a ratos en una emisión de prueba: entre paradas
+    /// se codificaban de golpe las imágenes atrasadas y la cola se llenaba.
+    /// Se tomó por la conexión y se bajó a 300 kbps. Horas y cola reales.
+    #[test]
+    fn a_frozen_pc_is_not_a_link_failure() {
+        let mut g = Governor::new(2800, 1);
+        let (mut now, mut bytes) = steady(&mut g, Instant::now());
+        for (gap_ms, fill, sent) in [(1822, 0.0, 24_000), (1569, 0.30, 30_500), (632, 0.63, 25_000), (2139, 0.73, 26_000),
+                                     (1754, 0.35, 404_000), (1033, 0.72, 20_000), (250, 0.92, 19_500), (250, 0.0, 409_000)] {
+            now += Duration::from_millis(gap_ms);
+            bytes += sent;
+            assert_eq!(g.step(&[sample(fill, 0, bytes)], 2800, now), None, "cola {fill} tras {gap_ms} ms");
+        }
+        for _ in 0..40 {
+            now += ADAPT_INTERVAL;
+            bytes += 87_500;
+            assert_eq!(g.step(&[sample(0.0, 0, bytes)], 2800, now), None);
+        }
+    }
+
+    /// Tras una parada, una conexión que de verdad no da más sigue bajando la
+    /// calidad: enseguida si se pierden imágenes y, si no, al poder medirla.
+    #[test]
+    fn a_bad_link_after_a_freeze_still_lowers_the_bitrate() {
+        let mut g = Governor::new(2800, 1);
+        let (at, bytes) = steady(&mut g, Instant::now());
+        let at = at + Duration::from_millis(1500);
+        assert_eq!(g.step(&[sample(0.9, 0, bytes)], 2800, at), None);
+        assert!(g.step(&[sample(1.0, 1, bytes)], 2800, at + ADAPT_INTERVAL).is_some_and(|kbps| kbps <= 2100), "con descartes");
+
+        let mut g = Governor::new(2800, 1);
+        let (at, bytes) = steady(&mut g, Instant::now());
+        let at = at + Duration::from_millis(1500);
+        // Salen 1600 kbps y la cola no se vacía.
+        let cut = (0..20u32).find_map(|tick| {
+            g.step(&[sample(0.3 + tick as f32 * 0.01, 0, bytes + u64::from(tick) * 50_000)], 2800, at + ADAPT_INTERVAL * tick).map(|kbps| (tick, kbps))
+        });
+        assert_eq!(cut, Some((8, 1440)), "a los 2 s, al 90 % de lo que sale");
+    }
+
     #[test]
     fn lowers_on_sustained_backlog_and_recovers_slowly() {
         let start = Instant::now() + WARMUP;
         let mut g = Governor::new(6000, 1);
         // Pasado el arranque (ver `the_first_seconds_do_not_take_tcp_warmup_for_the_upload`).
-        assert_eq!(g.step(&[sample(0.0, 0, 0)], 6000, start - WARMUP), None);
+        g.started = Some(start - WARMUP);
         let mut step = |tick, fill, overflows, bytes, current| {
             g.step(&[sample(fill, overflows, bytes)], current, start + ADAPT_INTERVAL * tick)
         };
@@ -3594,8 +3653,11 @@ mod governor_tests {
         current
     }
 
+    /// Doblar la espera con cada fallo (10, 20, 40 s) dejaba un directo 42 s a
+    /// 533 kbps con la cola vacía. Los pasos cortos y el minuto por debajo de
+    /// lo que falló ya evitan ir a tirones.
     #[test]
-    fn a_link_that_fails_again_waits_longer_before_climbing() {
+    fn a_link_that_fails_again_does_not_wait_longer_before_climbing() {
         let start = Instant::now();
         let mut g = Governor::new(6000, 1);
         let at = |tick: u32| start + ADAPT_INTERVAL * tick;
@@ -3615,11 +3677,11 @@ mod governor_tests {
         assert_eq!(tick, 2 + 40);
         assert!(next > first);
         current = next;
-        // Vuelve a fallar tras subir: la siguiente subida espera el doble.
+        // Vuelve a fallar tras subir: la siguiente subida espera lo mismo.
         cut(&mut g, tick + 4, &mut current, &mut overflows);
         let from = tick + 5;
         let raise = (from..from + 400).find(|t| g.step(&[sample(0.0, overflows, 0)], current, at(*t)).is_some());
-        assert_eq!(raise, Some(from + 80));
+        assert_eq!(raise, Some(from + 40));
     }
 
     #[test]

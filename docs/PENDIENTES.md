@@ -293,9 +293,19 @@ visibles; atajo del micrófono y retraso del micrófono.
   - El registro dice el motivo de cada bajada («cola 18 %, salían 1861 kbps»).
     Con `MIDULIVE_TCP_TRACE=1` anota además la cola en cada muestra (`COLA
     ocupación desbordes bytes`).
-  - **Por mirar**: la espera antes de subir se dobla con cada fallo (10, 20,
-    40 s). En la peor prueba con la medida nueva, de 76 s por debajo de 1500,
-    unos 60 fueron esperas con la cola ya vacía.
+  - **La espera antes de subir ya no se dobla (15-12-2026)**: eran 10, 20 y
+    40 s, casi siempre con la cola vacía; ahora siempre 10. En la simulación,
+    el tiempo por debajo de 1500 baja del 39 % al 18 %, con alguna bajada más.
+  - **Paradas del PC**: si las muestras tardan más de 600 ms (`FREEZE`), la app
+    ha estado parada y las imágenes atrasadas llenan la cola. Se tomaba por la
+    conexión y se bajaba a 300 (también en la 0.8.4). Ahora, 2 s sin bajar
+    salvo que se pierdan imágenes. Comprobado con los datos de la parada real;
+    suspender el proceso a propósito no llenó la cola, así que falta verlo en
+    otra parada de verdad.
+  - Resultado, alternando con la 0.8.4 en Twitch (11 y 11 emisiones de 150 a
+    180 s, añadiendo los cambios uno a uno): ninguna imagen perdida; por debajo
+    de 1500 kbps, del 25 % al 15 % del tiempo; media de 2198 a 2280 kbps, una
+    diferencia menor que la que hay entre dos emisiones iguales.
 - **Atascos cortos (13-12-2026, segundo directo a Kick)**: con la ruta peor
   (RTT 190 ms, ~1,6 % de bytes reenviados) hubo atascos de pocos segundos cada
   pocos minutos (5600 → 1050 kbps, ~60 imágenes perdidas) y la subida
