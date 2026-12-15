@@ -179,6 +179,7 @@ mod tests {
             device_id: 0,
             dedicated_memory: 0,
             shared_memory: 0,
+            driver_version: String::new(),
             pci: String::new(),
             driver: String::new(),
             render_node: Default::default(),

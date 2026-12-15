@@ -109,8 +109,9 @@ fn gpus(_cpu: &str) -> serde_json::Value {
     let gpus: Vec<_> = report
         .gpus
         .iter()
-        // Twitch rechaza la petición entera si una GPU llega con id 0.
-        .filter(|gpu| gpu.device_id != 0)
+        // Twitch rechaza la petición entera si una GPU llega con id 0 o sin
+        // versión del driver («GPU driver version was not provided»).
+        .filter(|gpu| gpu.device_id != 0 && !gpu.driver_version.is_empty())
         .map(|gpu| {
             json!({
                 "model": gpu.name,
@@ -118,7 +119,7 @@ fn gpus(_cpu: &str) -> serde_json::Value {
                 "device_id": gpu.device_id,
                 "dedicated_video_memory": gpu.dedicated_memory,
                 "shared_system_memory": gpu.shared_memory,
-                "driver_version": null,
+                "driver_version": gpu.driver_version,
             })
         })
         .collect();
@@ -571,6 +572,7 @@ mod tests {
         for gpu in body["capabilities"]["gpu"].as_array().unwrap() {
             assert_ne!(gpu["vendor_id"], 0x106b, "en Linux y Windows no hay GPU de Apple");
             assert_ne!(gpu["device_id"], 0, "Twitch rechaza el id 0: {gpu}");
+            assert!(gpu["driver_version"].as_str().is_some_and(|v| !v.is_empty()), "Twitch pide la versión del driver: {gpu}");
         }
         // En Windows DXGI siempre da el id del modelo.
         #[cfg(windows)]

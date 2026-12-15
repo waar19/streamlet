@@ -120,6 +120,9 @@ pub struct Gpu {
     /// bytes (0 si no se sabe).
     pub dedicated_memory: u64,
     pub shared_memory: u64,
+    /// Versión del driver («32.0.15.6094», «580.95.05»…); vacía si no se sabe.
+    /// Twitch la pide para Enhanced Broadcasting.
+    pub driver_version: String,
     /// Dirección PCI («0000:01:00.0»).
     pub pci: String,
     /// Driver del kernel («nvidia», «amdgpu», «i915», «xe», «nouveau»…).
@@ -323,7 +326,16 @@ mod windows_gpus {
     // Posiciones en las tablas de métodos (IUnknown: 0-2; IDXGIObject: 3-6).
     const RELEASE: usize = 2;
     const ENUM_ADAPTERS1: usize = 12; // IDXGIFactory1
+    const CHECK_INTERFACE_SUPPORT: usize = 9; // IDXGIAdapter
     const GET_DESC1: usize = 10; // IDXGIAdapter1
+    /// Preguntar por IDXGIDevice devuelve la versión del driver de modo usuario.
+    const IID_IDXGI_DEVICE: GUID = GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
+
+    /// La versión del driver como la muestra Windows: «32.0.15.6094».
+    pub fn version_text(umd: i64) -> String {
+        let v = umd as u64;
+        format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+    }
 
     #[link(name = "dxgi")]
     unsafe extern "system" {
@@ -363,13 +375,18 @@ mod windows_gpus {
             if found < 0 || adapter.is_null() {
                 break;
             }
-            // SAFETY: estructura de datos simples; `IDXGIAdapter1::GetDesc1` la rellena. El adaptador se libera.
-            let desc = unsafe {
+            // SAFETY: estructura de datos simples; `IDXGIAdapter1::GetDesc1` la rellena y
+            // `IDXGIAdapter::CheckInterfaceSupport` escribe un entero. El adaptador se libera.
+            let (desc, umd) = unsafe {
                 let mut desc: AdapterDesc1 = std::mem::zeroed();
                 let get_desc: unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32 = std::mem::transmute(method(adapter, GET_DESC1));
                 let ok = get_desc(adapter, &mut desc) >= 0;
+                let mut umd: i64 = 0;
+                let check: unsafe extern "system" fn(*mut c_void, *const GUID, *mut i64) -> i32 =
+                    std::mem::transmute(method(adapter, CHECK_INTERFACE_SUPPORT));
+                let umd = (check(adapter, &IID_IDXGI_DEVICE, &mut umd) >= 0 && umd != 0).then_some(umd);
                 release(adapter);
-                ok.then_some(desc)
+                (ok.then_some(desc), umd)
             };
             let Some(desc) = desc else { continue };
             if desc.flags & ADAPTER_FLAG_SOFTWARE != 0 || desc.vendor_id == 0x1414 {
@@ -381,6 +398,7 @@ mod windows_gpus {
                 device_id: desc.device_id as u16,
                 dedicated_memory: desc.dedicated_video_memory as u64,
                 shared_memory: desc.shared_system_memory as u64,
+                driver_version: umd.map(version_text).unwrap_or_default(),
                 pci: luid_key(desc.luid_high as u32, desc.luid_low),
                 driver: "WDDM".into(),
                 render_node: PathBuf::new(),
@@ -418,7 +436,13 @@ pub fn probe() -> Report {
     if gpus.iter().any(|g| g.driver == "nvidia") {
         nvenc::probe(&mut gpus);
     }
+    // amdgpu, i915, xe y nouveau van dentro del kernel: su versión es la de este.
+    let kernel = read_trim(Path::new("/proc/sys/kernel/osrelease")).unwrap_or_default();
     for gpu in &mut gpus {
+        gpu.driver_version = match (gpu.driver.as_str(), &nvidia_driver) {
+            ("nvidia", Some(version)) => version.clone(),
+            _ => read_trim(&Path::new("/sys/module").join(&gpu.driver).join("version")).unwrap_or_else(|| kernel.clone()),
+        };
         if gpu.vendor == Vendor::Nvidia && gpu.driver == "nouveau" {
             gpu.notes.push("con el driver nouveau no hay NVENC: instala el driver de NVIDIA".into());
         }
@@ -468,6 +492,7 @@ fn list_gpus() -> Vec<Gpu> {
                 // amdgpu dice la VRAM; los demás drivers, no.
                 dedicated_memory: read_trim(&device.join("mem_info_vram_total")).and_then(|v| v.parse().ok()).unwrap_or(0),
                 shared_memory: 0,
+                driver_version: String::new(),
                 pci,
                 driver,
                 render_node: Path::new("/dev/dri").join(&node),
@@ -995,6 +1020,7 @@ mod tests {
             device_id: 0,
             dedicated_memory: 0,
             shared_memory: 0,
+            driver_version: String::new(),
             pci: String::new(),
             driver: String::new(),
             render_node: PathBuf::new(),
@@ -1032,6 +1058,23 @@ mod tests {
         }
         for gpu in &report.gpus {
             println!("{gpu:#?}");
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::windows_gpus;
+
+    #[test]
+    fn driver_versions_read_like_device_manager() {
+        assert_eq!(windows_gpus::version_text(0x0020_0000_000F_17E6), "32.0.15.6118");
+        // Y las GPUs de verdad la traen (Twitch la pide).
+        let gpus = windows_gpus::list();
+        assert!(!gpus.is_empty());
+        for gpu in gpus {
+            println!("{}: {}", gpu.name, gpu.driver_version);
+            assert_eq!(gpu.driver_version.split('.').count(), 4, "{}: {:?}", gpu.name, gpu.driver_version);
         }
     }
 }
