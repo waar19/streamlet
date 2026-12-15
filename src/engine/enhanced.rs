@@ -106,9 +106,13 @@ fn gpus(cpu: &str) -> serde_json::Value {
 #[cfg(not(target_os = "macos"))]
 fn gpus(_cpu: &str) -> serde_json::Value {
     let report = platform::hw::report_blocking();
-    let gpus: Vec<_> = report
-        .gpus
-        .iter()
+    // Twitch elige el codificador por la primera GPU: primero la que codifica
+    // (la NVIDIA con NVENC, no la integrada que pinta la pantalla).
+    let encoding = report.best_encoder(platform::hw::Codec::H264).map(|(gpu, _)| gpu.pci.clone());
+    let mut ordered: Vec<_> = report.gpus.iter().collect();
+    ordered.sort_by_key(|gpu| encoding.as_ref() != Some(&gpu.pci));
+    let gpus: Vec<_> = ordered
+        .into_iter()
         // Twitch rechaza la petición entera si una GPU llega con id 0 o sin
         // versión del driver («GPU driver version was not provided»).
         .filter(|gpu| gpu.device_id != 0 && !gpu.driver_version.is_empty())
@@ -362,9 +366,22 @@ fn encoder_kind(requested: &str) -> Option<EncoderKind> {
         None => t.as_str(),
     };
     match codec {
-        "hevc" | "h265" => Some(EncoderKind::HevcHardware),
-        "avc" | "h264" => Some(EncoderKind::H264Hardware),
-        _ => None,
+        "hevc" | "h265" => return Some(EncoderKind::HevcHardware),
+        "avc" | "h264" => return Some(EncoderKind::H264Hardware),
+        _ => {}
+    }
+    // Fuera de macOS Twitch responde con los nombres de los codificadores de
+    // OBS («h264_texture_amf», «jim_nvenc», «obs_nvenc_hevc_tex», «obs_qsv11»…).
+    // Sólo importa el códec: la app codifica con su mejor codificador por hardware.
+    // AV1 no lo emite y x264 es por procesador (Enhanced Broadcasting es por hardware).
+    if t.contains("av1") || t.contains("x264") {
+        None
+    } else if t.contains("hevc") || t.contains("h265") {
+        Some(EncoderKind::HevcHardware)
+    } else if ["h264", "avc", "nvenc", "amf", "qsv"].iter().any(|name| t.contains(name)) {
+        Some(EncoderKind::H264Hardware)
+    } else {
+        None
     }
 }
 
@@ -551,13 +568,36 @@ mod tests {
         assert!(plan(config, "k", &canvases()).is_err());
         let mut config: Config = serde_json::from_str(DUAL).unwrap();
         config.encoder_configurations[0].kind = "obs_x264".into();
-        assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores por hardware de VideoToolbox");
+        assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores por hardware");
     }
 
     #[test]
     fn clave_sin_consulta() {
         assert_eq!(with_config_id("live_x", "live_x", "id"), "live_x?clientConfigId=id");
         assert_eq!(with_config_id("live_x", "live_x", ""), "live_x");
+    }
+
+    #[test]
+    fn entiende_los_codificadores_que_pide_twitch() {
+        for name in ["h264_texture_amf", "jim_nvenc", "obs_nvenc_h264_tex", "ffmpeg_nvenc", "obs_qsv11", "com.apple.videotoolbox.videoencoder.ave.avc"] {
+            assert_eq!(encoder_kind(name), Some(EncoderKind::H264Hardware), "{name}");
+        }
+        for name in ["h265_texture_amf", "jim_hevc_nvenc", "obs_nvenc_hevc_tex", "obs_qsv11_hevc", "com.apple.videotoolbox.videoencoder.ave.hevc"] {
+            assert_eq!(encoder_kind(name), Some(EncoderKind::HevcHardware), "{name}");
+        }
+        for name in ["av1_texture_amf", "jim_av1_nvenc", "obs_x264", "algo_raro"] {
+            assert_eq!(encoder_kind(name), None, "{name}");
+        }
+    }
+
+    /// Twitch elige el codificador por la primera GPU: va la que codifica.
+    #[cfg(windows)]
+    #[test]
+    fn la_gpu_que_codifica_va_primero() {
+        let report = platform::hw::report_blocking();
+        let Some((encoding, _)) = report.best_encoder(platform::hw::Codec::H264) else { return };
+        let body = post_body("k", &canvases());
+        assert_eq!(body["capabilities"]["gpu"][0]["model"], encoding.name.as_str());
     }
 
     #[test]
