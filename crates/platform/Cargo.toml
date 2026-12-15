@@ -56,8 +56,11 @@ serde_json = "1.0.154"
 
 # Windows: datos del proceso y del sistema, y carga de DLLs.
 [target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

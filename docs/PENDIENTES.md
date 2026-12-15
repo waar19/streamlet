@@ -266,9 +266,11 @@ visibles; atajo del micrófono y retraso del micrófono.
     pérdidas. Medido el mismo día: con cubic, 1,5–2 Mbps y caídas a 1400
     cada medio minuto; con BBR, 1080p60 a 5600 kbps estable (5,4–6,1 Mbps
     confirmados por Kick, ninguna caída en 8 min). Ajustes → Salida → Red lo
-    sugiere en Linux si está instalado y no activo (`bbr_hint`). Windows
-    sigue con cubic y no deja cambiarlo por socket: ahí protege la medición
-    por la media (el siguiente directo sale con lo que cabe).
+    sugiere en Linux si está instalado y no activo (`bbr_hint`). En Windows el
+    algoritmo se elige por socket antes de conectar (`connect_stream` en
+    `crates/platform/src/linux/net.rs`): la emisión pide BBR2, salvo con
+    `MIDULIVE_TCP=cubic`. Al cortar, el registro dice cuánto se reenvió
+    («Red de la emisión»). Falta medirlo en un directo real a Twitch y Kick.
 - **Atascos cortos (13-12-2026, segundo directo a Kick)**: con la ruta peor
   (RTT 190 ms, ~1,6 % de bytes reenviados) hubo atascos de pocos segundos cada
   pocos minutos (5600 → 1050 kbps, ~60 imágenes perdidas) y la subida

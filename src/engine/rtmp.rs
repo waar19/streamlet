@@ -420,6 +420,17 @@ pub struct RtmpClient {
     pub bytes_sent: u64,
 }
 
+/// Al soltar la conexión, cómo fue la red: sirve para saber si los atascos
+/// vienen de paquetes perdidos por el camino.
+#[cfg(not(target_os = "macos"))]
+impl Drop for RtmpClient {
+    fn drop(&mut self) {
+        if let Some(health) = platform::net::stream_health(self.io.socket()) {
+            log::info!("Red de la emisión: {health}");
+        }
+    }
+}
+
 impl RtmpClient {
     /// Conecta, hace el handshake y deja el stream en estado "publicando".
     pub fn connect(server: &str, key: &str, hevc: bool) -> Result<Self> {
@@ -441,7 +452,11 @@ impl RtmpClient {
             if left.is_zero() {
                 break;
             }
-            match TcpStream::connect_timeout(&addr, per_addr.min(left)) {
+            #[cfg(target_os = "macos")]
+            let connected = TcpStream::connect_timeout(&addr, per_addr.min(left));
+            #[cfg(not(target_os = "macos"))]
+            let connected = platform::net::connect_stream(&addr, per_addr.min(left));
+            match connected {
                 Ok(s) => {
                     sock = Some(s);
                     break;

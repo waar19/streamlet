@@ -236,8 +236,119 @@ pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
     socket_congestion_control(sock)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn prefer_bbr(_sock: &TcpStream) -> Option<String> {
+/// En Windows el algoritmo se elige antes de conectar ([`connect_stream`]):
+/// aquí sólo se mira cuál quedó.
+#[cfg(windows)]
+pub fn prefer_bbr(sock: &TcpStream) -> Option<String> {
+    socket_congestion_control(sock)
+}
+
+/// Los algoritmos que entiende `TCP_CONGESTION_ALGORITHM`, en el orden de
+/// Windows (no está documentado: 5 es el de fábrica, CUBIC, y 6 el último que
+/// admite, BBR2).
+#[cfg(windows)]
+const ALGORITHMS: [&str; 7] = ["default", "newreno", "ctcp", "dctcp", "ledbat", "cubic", "bbr2"];
+#[cfg(windows)]
+const BBR2: u32 = 6;
+
+/// Conecta el socket de la emisión. En Windows pide BBR2 antes de conectar
+/// (después ya no deja, y no hace falta ser administrador): CUBIC toma cada
+/// pérdida por un atasco, y con una ruta larga que pierde paquetes (Starlink)
+/// la subida se desploma. Sólo en este socket, y nunca con el propio equipo:
+/// en Windows 11 BBR2 atasca las conexiones locales. `MIDULIVE_TCP=cubic` deja
+/// el del sistema, para comparar.
+#[cfg(windows)]
+pub fn connect_stream(addr: &std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<TcpStream> {
+    let sock = stream_socket(addr, std::env::var_os("MIDULIVE_TCP").is_none_or(|v| v != "cubic"))?;
+    sock.connect_timeout(&(*addr).into(), timeout)?;
+    Ok(sock.into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn connect_stream(addr: &std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<TcpStream> {
+    TcpStream::connect_timeout(addr, timeout)
+}
+
+/// El socket de la emisión, sin conectar. Si Windows no admite BBR2 se queda
+/// con el suyo.
+#[cfg(windows)]
+fn stream_socket(addr: &std::net::SocketAddr, bbr: bool) -> std::io::Result<socket2::Socket> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, TCP_CONGESTION_ALGORITHM, setsockopt};
+    let sock = socket2::Socket::new(socket2::Domain::for_address(*addr), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    if bbr && !addr.ip().to_canonical().is_loopback() {
+        let value = BBR2;
+        // SAFETY: el socket está abierto mientras vive `sock` y el valor es un
+        // `u32` del tamaño indicado.
+        let result = unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                IPPROTO_TCP,
+                TCP_CONGESTION_ALGORITHM,
+                (&raw const value).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result != 0 {
+            log::info!("Windows no admite BBR2 en la emisión: {}", std::io::Error::last_os_error());
+        }
+    }
+    Ok(sock)
+}
+
+/// El control de congestión del socket («cubic», «bbr2»…).
+#[cfg(windows)]
+pub fn socket_congestion_control(sock: &impl std::os::windows::io::AsRawSocket) -> Option<String> {
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, TCP_CONGESTION_ALGORITHM, getsockopt};
+    let mut value = 0u32;
+    let mut len = size_of::<u32>() as i32;
+    // SAFETY: `value` y `len` viven durante la llamada y `len` es su tamaño.
+    let result = unsafe {
+        getsockopt(sock.as_raw_socket() as usize, IPPROTO_TCP, TCP_CONGESTION_ALGORITHM, (&raw mut value).cast(), &raw mut len)
+    };
+    (result == 0).then(|| ALGORITHMS.get(value as usize).map_or_else(|| value.to_string(), |name| (*name).into()))
+}
+
+/// Cómo le fue al socket de la emisión: con qué control de congestión, cuánto
+/// hubo que reenviar y a qué distancia está el servidor. Para el registro.
+#[cfg(windows)]
+pub fn stream_health(sock: &TcpStream) -> Option<String> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
+    let version = 0u32;
+    let mut info = TCP_INFO_v0::default();
+    let mut returned = 0u32;
+    // SAFETY: entrada y salida viven durante la llamada, con los tamaños
+    // indicados, y sin `OVERLAPPED` la llamada es síncrona.
+    let result = unsafe {
+        WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_TCP_INFO,
+            (&raw const version).cast(),
+            size_of::<u32>() as u32,
+            (&raw mut info).cast(),
+            size_of::<TCP_INFO_v0>() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if result != 0 || info.BytesOut == 0 {
+        return None;
+    }
+    Some(format!(
+        "{}, {:.1} MB, reenviado {:.2} %, RTT {} ms (mínimo {}), {} esperas agotadas",
+        socket_congestion_control(sock).unwrap_or_else(|| "?".into()),
+        info.BytesOut as f64 / 1e6,
+        100.0 * f64::from(info.BytesRetrans) / info.BytesOut as f64,
+        info.RttUs / 1000,
+        info.MinRttUs / 1000,
+        info.TimeoutEpisodes,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn stream_health(_sock: &TcpStream) -> Option<String> {
     None
 }
 
@@ -274,6 +385,36 @@ pub fn unsent_limit(sock: &TcpStream) -> Option<u32> {
         )
     };
     (result == 0).then_some(value as u32)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn the_stream_socket_asks_for_bbr2() {
+        for addr in ["192.0.2.1:443", "[2001:db8::1]:443"] {
+            let addr = addr.parse().unwrap();
+            assert_eq!(socket_congestion_control(&stream_socket(&addr, true).unwrap()).as_deref(), Some("bbr2"), "{addr}");
+            assert_ne!(socket_congestion_control(&stream_socket(&addr, false).unwrap()).as_deref(), Some("bbr2"), "{addr}");
+        }
+    }
+
+    /// Con el propio equipo, el del sistema; y la conexión funciona.
+    #[test]
+    fn local_streams_keep_the_system_algorithm() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sock = connect_stream(&listener.local_addr().unwrap(), std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(socket_congestion_control(&sock).as_deref(), Some("bbr2"));
+        let (mut peer, _) = listener.accept().unwrap();
+        sock.write_all(b"hola").unwrap();
+        let mut got = [0; 4];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hola");
+        let health = stream_health(&sock).expect("Windows da los datos del socket");
+        assert!(health.contains("reenviado"), "{health}");
+    }
 }
 
 #[cfg(test)]
