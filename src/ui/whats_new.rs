@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.2", items: release_0_8_2 },
     Release { version: "0.8.1", items: release_0_8_1 },
     Release { version: "0.8.0", items: release_0_8_0 },
     Release { version: "0.7.0", items: release_0_7_0 },
@@ -59,6 +60,22 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_2() -> Vec<Item> {
+    use Kind::Fixed;
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = Vec::new();
+    if !cfg!(target_os = "macos") {
+        items.push(item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["Twitch Enhanced Broadcasting, completo", "Twitch Enhanced Broadcasting, complete"],
+            "Además del modelo de la tarjeta gráfica, Twitch pedía la versión de su driver y seguía en la calidad de respaldo. Ahora se la enviamos.",
+            "Besides the graphics card model, Twitch asked for its driver version and stayed in fallback quality. Now we send it.",
+        ));
+    }
+    items
+}
 
 fn release_0_8_1() -> Vec<Item> {
     use Kind::Fixed;
@@ -814,10 +831,18 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_1_tell_about_startup_and_twitch() {
-        assert_eq!(RELEASES[0].version, "0.8.1", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.1", "y es la de la app");
+    fn news_for_0_8_2_tell_about_twitch() {
+        assert_eq!(RELEASES[0].version, "0.8.2", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.2", "y es la de la app");
         let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        if !cfg!(target_os = "macos") {
+            assert!(titles.iter().any(|t| t.contains("Twitch")), "{titles:?}");
+        }
+    }
+
+    #[test]
+    fn news_for_0_8_1_tell_about_startup_and_twitch() {
+        let titles: Vec<&str> = (release("0.8.1").items)().iter().map(|i| i.title[0]).collect();
         if !cfg!(target_os = "macos") {
             assert!(titles.iter().any(|t| t.contains("nada más abrir")), "{titles:?}");
             assert!(titles.iter().any(|t| t.contains("Twitch")), "{titles:?}");
