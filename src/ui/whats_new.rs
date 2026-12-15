@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.3", items: release_0_8_3 },
     Release { version: "0.8.2", items: release_0_8_2 },
     Release { version: "0.8.1", items: release_0_8_1 },
     Release { version: "0.8.0", items: release_0_8_0 },
@@ -60,6 +61,22 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_3() -> Vec<Item> {
+    use Kind::Fixed;
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = Vec::new();
+    if !cfg!(target_os = "macos") {
+        items.push(item(
+            Fixed,
+            || AppIcon::Radio.icon(),
+            ["Twitch Enhanced Broadcasting en Windows y Linux", "Twitch Enhanced Broadcasting on Windows and Linux"],
+            "Twitch indica con qué codificador emitir y Streamlet no entendía sus nombres fuera de macOS, así que se quedaba en la calidad de respaldo. Ahora los entiende y emite con la tarjeta gráfica que codifica (NVENC si la tienes).",
+            "Twitch says which encoder to stream with and Streamlet didn't understand its names outside macOS, so it stayed in fallback quality. Now it does, and it streams with the graphics card that encodes (NVENC if you have it).",
+        ));
+    }
+    items
+}
 
 fn release_0_8_2() -> Vec<Item> {
     use Kind::Fixed;
@@ -831,10 +848,18 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_2_tell_about_twitch() {
-        assert_eq!(RELEASES[0].version, "0.8.2", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.2", "y es la de la app");
+    fn news_for_0_8_3_tell_about_twitch_encoders() {
+        assert_eq!(RELEASES[0].version, "0.8.3", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.3", "y es la de la app");
         let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        if !cfg!(target_os = "macos") {
+            assert!(titles.iter().any(|t| t.contains("Twitch Enhanced")), "{titles:?}");
+        }
+    }
+
+    #[test]
+    fn news_for_0_8_2_tell_about_twitch() {
+        let titles: Vec<&str> = (release("0.8.2").items)().iter().map(|i| i.title[0]).collect();
         if !cfg!(target_os = "macos") {
             assert!(titles.iter().any(|t| t.contains("Twitch")), "{titles:?}");
         }
