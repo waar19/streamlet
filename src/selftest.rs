@@ -9,6 +9,8 @@
 //! [--app NOMBRE] canal propio para el audio de una app («chrome», «pw-play»…).
 //! Con cualquiera de los dos no se mezcla el tono de prueba.
 //! [--video-full] el vídeo de --video llena el lienzo (ver scripts/bench-network.sh).
+//! [--twitch-test] emite a tu Twitch en modo prueba (`bandwidthtest`: no sale en
+//!     directo) con la clave guardada, para medir la red. [--kbps N] el bitrate.
 //! [--perf] banco de rendimiento: al final, percentiles de cada imagen, CPU,
 //!     memoria y CPU por hilo (Linux), sin los 5 primeros segundos.
 
@@ -223,6 +225,18 @@ pub fn run(args: &[String]) -> i32 {
             dest.canvas = crate::config::Canvas::Vertical;
         }
         config.destinations.push(dest);
+    }
+    if args.iter().any(|a| a == "--twitch-test") {
+        match twitch_test_destination(&Config::load()) {
+            Some(dest) => config.destinations = vec![dest],
+            None => {
+                eprintln!("FALLO: no hay un Twitch con clave en la configuración");
+                return 1;
+            }
+        }
+    }
+    if let Some(kbps) = value_of("--kbps").and_then(|v| v.parse().ok()) {
+        config.output.video_bitrate_kbps = kbps;
     }
     let snapshot = value_of("--snapshot");
     let preview_canvas =
@@ -539,6 +553,41 @@ fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
             Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
         }
     });
+}
+
+/// El Twitch guardado, forzado a modo prueba: nunca sale en directo. `None` si
+/// no hay clave o si la marca de prueba no llegaría a Twitch.
+fn twitch_test_destination(saved: &Config) -> Option<Destination> {
+    let mut dest = saved.destinations.iter().find(|d| d.platform == Platform::Twitch && d.is_configured())?.clone();
+    dest.name = "Twitch (prueba)".into();
+    dest.enabled = true;
+    dest.enhanced = false;
+    dest.enhanced_vertical = false;
+    dest.canvas = crate::config::Canvas::Main;
+    dest.bandwidth_test = true;
+    dest.for_stream().key.split(['?', '&']).any(|p| p == "bandwidthtest=true").then_some(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_twitch_test_never_goes_live() {
+        let mut saved = Config::default();
+        saved.destinations.clear();
+        assert!(twitch_test_destination(&saved).is_none(), "sin Twitch");
+        let mut twitch = Destination::new(Platform::Twitch);
+        twitch.enhanced = true;
+        saved.destinations.push(twitch);
+        assert!(twitch_test_destination(&saved).is_none(), "sin clave");
+        for (key, ok) in [("live_x", true), ("live_x?a=1", true), ("live_x?bandwidthtest=false", false)] {
+            saved.destinations[0].key = key.into();
+            let dest = twitch_test_destination(&saved);
+            assert_eq!(dest.is_some(), ok, "{key}");
+            assert!(dest.is_none_or(|d| d.test_mode() && !d.enhanced && d.for_stream().key.ends_with("bandwidthtest=true")));
+        }
+    }
 }
 
 fn value_of_arg(args: &[String], flag: &str) -> Option<String> {

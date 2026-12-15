@@ -443,6 +443,13 @@ impl RtmpClient {
             .to_socket_addrs()
             .with_context(|| trf!("No se pudo resolver {}", "Could not resolve {}", url.host))?
             .collect();
+        // `MIDULIVE_IP=4` (o 6): sólo esa familia, para comparar rutas.
+        #[cfg(not(target_os = "macos"))]
+        let addrs: Vec<_> = match std::env::var("MIDULIVE_IP").as_deref() {
+            Ok("4") => addrs.into_iter().filter(std::net::SocketAddr::is_ipv4).collect(),
+            Ok("6") => addrs.into_iter().filter(std::net::SocketAddr::is_ipv6).collect(),
+            _ => addrs,
+        };
         let mut sock = None;
         let mut last_err = None;
         let per_addr = if addrs.len() > 1 { Duration::from_secs(4) } else { IO_TIMEOUT };
@@ -697,6 +704,15 @@ impl RtmpClient {
 
     /// Drena sin bloquear lo que envíe el servidor (acks, pings, errores).
     pub fn poll_incoming(&mut self) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            static TRACE: OnceLock<bool> = OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var_os("MIDULIVE_TCP_TRACE").is_some())
+                && let Some(line) = platform::net::stream_trace(self.io.socket())
+            {
+                log::info!("TCP {line}");
+            }
+        }
         self.io.socket().set_nonblocking(true)?;
         let mut buf = [0u8; 4096];
         let mut pending = Vec::new();

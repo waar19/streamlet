@@ -309,14 +309,13 @@ pub fn socket_congestion_control(sock: &impl std::os::windows::io::AsRawSocket) 
     (result == 0).then(|| ALGORITHMS.get(value as usize).map_or_else(|| value.to_string(), |name| (*name).into()))
 }
 
-/// Cómo le fue al socket de la emisión: con qué control de congestión, cuánto
-/// hubo que reenviar y a qué distancia está el servidor. Para el registro.
+/// Los datos TCP del socket, con el tiempo que pasó frenado por cada motivo.
 #[cfg(windows)]
-pub fn stream_health(sock: &TcpStream) -> Option<String> {
+fn tcp_info(sock: &TcpStream) -> Option<windows_sys::Win32::Networking::WinSock::TCP_INFO_v1> {
     use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
-    let version = 0u32;
-    let mut info = TCP_INFO_v0::default();
+    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v1, WSAIoctl};
+    let version = 1u32;
+    let mut info = TCP_INFO_v1::default();
     let mut returned = 0u32;
     // SAFETY: entrada y salida viven durante la llamada, con los tamaños
     // indicados, y sin `OVERLAPPED` la llamada es síncrona.
@@ -327,15 +326,37 @@ pub fn stream_health(sock: &TcpStream) -> Option<String> {
             (&raw const version).cast(),
             size_of::<u32>() as u32,
             (&raw mut info).cast(),
-            size_of::<TCP_INFO_v0>() as u32,
+            size_of::<TCP_INFO_v1>() as u32,
             &raw mut returned,
             std::ptr::null_mut(),
             None,
         )
     };
-    if result != 0 || info.BytesOut == 0 {
-        return None;
-    }
+    (result == 0).then_some(info)
+}
+
+/// Una línea por segundo para diagnosticar (`MIDULIVE_TCP_TRACE=1`). Los
+/// tiempos de freno son acumulados: ventana del servidor, red y la propia app.
+#[cfg(windows)]
+pub fn stream_trace(sock: &TcpStream) -> Option<String> {
+    let i = tcp_info(sock)?;
+    Some(format!(
+        "out={} retrans={} rtt={} vuelo={} cwnd={} ventana={} to={} freno: servidor={} red={} app={}",
+        i.BytesOut, i.BytesRetrans, i.RttUs / 1000, i.BytesInFlight, i.Cwnd, i.SndWnd, i.TimeoutEpisodes,
+        i.SndLimTimeRwin, i.SndLimTimeCwnd, i.SndLimTimeSnd,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn stream_trace(_sock: &TcpStream) -> Option<String> {
+    None
+}
+
+/// Cómo le fue al socket de la emisión: con qué control de congestión, cuánto
+/// hubo que reenviar y a qué distancia está el servidor. Para el registro.
+#[cfg(windows)]
+pub fn stream_health(sock: &TcpStream) -> Option<String> {
+    let info = tcp_info(sock).filter(|i| i.BytesOut > 0)?;
     Some(format!(
         "{}, {:.1} MB, reenviado {:.2} %, RTT {} ms (mínimo {}), {} esperas agotadas",
         socket_congestion_control(sock).unwrap_or_else(|| "?".into()),
