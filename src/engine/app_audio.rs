@@ -17,6 +17,8 @@ use crate::config::{AppAudio, AudioSettings, Routes};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -26,8 +28,11 @@ use platform::audio_capture::{self, AppStream, AudioCapture};
 
 /// Cada cuánto se buscan apps que empiezan o dejan de sonar.
 const POLL: Duration = Duration::from_secs(1);
-/// Un dispositivo WASAPI que rechaza la apertura no debe crear una tubería
-/// nueva en cada pasada de `sync`.
+/// Tras los intentos inmediatos, vuelve a abrir un canal WASAPI que haya
+/// fallado sin dejar diez segundos de silencio en el directo.
+#[cfg(windows)]
+const FAILED_RETRY: Duration = Duration::from_secs(2);
+#[cfg(not(windows))]
 const FAILED_RETRY: Duration = Duration::from_secs(10);
 
 
@@ -147,6 +152,94 @@ struct Stream {
     input: Arc<AudioInput>,
     #[cfg(not(target_os = "macos"))]
     capture: AudioCapture,
+    #[cfg(windows)]
+    raw_signal_ns: Arc<AtomicU64>,
+    #[cfg(windows)]
+    stamp_lag_ms: Arc<AtomicI64>,
+    #[cfg(windows)]
+    reanchor: Arc<AtomicBool>,
+    #[cfg(windows)]
+    trace: AudioTrace,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalState {
+    Mixed,
+    RawNotMixed,
+    SilentSamples,
+    NoSamples,
+}
+
+#[cfg(windows)]
+struct AudioTrace {
+    opened: Instant,
+    last: Option<SignalState>,
+    last_log: Option<Instant>,
+    raw_without_mix_since: Option<Instant>,
+    last_reanchor: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl AudioTrace {
+    fn new() -> Self {
+        Self { opened: Instant::now(), last: None, last_log: None, raw_without_mix_since: None, last_reanchor: None }
+    }
+
+    fn should_reanchor(&mut self, state: SignalState, now: Instant) -> bool {
+        if state != SignalState::RawNotMixed {
+            self.raw_without_mix_since = None;
+            return false;
+        }
+        let since = *self.raw_without_mix_since.get_or_insert(now);
+        let cooled_down = self.last_reanchor.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10));
+        if now.duration_since(since) < Duration::from_secs(2) || !cooled_down {
+            return false;
+        }
+        self.last_reanchor = Some(now);
+        self.raw_without_mix_since = None;
+        true
+    }
+
+    fn report(&mut self, id: u32, name: &str, input: &AudioInput, raw_signal_ns: &AtomicU64, stamp_lag_ms: &AtomicI64, reanchor: &AtomicBool) {
+        let now = Instant::now();
+        let now_ns = super::sys::now_ns();
+        let last_raw = raw_signal_ns.load(Ordering::Relaxed);
+        let raw_signal = last_raw != 0 && now_ns.saturating_sub(last_raw) < 2_000_000_000;
+        let state = if input.has_recent_mixed_signal(now_ns) {
+            SignalState::Mixed
+        } else if raw_signal {
+            SignalState::RawNotMixed
+        } else if input.is_live() {
+            SignalState::SilentSamples
+        } else {
+            SignalState::NoSamples
+        };
+        let changed = self.last.is_some_and(|last| last != state);
+        let silent_long_enough = self.last.is_none() && state != SignalState::Mixed && now.duration_since(self.opened) >= Duration::from_secs(5);
+        let repeat = state != SignalState::Mixed && self.last_log.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(30));
+        if changed || silent_long_enough || repeat {
+            let (buffered, start_ms, muted, volume) = input.diagnostic_buffer();
+            log::info!("Audio de app {name} (PID {id}): {state:?}; muestras={}, señal WASAPI={}, señal mezclada={}, búfer={} muestras, inicio={start_ms:?} ms, sello={} ms, silencio={}, volumen={volume:.2}",
+                input.is_live(), raw_signal, input.has_recent_mixed_signal(now_ns), buffered,
+                stamp_lag_ms.load(Ordering::Relaxed), muted);
+            self.last_log = Some(now);
+        }
+        // La primera observación de silencio se registra tras cinco segundos;
+        // antes de eso no se marca como cambio de estado.
+        if self.last.is_some() || state == SignalState::Mixed || silent_long_enough {
+            self.last = Some(state);
+        }
+        // Señal real llega por WASAPI, pero el mezclador no la consume.
+        // Reanclar sólo esta entrada tras dos segundos; no reiniciar WASAPI
+        // durante pausas normales, donde la fuente entrega silencio.
+        if self.should_reanchor(state, now) {
+            let (buffered, start_ms, _, _) = input.diagnostic_buffer();
+            log::warn!("Audio de app {name} (PID {id}): señal sin mezclar durante 2 s; reanclando reloj y búfer ({} muestras, inicio={start_ms:?} ms, sello={} ms)",
+                buffered, stamp_lag_ms.load(Ordering::Relaxed));
+            reanchor.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct Shared {
@@ -300,6 +393,14 @@ fn sync(shared: &Arc<Shared>) -> bool {
                 }
                 wanted.iter().any(|(w, _)| w == id)
             });
+            #[cfg(windows)]
+            if let Group::App(app_id) = group {
+                if let Some(app) = want.apps.iter().find(|app| app.id == *app_id && !app.muted) {
+                    for (id, stream) in open.iter_mut() {
+                        stream.trace.report(*id, &app.app, &stream.input, &stream.raw_signal_ns, &stream.stamp_lag_ms, &stream.reanchor);
+                    }
+                }
+            }
             for (id, how) in wanted {
                 let cooling_down = shared.failed_at.lock().get(id).is_some_and(|at| at.elapsed() < FAILED_RETRY);
                 if !open.contains_key(id) && !opening.contains(id) && !cooling_down {
@@ -313,8 +414,37 @@ fn sync(shared: &Arc<Shared>) -> bool {
         let input = Arc::new(AudioInput::default());
         let sink = input.clone();
         let clock = Mutex::new(CaptureClock::default());
+        #[cfg(windows)]
+        let raw_signal_ns = Arc::new(AtomicU64::new(0));
+        #[cfg(windows)]
+        let raw_signal_for_callback = raw_signal_ns.clone();
+        #[cfg(windows)]
+        let stamp_lag_ms = Arc::new(AtomicI64::new(0));
+        #[cfg(windows)]
+        let stamp_lag_for_callback = stamp_lag_ms.clone();
+        #[cfg(windows)]
+        let reanchor = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let reanchor_for_callback = reanchor.clone();
         let push = move |samples: &[f32], pts: Option<Duration>| {
-            let at = clock.lock().stamp(pts, samples.len() / 2, std::time::Instant::now());
+            #[cfg(windows)]
+            if reanchor_for_callback.swap(false, Ordering::AcqRel) {
+                *clock.lock() = CaptureClock::default();
+                sink.clear();
+            }
+            #[cfg(windows)]
+            if samples.iter().any(|sample| sample.abs() > 0.001) {
+                raw_signal_for_callback.store(super::sys::now_ns(), Ordering::Relaxed);
+            }
+            let arrival = Instant::now();
+            let at = clock.lock().stamp(pts, samples.len() / 2, arrival);
+            #[cfg(windows)]
+            {
+                let frames = samples.len() as u64 / 2;
+                let expected = arrival.checked_sub(Duration::from_nanos(frames * 1_000_000_000 / 48_000)).unwrap_or(arrival);
+                let lag = if expected >= at { expected.duration_since(at).as_millis() as i64 } else { -(at.duration_since(expected).as_millis() as i64) };
+                stamp_lag_for_callback.store(lag, Ordering::Relaxed);
+            }
             sink.push_interleaved(samples, 2, Some(at));
         };
         let weak = Arc::downgrade(shared);
@@ -336,7 +466,18 @@ fn sync(shared: &Arc<Shared>) -> bool {
                     // Con el volumen de ahora, no el de cuando empezó a abrirse.
                     shared.want.lock().configure(group, &input);
                     mixer.add_input(&input);
-                    shared.groups.lock().entry(group).or_default().insert(id, Stream { input, capture });
+                    shared.groups.lock().entry(group).or_default().insert(id, Stream {
+                        input,
+                        capture,
+                        #[cfg(windows)]
+                        raw_signal_ns,
+                        #[cfg(windows)]
+                        stamp_lag_ms,
+                        #[cfg(windows)]
+                        reanchor,
+                        #[cfg(windows)]
+                        trace: AudioTrace::new(),
+                    });
                 }
                 Err(e) => {
                     shared.failed_at.lock().insert(id, Instant::now());
@@ -373,11 +514,11 @@ enum Open {
 #[cfg(not(target_os = "macos"))]
 fn desired(want: &Want, streams: &[AppStream]) -> HashMap<Group, Vec<(u32, Open)>> {
     let mut desired: HashMap<Group, Vec<(u32, Open)>> = HashMap::new();
-    for app in &want.apps {
+    for app in want.apps.iter().filter(|app| !app.muted) {
         let matching = streams.iter().filter(|s| s.app == app.app).map(|s| (s.id, Open::App(s.clone())));
         desired.insert(Group::App(app.id), matching.collect());
     }
-    if want.system.is_some() {
+    if want.system.is_some_and(|(_, muted)| !muted) {
         #[cfg(target_os = "linux")]
         {
             let claimed: HashSet<&str> = want.apps.iter().map(|a| a.app.as_str()).collect();
@@ -392,6 +533,44 @@ fn desired(want: &Want, streams: &[AppStream]) -> HashMap<Group, Vec<(u32, Open)
         }
     }
     desired
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn muted_channels_do_not_open_wasapi_captures() {
+        let want = Want {
+            apps: vec![
+                AppAudio { id: 1, app: "chrome".into(), muted: true, ..AppAudio::default() },
+                AppAudio { id: 2, app: "msedge".into(), muted: false, ..AppAudio::default() },
+            ],
+            system: Some((1.0, true)),
+            ..Want::default()
+        };
+        let streams = [
+            AppStream { id: 10, app: "chrome".into(), name: "Chrome".into() },
+            AppStream { id: 20, app: "msedge".into(), name: "Edge".into() },
+        ];
+        let wanted = desired(&want, &streams);
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[&Group::App(2)][0].0, 20);
+    }
+
+    #[test]
+    fn reanchors_only_persistent_signal_that_does_not_reach_the_mix() {
+        let mut trace = AudioTrace::new();
+        let t = Instant::now();
+        assert!(!trace.should_reanchor(SignalState::SilentSamples, t));
+        assert!(!trace.should_reanchor(SignalState::RawNotMixed, t + Duration::from_secs(1)));
+        assert!(!trace.should_reanchor(SignalState::RawNotMixed, t + Duration::from_secs(2)));
+        assert!(trace.should_reanchor(SignalState::RawNotMixed, t + Duration::from_secs(3)));
+        assert!(!trace.should_reanchor(SignalState::RawNotMixed, t + Duration::from_secs(6)));
+        assert!(!trace.should_reanchor(SignalState::Mixed, t + Duration::from_secs(7)));
+        assert!(!trace.should_reanchor(SignalState::RawNotMixed, t + Duration::from_secs(12)));
+        assert!(trace.should_reanchor(SignalState::RawNotMixed, t + Duration::from_secs(14)));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

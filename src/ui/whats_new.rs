@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.7", items: release_0_8_7 },
     Release { version: "0.8.6", items: release_0_8_6 },
     Release { version: "0.8.5", items: release_0_8_5 },
     Release { version: "0.8.4", items: release_0_8_4 },
@@ -64,6 +65,22 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_7() -> Vec<Item> {
+    use Kind::Fixed;
+    let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
+    let mut items = Vec::new();
+    if cfg!(windows) {
+        items.push(item(
+            Fixed,
+            || AppIcon::Volume.icon(),
+            ["Audio de aplicaciones más estable", "More reliable application audio"],
+            "La captura de audio de aplicaciones vuelve a intentar abrir WASAPI cuando Windows la rechaza. Si llega sonido pero el mezclador deja de reproducirlo, reancla esa entrada. Los canales silenciados dejan de abrir capturas innecesarias.",
+            "Application audio capture retries when Windows rejects WASAPI. If audio arrives but the mixer stops playing it, that input is reanchored. Muted channels no longer open unnecessary captures.",
+        ));
+    }
+    items
+}
 
 fn release_0_8_6() -> Vec<Item> {
     use Kind::Fixed;
@@ -897,10 +914,18 @@ mod tests {
 
     #[test]
     fn news_for_0_8_6_tell_about_hidden_scene_changes() {
-        assert_eq!(RELEASES[0].version, "0.8.6", "la más nueva, primero");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.6", "y es la de la app");
-        let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        let titles: Vec<&str> = (release("0.8.6").items)().iter().map(|i| i.title[0]).collect();
         assert!(titles.iter().any(|t| t.contains("escena")), "{titles:?}");
+    }
+
+    #[test]
+    fn news_for_0_8_7_tell_about_application_audio() {
+        assert_eq!(RELEASES[0].version, "0.8.7", "la más nueva, primero");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.7", "y es la de la app");
+        let titles: Vec<&str> = (RELEASES[0].items)().iter().map(|i| i.title[0]).collect();
+        if cfg!(windows) {
+            assert!(titles.iter().any(|t| t.contains("Audio de aplicaciones")), "{titles:?}");
+        }
     }
 
     #[test]

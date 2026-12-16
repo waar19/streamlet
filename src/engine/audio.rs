@@ -63,6 +63,9 @@ pub struct AudioInput {
     peak: [AtomicU32; 2],
     /// Marca de tiempo (ns) del último push; para saber si la entrada está viva.
     last_push_ns: AtomicU64,
+    /// Última señal no silenciosa que realmente llegó a la mezcla.
+    #[cfg(windows)]
+    last_mixed_signal_ns: AtomicU64,
     /// Retardo (ns) que se suma a la marca de tiempo de cada paquete.
     delay: AtomicU64,
     /// Micrófono: si sólo llega señal por un canal, se oye por los dos.
@@ -249,6 +252,8 @@ impl Default for AudioInput {
             muted: AtomicBool::new(false),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
             last_push_ns: AtomicU64::new(0),
+            #[cfg(windows)]
+            last_mixed_signal_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
             detect_clips: false,
@@ -370,6 +375,28 @@ impl AudioInput {
     pub fn is_live(&self) -> bool {
         let last = self.last_push_ns.load(Ordering::Relaxed);
         last != 0 && super::sys::now_ns().saturating_sub(last) < 500_000_000
+    }
+
+    #[cfg(windows)]
+    pub fn has_recent_mixed_signal(&self, now_ns: u64) -> bool {
+        let last = self.last_mixed_signal_ns.load(Ordering::Relaxed);
+        last != 0 && now_ns.saturating_sub(last) < 2_000_000_000
+    }
+
+    /// Posición de la primera muestra respecto a ahora y tamaño del búfer.
+    /// Sólo se consulta desde el diagnóstico del audio por app en Windows.
+    #[cfg(windows)]
+    pub fn diagnostic_buffer(&self) -> (usize, Option<i64>, bool, f32) {
+        let buf = self.buf.lock();
+        let now = Instant::now();
+        let start_ms = buf.start().map(|start| {
+            if start >= now {
+                start.duration_since(now).as_millis() as i64
+            } else {
+                -(now.duration_since(start).as_millis() as i64)
+            }
+        });
+        (buf.samples.len(), start_ms, self.muted.load(Ordering::Relaxed), load_f32(&self.volume))
     }
 
     /// Retrasa la entrada (sincronía con una cámara que llega tarde). Sólo
@@ -609,6 +636,10 @@ impl AudioInput {
             }
         }
         buf.drain(..n);
+        #[cfg(windows)]
+        if peak[0].max(peak[1]) > 0.001 {
+            self.last_mixed_signal_ns.store(super::sys::now_ns(), Ordering::Relaxed);
+        }
         for ch in 0..2 {
             let prev = load_f32(&self.peak[ch]);
             if peak[ch] > prev {

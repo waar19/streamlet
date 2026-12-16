@@ -60,7 +60,16 @@ $zip = "dist\$appName-$version-windows-x86_64.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $out -DestinationPath $zip
 function Write-Sha256($file) {
-    (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $file -Leaf) | Out-File -Encoding ascii "$file.sha256"
+    # Windows PowerShell sin el módulo Utility también debe poder empaquetar.
+    $stream = [IO.File]::OpenRead((Resolve-Path $file).Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hex = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
+    "$hex  $(Split-Path $file -Leaf)" | Out-File -Encoding ascii "$file.sha256"
 }
 Write-Sha256 $zip
 Write-Output $zip

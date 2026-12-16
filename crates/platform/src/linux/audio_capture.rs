@@ -370,18 +370,36 @@ impl AudioCapture {
     #[cfg(windows)]
     fn process_loopback(pid: Option<u32>, mode: &str, what: &str, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
         gst_util::init()?;
-        let src = wasapi2src()
-            .property("loopback", true)
-            .build()
-            .map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
-        if src.find_property("loopback-target-pid").is_none() {
-            return Err("este GStreamer no captura el audio de una sola app (hace falta la 1.22 o posterior)".into());
+        let on_samples = Arc::new(on_samples);
+        // `set_state(Playing)` devuelve antes de que WASAPI inicialice el
+        // cliente. En esta máquina esa apertura falla intermitentemente con
+        // E_INVALIDARG, incluso esperando 10 s entre intentos. El bus marca
+        // el fallo unos milisegundos después: comprobarlo aquí evita que un
+        // canal mudo se considere abierto durante el siguiente ciclo de sync.
+        for attempt in 0..5 {
+            let src = wasapi2src()
+                .property("loopback", true)
+                .build()
+                .map_err(|_| "falta el elemento wasapi2src de GStreamer (plugins-bad)".to_string())?;
+            if src.find_property("loopback-target-pid").is_none() {
+                return Err("este GStreamer no captura el audio de una sola app (hace falta la 1.22 o posterior)".into());
+            }
+            src.set_property_from_str("loopback-mode", mode);
+            if let Some(pid) = pid {
+                src.set_property("loopback-target-pid", pid);
+            }
+            let sink = on_samples.clone();
+            let capture = Self::start(src, what, move |samples, pts| sink(samples, pts))?;
+            std::thread::sleep(Duration::from_millis(100));
+            if !capture.failed() {
+                if attempt > 0 {
+                    log::info!("{what} confirmado tras {} intentos", attempt + 1);
+                }
+                return Ok(capture);
+            }
+            drop(capture);
         }
-        src.set_property_from_str("loopback-mode", mode);
-        if let Some(pid) = pid {
-            src.set_property("loopback-target-pid", pid);
-        }
-        Self::start(src, what, on_samples)
+        Err(format!("{what}: WASAPI rechazó 5 intentos de apertura"))
     }
 
     fn start(src: gst::Element, what: &str, on_samples: impl Fn(&[f32], Option<Duration>) + Send + Sync + 'static) -> Result<Self, String> {
@@ -582,5 +600,80 @@ mod tests {
             println!("{}: {frames} muestras en 1 s, pico {peak:.3}", if system { "sistema" } else { "micrófono" });
             assert!(frames > 30_000, "llegaron {frames} muestras");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_process_audio_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+
+    /// Captura continua mientras la reproducción se pausa y reanuda fuera del
+    /// proceso de prueba. Sólo registra cantidad y pico; nunca guarda audio.
+    #[test]
+    #[ignore = "requiere Edge y control manual de la reproducción"]
+    fn observes_process_loopback_after_pause() {
+        let pid: u32 = std::env::var("MIDULIVE_TEST_APP_PID").expect("PID de Edge").parse().expect("PID numérico");
+        let stream = AppStream { id: pid, app: "msedge".into(), name: "Edge".into() };
+        let _other = if let Ok(other_pid) = std::env::var("MIDULIVE_TEST_OTHER_PID") {
+            let other_pid: u32 = other_pid.parse().expect("PID numérico de la otra app");
+            let other = AppStream { id: other_pid, app: "other".into(), name: "Other".into() };
+            Some((AudioCapture::app(&other, |_, _| {}).expect("otra app"),
+                  AudioCapture::system_except(other_pid, |_, _| {}).expect("sistema excluyendo otra app")))
+        } else { None };
+        let frames = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU32::new(0));
+        let got_frames = frames.clone();
+        let got_peak = peak.clone();
+        let capture = AudioCapture::app(&stream, move |samples, _| {
+            got_frames.fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+            for &sample in samples {
+                got_peak.fetch_max(sample.abs().to_bits(), Ordering::Relaxed);
+            }
+        }).expect("captura de Edge");
+        let secs: u32 = std::env::var("MIDULIVE_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        for second in 0..secs {
+            std::thread::sleep(Duration::from_secs(1));
+            let n = frames.swap(0, Ordering::Relaxed);
+            let level = f32::from_bits(peak.swap(0, Ordering::Relaxed));
+            println!("segundo {second}: frames={n}, pico={level:.4}, falló={}", capture.failed());
+        }
+    }
+
+    /// Diagnóstico manual contra una app local que siga abierta. El fallo de
+    /// apertura de Edge ocurre después de `set_state(Playing)`, en el bus.
+    #[test]
+    #[ignore = "requiere MIDULIVE_TEST_APP_PID y una app Windows abierta"]
+    fn repeatedly_opens_process_loopback() {
+        let pid: u32 = std::env::var("MIDULIVE_TEST_APP_PID").expect("PID de la app").parse().expect("PID numérico");
+        let passes: u32 = std::env::var("MIDULIVE_TEST_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        let gap_ms: u64 = std::env::var("MIDULIVE_TEST_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+        let mode = std::env::var("MIDULIVE_TEST_AUDIO_MODE").unwrap_or_else(|_| "app".into());
+        let stream = AppStream { id: pid, app: "test".into(), name: "test".into() };
+        let mut failed = 0;
+        for pass in 0..passes {
+            let frames = Arc::new(AtomicU64::new(0));
+            let count = frames.clone();
+            let capture = (if mode == "system" {
+                AudioCapture::system(move |samples, _| {
+                    count.fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+                })
+            } else if mode == "exclude" {
+                AudioCapture::system_except(pid, move |samples, _| {
+                    count.fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+                })
+            } else {
+                AudioCapture::app(&stream, move |samples, _| {
+                    count.fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+                })
+            }).expect("tubería de captura");
+            std::thread::sleep(Duration::from_millis(750));
+            let broken = capture.failed();
+            println!("pasada {pass}: falló={broken}, frames={}", frames.load(Ordering::Relaxed));
+            failed += u32::from(broken);
+            drop(capture);
+            std::thread::sleep(Duration::from_millis(gap_ms));
+        }
+        assert_eq!(failed, 0, "{failed} aperturas WASAPI fallaron");
     }
 }
