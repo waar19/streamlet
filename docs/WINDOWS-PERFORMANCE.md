@@ -110,6 +110,53 @@ juego o cuadros retrasados en pasadas comparables, sin empeorar estabilidad,
 audio o codificación. No esperar que una ruta sin copia arregle una cola RTMP
 que crece mientras captura y codificación cumplen el ritmo.
 
+## Control dinámico de una conexión variable
+
+El transporte actual es RTMP sobre TCP. En Windows `limit_unsent()` y
+`queued_bytes()` en `crates/platform/src/linux/net.rs` no aportan la cantidad
+pendiente en el socket; `src/engine/rtmp.rs` activa `TCP_NODELAY` y mantiene el
+socket bloqueante con plazo. El Governor ve la cola de aplicación por destino
+y bytes que terminaron de escribirse, pero no sabe directamente cuántos bytes
+aceptó Winsock y aún no entregó la red. Es una **laguna de observación**, no
+una demostración de que el búfer de Windows causó los recortes observados.
+`Governor::step` cambia el objetivo de kbps; no cambia resolución ni fps en
+el directo. Si el enlace cae muy por debajo del presupuesto de 1080p60, seguir
+con ese tamaño a unos cientos de kbps degrada la imagen aunque no se pierdan
+paquetes. Una escalera dinámica de resolución/fps es candidata, pero antes hay
+que verificar que Twitch/Kick y el contenedor RTMP acepten el cambio de
+secuencia y el nuevo fotograma clave sin cortar la sesión.
+
+Literatura relevante y límites de aplicación:
+
+- [Goel, Krasic y Walpole, *Low-Latency Adaptive Streaming over TCP*](https://www.eecg.utoronto.ca/~ashvin/publications/low-latency-tomccap08.pdf):
+  un búfer TCP grande puede retrasar la señal de congestión que ve la app;
+  proponen ajustar el búfer de envío. El trabajo es de 2008: medir en Winsock
+  actual antes de fijar `SO_SNDBUF`. Microsoft distingue ese búfer de la
+  ventana TCP y ofrece [SIO_TCP_INFO](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1)
+  para observar RTT, ventana, bytes en vuelo y retransmisiones.
+- [Salsify, NSDI 2018](https://www.usenix.org/conference/nsdi18/presentation/fouladi)
+  coordina códec y transporte por cuadro. La idea de evitar ráfagas y controlar
+  el tiempo de envío es útil; su códec funcional y protocolo no equivalen a
+  NVENC + RTMP/TCP.
+- [Vidaptive, 2023](https://arxiv.org/abs/2309.16869) adapta el objetivo del
+  codificador a un control de congestión sensible al retardo. Se evaluó sobre
+  WebRTC; no se pueden copiar sus porcentajes de mejora a TCP/Starlink.
+- [BBR, ACM Queue 2016](https://web.stanford.edu/class/cs244/papers/bbr.pdf)
+  modela ancho de banda y RTT, pero explora capacidad enviando más.
+  Las pruebas de Streamlet no demostraron que BBR2 gane a CUBIC en Windows;
+  cambiar el algoritmo globalmente no es la siguiente corrección.
+
+Siguiente experimento de red: en un receptor RTMP controlado, alternar varias
+veces capacidad y RTT (por ejemplo 6→2→6 Mbps), con la misma escena/códec y
+sin juego. Guardar, a la hora de **cada** decisión del Governor, ocupación y
+edad de la cola por destino, bytes aceptados, duración de escritura, bitrate
+pedido, cuadros descartados y TCP_INFO. Repetir en dos variantes: control
+actual y control candidato. Comparar segundos bajo el objetivo visual,
+descartes, latencia de cola, oscilaciones de bitrate y tiempo de recuperación.
+Después repetir en Twitch privado, con IP remota anotada y orden alternado.
+No usar sólo el promedio de kbps: puede subir mientras el espectador recibe
+cuadros demasiado tarde.
+
 Referencias: [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/screen-capture),
 [GStreamer d3d11screencapturesrc](https://gstreamer.freedesktop.org/documentation/d3d11/d3d11screencapturesrc.html),
 [GStreamer nvd3d11h264enc](https://gstreamer.freedesktop.org/documentation/nvcodec/nvd3d11h264enc.html),
