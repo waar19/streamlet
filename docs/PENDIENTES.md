@@ -1,5 +1,9 @@
 # Pendientes de Streamlet 0.7.0
 
+La revisión de la ruta de captura, composición, codificación, audio y RTMP en
+Windows, junto con las medidas y el experimento pendiente, está en
+[WINDOWS-PERFORMANCE.md](WINDOWS-PERFORMANCE.md).
+
 Lo que falta para dar el producto por terminado, en orden de prioridad.
 Estado al 12 de diciembre de 2026. 0.6.0 está en commit (16589fd).
 **Lo de 0.7.0 (páginas web y quitar el fondo en Linux y Windows) no está

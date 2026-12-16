@@ -329,6 +329,12 @@ const MUSIC_DOWN_MBPS: f64 = 0.32;
 const FLOOR_KBPS: u32 = 500;
 
 pub fn recommend(hw: &Hardware, speed: Option<&Speed>, destinations: &[Platform], audio_kbps: u32, act: Activities) -> Recommendation {
+    recommend_with_saved_upload(hw, speed, None, destinations, audio_kbps, act)
+}
+
+/// Usa una subida guardada cuando no se ha repetido la prueba. La cifra no
+/// sustituye una medición nueva ni aporta datos de latencia o estabilidad.
+pub fn recommend_with_saved_upload(hw: &Hardware, speed: Option<&Speed>, saved_upload_kbps: Option<u32>, destinations: &[Platform], audio_kbps: u32, act: Activities) -> Recommendation {
     let mut warnings = Vec::new();
     let hardware = hw.hardware_encoder.is_some();
     // Sin GPU que codifique, el procesador no da para más.
@@ -347,7 +353,8 @@ pub fn recommend(hw: &Hardware, speed: Option<&Speed>, destinations: &[Platform]
     let copies = destinations.len().max(1) as f64;
     let cap = destinations.iter().map(|p| p.max_bitrate_kbps()).min().unwrap_or(u32::MAX);
     let game_up = if act.game { GAME_UP_MBPS } else { 0.0 };
-    let budget = speed.map(|s| (sustained_up(s).0.max(0.0) * headroom(s) - game_up).max(0.0));
+    let budget = speed.map(|s| (sustained_up(s).0.max(0.0) * headroom(s) - game_up).max(0.0))
+        .or_else(|| saved_upload_kbps.filter(|kbps| *kbps > 0).map(|kbps| (kbps as f64 / 1000.0 * HEADROOM - game_up).max(0.0)));
     // Vídeo que cabe en cada copia del directo.
     let per_copy = budget.map(|b| (b * 1000.0 / copies / OVERHEAD - audio_kbps as f64).max(0.0) as u32);
     let fits = |min: u32| per_copy.is_none_or(|room| min <= room) && min <= cap;
@@ -395,13 +402,12 @@ pub fn recommend(hw: &Hardware, speed: Option<&Speed>, destinations: &[Platform]
     }
 
     match speed {
-        None => warnings.push(
-            tr(
-                "No se midió tu conexión: la recomendación sólo tiene en cuenta tu equipo.",
-                "Your connection wasn't measured: the recommendation only considers your computer.",
-            )
-            .to_string(),
-        ),
+        None if destinations.is_empty() => {},
+        None => warnings.push(if saved_upload_kbps.is_some_and(|kbps| kbps > 0) {
+            tr("Se usa la subida guardada de una prueba anterior; mídela de nuevo si cambió tu conexión.", "Using upload speed saved from an earlier test; measure again if your connection changed.")
+        } else {
+            tr("No se midió tu conexión: la recomendación sólo tiene en cuenta tu equipo.", "Your connection wasn't measured: the recommendation only considers your computer.")
+        }.to_string()),
         Some(s) => {
             if act.game && (s.ping_ms > 80.0 || s.jitter_ms > 30.0) {
                 warnings.push(trf!(
@@ -743,6 +749,16 @@ mod tests {
         let p = auto_plan(HD60, 5600, Some(3500), &[Kick], 160);
         assert_eq!((p.width, p.height, p.fps), (1280, 720, 30), "{p:?}");
         assert!(p.video_kbps <= 2400 && p.video_kbps >= 2000, "{p:?}");
+    }
+
+    #[test]
+    fn saved_upload_limits_two_destinations_without_claiming_new_measurement() {
+        let r = recommend_with_saved_upload(&hw(), None, Some(3500), &[Twitch, Kick], 160, NONE);
+        let unbounded = recommend(&hw(), None, &[Twitch, Kick], 160, NONE);
+        assert!(r.video_kbps < unbounded.video_kbps);
+        assert!(r.upload_budget_mbps.is_some());
+        assert_eq!(r.measured_upload_kbps, None);
+        assert!(r.warnings.iter().any(|w| w.contains("guardada") || w.contains("saved")));
     }
 
     /// Con subida de sobra se emite lo que el usuario eligió, sin pasar del

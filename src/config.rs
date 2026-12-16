@@ -1995,6 +1995,31 @@ pub struct KickAccount {
 }
 
 impl Config {
+    /// Cambia el lienzo principal conservando la posición y cobertura relativas
+    /// de las fuentes en todas las escenas. El lienzo vertical tiene coordenadas
+    /// propias y no se modifica. Devuelve si cambió la resolución.
+    pub fn resize_main_canvas(&mut self, width: u32, height: u32) -> bool {
+        let (old_width, old_height) = (self.video.width, self.video.height);
+        if old_width == width && old_height == height {
+            return false;
+        }
+        if old_width > 0 && old_height > 0 {
+            let sx = width as f32 / old_width as f32;
+            let sy = height as f32 / old_height as f32;
+            for scene in &mut self.scenes {
+                for source in &mut scene.sources {
+                    source.x *= sx;
+                    source.y *= sy;
+                    source.w *= sx;
+                    source.h *= sy;
+                }
+            }
+        }
+        self.video.width = width;
+        self.video.height = height;
+        true
+    }
+
     /// El canal de Kick cuyo chat se lee: el de la cuenta o, sin ella, el de Ajustes.
     pub fn kick_reading_channel(&self) -> Option<String> {
         let slug = self.kick.as_ref().map_or(self.kick_channel.as_str(), |a| a.slug.as_str()).trim();

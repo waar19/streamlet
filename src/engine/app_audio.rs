@@ -19,13 +19,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
 use platform::audio_capture::{self, AppStream, AudioCapture};
 
 /// Cada cuánto se buscan apps que empiezan o dejan de sonar.
 const POLL: Duration = Duration::from_secs(1);
+/// Un dispositivo WASAPI que rechaza la apertura no debe crear una tubería
+/// nueva en cada pasada de `sync`.
+const FAILED_RETRY: Duration = Duration::from_secs(10);
 
 
 /// Nivel de un canal de app para los vúmetros.
@@ -157,6 +160,8 @@ struct Shared {
     /// Flujos cuyo fallo ya se anotó en el registro.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     warned: Mutex<HashSet<u32>>,
+    /// Último fallo de cada flujo: limita los reintentos de apertura.
+    failed_at: Mutex<HashMap<u32, Instant>>,
     stop: AtomicBool,
 }
 
@@ -174,6 +179,7 @@ impl AppChannels {
             tags: Mutex::default(),
             opening: Mutex::default(),
             warned: Mutex::default(),
+            failed_at: Mutex::default(),
             stop: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel::<()>();
@@ -278,6 +284,7 @@ fn sync(shared: &Arc<Shared>) -> bool {
     let desired = desired(&want, &streams);
     let Some(mixer) = shared.mixer.upgrade() else { return true };
     shared.warned.lock().retain(|id| streams.iter().any(|s| s.id == *id));
+    shared.failed_at.lock().retain(|id, _| *id == 0 || streams.iter().any(|s| s.id == *id));
     let mut to_open: Vec<(Group, u32, Open)> = Vec::new();
     {
         let mut groups = shared.groups.lock();
@@ -286,9 +293,16 @@ fn sync(shared: &Arc<Shared>) -> bool {
         for (group, wanted) in &desired {
             let open = groups.entry(*group).or_default();
             // Fuera las que ya no suenan o se cortaron.
-            open.retain(|id, stream| wanted.iter().any(|(w, _)| w == id) && !stream.capture.failed());
+            open.retain(|id, stream| {
+                if stream.capture.failed() {
+                    shared.failed_at.lock().insert(*id, Instant::now());
+                    return false;
+                }
+                wanted.iter().any(|(w, _)| w == id)
+            });
             for (id, how) in wanted {
-                if !open.contains_key(id) && !opening.contains(id) {
+                let cooling_down = shared.failed_at.lock().get(id).is_some_and(|at| at.elapsed() < FAILED_RETRY);
+                if !open.contains_key(id) && !opening.contains(id) && !cooling_down {
                     to_open.push((*group, *id, how.clone()));
                 }
             }
@@ -318,13 +332,18 @@ fn sync(shared: &Arc<Shared>) -> bool {
             shared.opening.lock().remove(&id);
             match opened {
                 Ok(capture) => {
+                    shared.failed_at.lock().remove(&id);
                     // Con el volumen de ahora, no el de cuando empezó a abrirse.
                     shared.want.lock().configure(group, &input);
                     mixer.add_input(&input);
                     shared.groups.lock().entry(group).or_default().insert(id, Stream { input, capture });
                 }
-                Err(e) if shared.warned.lock().insert(id) => log::warn!("No se pudo abrir el audio de la app ({how:?}): {e}"),
-                Err(_) => {}
+                Err(e) => {
+                    shared.failed_at.lock().insert(id, Instant::now());
+                    if shared.warned.lock().insert(id) {
+                        log::warn!("No se pudo abrir el audio de la app ({how:?}): {e}");
+                    }
+                }
             }
         });
         if let Err(e) = spawned {

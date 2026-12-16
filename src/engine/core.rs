@@ -403,6 +403,8 @@ struct Inner {
     /// Alguien usa los frames (preview visible, emisión o grabación).
     consuming: Arc<AtomicBool>,
     captures: Mutex<HashMap<CaptureKey, CaptureEntry>>,
+    /// Diagnóstico de capturas de ventana durante un directo: generación por HWND.
+    capture_trace: Mutex<Option<(Instant, u64, HashMap<u32, u64>)>>,
     /// Pantallas, ventanas y cámaras visibles en las demás escenas. En directo
     /// (o grabando) siguen abiertas: al cambiar de escena ya tienen imagen.
     standby: Mutex<Vec<CaptureKey>>,
@@ -738,6 +740,7 @@ impl Engine {
             preview_canvases: Mutex::new([true, false]),
             consuming: Arc::new(AtomicBool::new(true)),
             captures: Mutex::new(HashMap::new()),
+            capture_trace: Mutex::new(None),
             standby: Mutex::new(standby_captures(&config.scenes, vertical.is_some())),
             capture_slots: Mutex::default(),
             audio_sessions: Mutex::new(AudioSessions::default()),
@@ -1039,6 +1042,8 @@ impl Engine {
     /// abierto funcione. Las consultas a CoreAudio/AVFoundation se hacen fuera
     /// de los cerrojos del motor para no frenar el compositor ni la interfaz.
     pub fn check_audio_devices(&self) {
+        #[cfg(windows)]
+        self.trace_window_captures();
         use super::devices::AvCapture;
         let follow_default = !(self.is_streaming() || self.is_recording());
         let mixer = &self.inner.mixer;
@@ -1075,6 +1080,46 @@ impl Engine {
                 log::info!("Reabriendo la cámara ({key:?})");
                 self.inner.reopen_capture(&key);
             }
+        }
+    }
+
+    /// Separa una captura que no entrega imágenes de un compositor o codificador
+    /// que no avanza. Una ventana quieta también puede entregar cero imágenes:
+    /// esta cifra es diagnóstico, no motivo para reiniciar su captura.
+    #[cfg(windows)]
+    fn trace_window_captures(&self) {
+        if !self.is_streaming() {
+            *self.inner.capture_trace.lock() = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.inner.capture_trace.lock().as_ref().is_some_and(|(start, _, _)| now.duration_since(*start) < Duration::from_secs(10)) {
+            return;
+        }
+        let stats = self.stats();
+        let encoded = stats.frames_encoded;
+        let windows: HashMap<u32, u64> = self.inner.captures.lock().iter().filter_map(|(key, entry)| {
+            if let CaptureKey::Window(id) = key && entry.in_scene {
+                Some((*id, entry.slot.generation()))
+            } else {
+                None
+            }
+        }).collect();
+        let mut trace = self.inner.capture_trace.lock();
+        if let Some((start, previous_encoded, previous_windows)) = trace.as_ref()
+            && now.duration_since(*start) >= Duration::from_secs(10)
+        {
+            let elapsed = now.duration_since(*start).as_secs_f32();
+            let deltas = windows.iter().map(|(id, generation)| {
+                format!("{id}:{}", generation.saturating_sub(*previous_windows.get(id).unwrap_or(generation)))
+            }).collect::<Vec<_>>().join(",");
+            log::info!(
+                "Diagnóstico vídeo: captura ventana (id:imágenes en {:.1}s) [{}], codificadas {}, compositor {:.1} fps",
+                elapsed, deltas, encoded.saturating_sub(*previous_encoded), stats.render_fps,
+            );
+            *trace = Some((now, encoded, windows));
+        } else if trace.is_none() {
+            *trace = Some((now, encoded, windows));
         }
     }
 

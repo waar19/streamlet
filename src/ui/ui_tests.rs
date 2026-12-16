@@ -1656,6 +1656,12 @@ fn open_wizard(
     cx: &mut TestAppContext,
 ) -> (Entity<MainView>, Entity<super::setup_wizard::SetupWizard>, gpui_kit::VisualTestContext) {
     let (handle, main) = open(cx);
+    main.update(cx, |m, _| {
+        let twitch = m.config.destinations.iter_mut().find(|d| d.platform == Platform::Twitch).unwrap();
+        twitch.server = "rtmp://127.0.0.1:9/live".into();
+        twitch.key = "test".into();
+        twitch.enabled = true;
+    });
     let wizard = cx
         .update_window(handle, |_, window, cx| {
             let wizard = super::setup_wizard::open(main.downgrade(), window, cx);
@@ -1738,6 +1744,29 @@ fn applying_while_live_changes_nothing() {
     config.vertical.bitrate_kbps = 1000;
     super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
     assert_eq!(config.vertical.bitrate_kbps, 1000, "uno más bajo se respeta");
+}
+
+#[test]
+fn wizard_resizes_horizontal_sources_without_changing_vertical_layout() {
+    use crate::config::{Layout, Source};
+    use crate::setup::recommend::{Activities, Hardware, recommend};
+    let mut config = Config::default();
+    config.video.width = 1920;
+    config.video.height = 1080;
+    let mut source = Source::new("Juego", SourceKind::Color { rgb: 0 }, (1920, 1080));
+    source.x = 30.0;
+    source.y = -60.0;
+    source.vertical = Some(Layout { x: 50.0, y: 70.0, w: 500.0, h: 900.0, crop: Crop::default(), visible: true });
+    let vertical = source.vertical;
+    config.scenes[0].sources.push(source);
+    let mut rec = recommend(&Hardware::default(), None, &[], 160, Activities { game: false, music: false });
+    rec.width = 1280;
+    rec.height = 720;
+
+    super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
+    let result = &config.scenes[0].sources[0];
+    assert_eq!((result.x, result.y, result.w, result.h), (20.0, -40.0, 1280.0, 720.0));
+    assert_eq!(result.vertical, vertical);
 }
 
 #[gpui_kit::test]
@@ -1859,6 +1888,10 @@ fn the_wizard_fits_every_window_size_and_zoom(cx: &mut TestAppContext) {
     for ((width, height), zoom) in [((1040., 640.), 1.0), ((1040., 640.), 1.5), ((1366., 768.), 1.25), ((1920., 1080.), 0.8), ((1920., 1080.), 1.5)] {
         let mut config = test_config();
         config.ui.zoom = zoom;
+        let twitch = config.destinations.iter_mut().find(|d| d.platform == Platform::Twitch).unwrap();
+        twitch.server = "rtmp://127.0.0.1:9/live".into();
+        twitch.key = "test".into();
+        twitch.enabled = true;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(width), px(height)) })),
             ..WindowOptions::default()

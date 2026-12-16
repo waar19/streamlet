@@ -6,9 +6,9 @@
 use super::main_view::MainView;
 use super::twitch::status_box;
 use super::{AppIcon, palette};
-use crate::config::{Config, Platform};
+use crate::config::{Config, Platform, RecordQuality};
 use crate::i18n::tr;
-use crate::setup::recommend::{Activities, Hardware, Recommendation, Speed, recommend};
+use crate::setup::recommend::{Activities, Hardware, Recommendation, Speed, recommend_with_saved_upload};
 use crate::setup::speed::Progress;
 use crate::setup::system::SystemInfo;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,6 +19,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
 
 const STEPS: usize = 3;
 
@@ -37,6 +38,8 @@ pub struct SetupWizard {
     test: TestState,
     stop: Option<Arc<AtomicBool>>,
     activities: Activities,
+    record_only: bool,
+    selected_destinations: HashSet<u64>,
     /// Resultado de «Aplicar».
     applied: Option<Result<(), String>>,
     /// Cambia con cada prueba: lo que llegue de una anterior se descarta.
@@ -64,8 +67,7 @@ pub fn apply_recommendation(config: &mut Config, rec: &Recommendation, live: boo
         )
         .into());
     }
-    config.video.width = rec.width;
-    config.video.height = rec.height;
+    config.resize_main_canvas(rec.width, rec.height);
     config.video.fps = rec.fps;
     config.output.video_bitrate_kbps = rec.video_kbps;
     // La recomendación cuenta cada destino como una copia del principal: el
@@ -85,6 +87,12 @@ pub fn apply_recommendation(config: &mut Config, rec: &Recommendation, live: boo
 
 impl SetupWizard {
     fn new(main: WeakEntity<MainView>, cx: &mut Context<Self>) -> Self {
+        let selected_destinations: HashSet<u64> = main.upgrade().map(|m| {
+            m.read(cx).config.destinations.iter()
+                .filter(|d| d.enabled && d.is_configured())
+                .map(|d| d.id).collect()
+        }).unwrap_or_default();
+        let record_only = selected_destinations.is_empty();
         // Las pruebas no prueban la GPU de verdad: usan `fake_system`.
         #[cfg(not(test))]
         cx.spawn(async move |this, cx| {
@@ -101,6 +109,8 @@ impl SetupWizard {
             test: TestState::Idle,
             stop: None,
             activities: Activities { game: true, music: true },
+            record_only,
+            selected_destinations,
             applied: None,
             run: 0,
             #[cfg(test)]
@@ -187,32 +197,37 @@ impl SetupWizard {
     }
 
     fn destinations(&self, cx: &App) -> Vec<Platform> {
+        if self.record_only { return Vec::new(); }
         self.main
             .upgrade()
-            .map(|m| m.read(cx).config.destinations.iter().filter(|d| d.enabled).map(|d| d.platform).collect())
+            .map(|m| m.read(cx).config.destinations.iter()
+                .filter(|d| d.is_configured() && self.selected_destinations.contains(&d.id))
+                .map(|d| d.platform).collect())
             .unwrap_or_default()
     }
 
     /// El servidor del primer destino activo con una URL válida: la latencia
     /// se mide contra él (es por donde irá el directo).
     fn probe_target(&self, cx: &App) -> crate::setup::speed::ProbeTarget {
+        if self.record_only { return None; }
         let main = self.main.upgrade()?;
         let config = &main.read(cx).config;
         config
             .destinations
             .iter()
-            .filter(|d| d.enabled)
+            .filter(|d| d.is_configured() && self.selected_destinations.contains(&d.id))
             .find_map(|d| crate::engine::rtmp::parse_url(d.server.trim()).ok())
             .map(|url| (url.host, url.port))
     }
 
     pub fn recommendation(&self, cx: &App) -> Recommendation {
         let audio = self.main.upgrade().map_or(160, |m| m.read(cx).config.output.audio_bitrate_kbps);
-        recommend(&self.hardware(), self.speed(), &self.destinations(cx), audio, self.activities)
+        let saved = self.main.upgrade().and_then(|m| m.read(cx).config.network.upload_kbps);
+        recommend_with_saved_upload(&self.hardware(), if self.record_only { None } else { self.speed() }, if self.record_only { None } else { saved }, &self.destinations(cx), audio, self.activities)
     }
 
     pub fn start_test(&mut self, cx: &mut Context<Self>) {
-        if self.is_live(cx) {
+        if self.record_only || self.is_live(cx) {
             return;
         }
         self.stop_test();
@@ -264,12 +279,46 @@ impl SetupWizard {
 
     fn apply(&mut self, cx: &mut Context<Self>) {
         let rec = self.recommendation(cx);
+        let record_only = self.record_only;
+        let selected = self.selected_destinations.clone();
         let Some(main) = self.main.upgrade() else { return };
         let result = main.update(cx, |m, cx| {
             let live = m.is_live();
-            let result = apply_recommendation(&mut m.config, &rec, live);
+            let before = (m.config.video.width, m.config.video.height, m.config.video.fps);
+            let result = if live {
+                Err(tr("Detén la emisión y la grabación para aplicar estos ajustes.", "Stop streaming and recording to apply these settings.").into())
+            } else if record_only {
+                m.config.resize_main_canvas(rec.width, rec.height);
+                m.config.video.fps = rec.fps;
+                if m.config.output.record_quality == RecordQuality::SameAsStream {
+                    m.config.output.record_quality = RecordQuality::High;
+                }
+                for d in &mut m.config.destinations { d.enabled = false; }
+                Ok(())
+            } else if selected.is_empty() {
+                Err(tr("Elige al menos un destino conectado.", "Choose at least one connected destination.").into())
+            } else {
+                let result = apply_recommendation(&mut m.config, &rec, false);
+                if result.is_ok() {
+                    for d in &mut m.config.destinations { d.enabled = d.is_configured() && selected.contains(&d.id); }
+                }
+                result
+            };
             if result.is_ok() {
+                let destinations = m.config.destinations.iter().filter(|d| d.enabled).map(|d| d.platform.label()).collect::<Vec<_>>().join(" + ");
+                log::info!(
+                    "Asistente aplicado: uso={}, destinos={}, lienzo={}×{}@{} → {}×{}@{}, vídeo={} kbps, subida={} kbps",
+                    if record_only { "solo grabar" } else { "emitir" },
+                    destinations,
+                    before.0, before.1, before.2,
+                    m.config.video.width, m.config.video.height, m.config.video.fps,
+                    m.config.output.video_bitrate_kbps,
+                    m.config.network.upload_kbps.unwrap_or(0),
+                );
                 m.video_changed(cx);
+                if before.0 != m.config.video.width || before.1 != m.config.video.height {
+                    m.scene_changed(cx);
+                }
                 m.settings_changed(cx);
             }
             result
@@ -338,7 +387,7 @@ fn resolution(width: u32, height: u32, fps: u32) -> String {
 }
 
 impl SetupWizard {
-    fn hardware_step(&self, cx: &App) -> Div {
+    fn hardware_step(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let Some(info) = &self.system else {
             return v_flex().child(div().text_sm().text_color(muted).child(tr("Revisando tu equipo…", "Checking your computer…")));
@@ -353,6 +402,10 @@ impl SetupWizard {
             trf!("{} · {} núcleos", "{} · {} cores", info.cpu, info.cores)
         };
         let encoder = info.encoder.clone().unwrap_or_else(|| tr("Procesador (x264): no hay codificador por hardware", "Processor (x264): no hardware encoder").into());
+        let connected: Vec<_> = self.main.upgrade().map(|m| m.read(cx).config.destinations.iter()
+            .filter(|d| d.is_configured())
+            .map(|d| (d.id, d.name.clone(), d.platform))
+            .collect()).unwrap_or_default();
         v_flex()
             .gap_2()
             .child(row(tr("Sistema", "System"), os, cx))
@@ -363,9 +416,47 @@ impl SetupWizard {
             .children(info.notes.iter().map(|note| {
                 status_box(palette::warn(), cx).child(div().flex_1().min_w_0().text_xs().child(note.clone()))
             }))
+            .child(div().pt_2().text_sm().font_medium().child(tr("¿Para qué usarás Streamlet?", "How will you use Streamlet?")))
+            .child(Switch::new("setup-record-only").small()
+                .label(tr("Solo grabar", "Record only"))
+                .checked(self.record_only)
+                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    this.stop_test();
+                    this.test = TestState::Idle;
+                    this.applied = None;
+                    this.record_only = *on || this.selected_destinations.is_empty();
+                    cx.notify();
+                })))
+            .child(div().text_sm().font_medium().child(tr("Destinos conectados", "Connected destinations")))
+            .children(connected.into_iter().map(|(id, name, platform)| {
+                Switch::new(format!("setup-destination-{id}"))
+                    .small()
+                    .label(format!("{} · {name}", platform.label()))
+                    .checked(!self.record_only && self.selected_destinations.contains(&id))
+                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                        this.stop_test();
+                        this.test = TestState::Idle;
+                        this.applied = None;
+                        if *on { this.selected_destinations.insert(id); } else { this.selected_destinations.remove(&id); }
+                        this.record_only = this.selected_destinations.is_empty();
+                        cx.notify();
+                    }))
+            }))
+            .when(self.main.upgrade().is_none_or(|m| !m.read(cx).config.destinations.iter().any(|d| d.is_configured())), |el| {
+                el.child(div().text_xs().text_color(muted).child(tr(
+                    "Conecta Twitch o Kick en Ajustes → Emisión para incluirlos aquí.",
+                    "Connect Twitch or Kick in Settings → Stream to include them here.",
+                )))
+            })
     }
 
     fn connection_step(&self, cx: &mut Context<Self>) -> Div {
+        if self.record_only {
+            return v_flex().gap_2().child(div().text_sm().child(tr(
+                "Para grabar en este equipo no hace falta medir la subida. La recomendación usa el hardware detectado; la calidad del archivo no depende de Twitch ni de Kick.",
+                "Recording on this computer does not need an upload test. The recommendation uses the detected hardware; file quality does not depend on Twitch or Kick.",
+            )));
+        }
         let muted = cx.theme().muted_foreground;
         let running = matches!(self.test, TestState::Running(_));
         let live = self.is_live(cx);
@@ -393,6 +484,7 @@ impl SetupWizard {
         let activity = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Activities, bool), cx: &mut Context<Self>| {
             Switch::new(id).small().label(label).checked(on).on_change(cx.listener(move |this, on: &bool, _, cx| {
                 set(&mut this.activities, *on);
+                this.applied = None;
                 cx.notify();
             }))
         };
@@ -456,15 +548,15 @@ impl SetupWizard {
             );
         }
         let rec = self.recommendation(cx);
-        let (current, current_kbps, current_encoder, dests) = self.main.upgrade().map_or_else(Default::default, |m| {
+        let (current, current_kbps, current_encoder) = self.main.upgrade().map_or_else(Default::default, |m| {
             let c = &m.read(cx).config;
             (
                 resolution(c.video.width, c.video.height, c.video.fps),
                 c.output.video_bitrate_kbps,
                 c.output.encoder.label().to_string(),
-                c.destinations.iter().filter(|d| d.enabled).count(),
             )
         });
+        let dests = self.destinations(cx).len();
         let change = |now: String, then: String| if now == then { then } else { format!("{now}  →  {then}") };
         let usage = match rec.upload_budget_mbps {
             Some(budget) => trf!(
@@ -484,26 +576,31 @@ impl SetupWizard {
         let applied = self.applied.clone();
         v_flex()
             .gap_2()
+            .child(row(tr("Uso", "Use"), if self.record_only { tr("Solo grabar", "Record only").into() } else { self.destinations(cx).iter().map(|p| p.label()).collect::<Vec<_>>().join(" + ") }, cx))
             .child(row(tr("Resolución", "Resolution"), change(current, resolution(rec.width, rec.height, rec.fps)), cx))
-            .child(row(
+            .when(self.record_only, |el| el.child(row(tr("Calidad de grabación", "Recording quality"), self.main.upgrade().map_or(RecordQuality::High, |m| {
+                let quality = m.read(cx).config.output.record_quality;
+                if quality == RecordQuality::SameAsStream { RecordQuality::High } else { quality }
+            }).label().to_string(), cx)))
+            .when(!self.record_only, |el| el.child(row(
                 tr("Bitrate de vídeo", "Video bitrate"),
                 change(format!("{current_kbps} kbps"), format!("{} kbps", rec.video_kbps)),
                 cx,
-            ))
-            .child(row(tr("Codificador", "Encoder"), change(current_encoder, rec.encoder.label().to_string()), cx))
-            .child(row(
+            )))
+            .when(!self.record_only, |el| el.child(row(tr("Codificador", "Encoder"), change(current_encoder, rec.encoder.label().to_string()), cx)))
+            .when(!self.record_only, |el| el.child(row(
                 tr("Bitrate dinámico", "Dynamic bitrate"),
                 if rec.dynamic_bitrate { tr("Activado", "On") } else { tr("Desactivado", "Off") },
                 cx,
-            ))
+            )))
             .child(row(
                 tr("Equipo modesto", "Modest computer"),
                 if rec.light_mode { tr("Activado", "On") } else { tr("No hace falta", "Not needed") },
                 cx,
             ))
-            .child(div().pt_1().text_sm().text_color(muted).child(usage))
+            .when(!self.record_only, |el| el.child(div().pt_1().text_sm().text_color(muted).child(usage)))
             .children(rec.warnings.iter().map(|w| status_box(palette::warn(), cx).child(div().flex_1().min_w_0().text_xs().child(w.clone()))))
-            .when(!rec.forecast.is_empty(), |el| {
+            .when(!self.record_only && !rec.forecast.is_empty(), |el| {
                 el.child(
                     v_flex()
                         .debug_selector(|| "setup-forecast".into())
@@ -535,8 +632,8 @@ impl Render for SetupWizard {
         // se ven, también en la ventana mínima con el zoom al máximo.
         let body_max = (window.viewport_size().height - px(BODY_RESERVED)).max(px(160.));
         let (title, body) = match self.step {
-            0 => (tr("Tu equipo", "Your computer"), self.hardware_step(cx)),
-            1 => (tr("Tu conexión", "Your connection"), self.connection_step(cx)),
+            0 => (tr("Tu equipo y destinos", "Your computer and destinations"), self.hardware_step(cx)),
+            1 => (if self.record_only { tr("Grabación", "Recording") } else { tr("Tu conexión", "Your connection") }, self.connection_step(cx)),
             _ => (tr("Lo que te recomendamos", "What we recommend"), self.recommendation_step(cx)),
         };
         let step = self.step;
