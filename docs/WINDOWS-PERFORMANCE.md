@@ -157,6 +157,43 @@ Después repetir en Twitch privado, con IP remota anotada y orden alternado.
 No usar sólo el promedio de kbps: puede subir mientras el espectador recibe
 cuadros demasiado tarde.
 
+### Primera medición local (16-12-2026)
+
+Se añadió `scripts/bench-windows-network.ps1` y un proxy RTMP local en
+`scripts/bench-windows-proxy.rs`. En cuatro pasadas consecutivas de 100 s,
+con el mismo exe, vídeo de relleno, NVENC, 1280×720 a 30 fps y objetivo de
+2800 kbps, el proxy limitó el envío a 6 Mbps durante 30 s, 2 Mbps durante
+30 s y 6 Mbps el resto. Orden: fijo, dinámico, dinámico, fijo. El receptor
+fue ffmpeg dentro de WSL; no se usaron Twitch, Kick ni una clave real.
+
+| Modo | Máxima cola de aplicación | Desbordamientos | Bytes recibidos | Vuelta p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Fijo 1 | 98,8 % | 4 | 33,9 MB | 4,32 ms |
+| Dinámico 1 | 26,9 % | 0 | 28,5 MB | 4,84 ms |
+| Dinámico 2 | 25,9 % | 0 | 28,9 MB | 4,92 ms |
+| Fijo 2 | 96,2 % | 5 | 34,5 MB | 5,05 ms |
+
+En las dos pasadas dinámicas, al entrar en el tramo de 2 Mbps el Governor
+bajó de 2800 a 1564/1671 kbps. Con la cola despejada volvió a subir hasta
+2322/2375 kbps **antes de terminar ese tramo**, y tuvo que recortar otra vez.
+Tras recuperar el límite de 6 Mbps, acabó a 2089/2137 kbps: permaneció por
+debajo del objetivo durante el resto de estas pasadas. Esto demuestra una
+oscilación y una recuperación conservadora en **este perfil controlado**;
+no cuantifica la calidad visual percibida en Twitch. La etapa de codificación
+se mantuvo cerca de 30 fps y la vuelta p95 fue inferior a 5,1 ms en las cuatro
+pasadas, de modo que estas colas no requieren un atraso sostenido del códec.
+
+Las trazas de estas pasadas están en `target/bench-windows-network/` (no se
+versionan). `MIDULIVE_TCP_TRACE=1` registra el destino IP, la cola por destino
+y la duración de `flush_pending`; en producción normal no activa estas trazas.
+El proxy es un techo de lectura en loopback: su RTT fue 0 ms y no modela
+pérdidas, variación de Starlink, TCP hacia una ingesta real ni el coste del
+juego/captura D3D11. La comparación muestra una ventaja del control dinámico
+para evitar desbordamientos **y** una oportunidad para mejorar la recuperación;
+no prueba que ese ajuste mejore un directo real. El siguiente control debe
+añadir RTT/variación y luego comparar una emisión privada con la misma IP,
+escena y códec antes de cambiar el Governor.
+
 Referencias: [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/screen-capture),
 [GStreamer d3d11screencapturesrc](https://gstreamer.freedesktop.org/documentation/d3d11/d3d11screencapturesrc.html),
 [GStreamer nvd3d11h264enc](https://gstreamer.freedesktop.org/documentation/nvcodec/nvd3d11h264enc.html),

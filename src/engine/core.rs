@@ -2457,17 +2457,24 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
     let mut audio_kbps = 0;
     for pipeline in session.pipelines.iter().flatten() {
         if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
-            all.extend(b.queue_samples());
+            let samples = b.queue_samples();
+            if super::rtmp::tracing() {
+                let statuses = b.statuses();
+                for s in &samples {
+                    let (write_age_ms, last_write_us) = statuses.iter().find(|status| status.id == s.id)
+                        .map_or((0, 0), |status| status.write_trace());
+                    log::info!(
+                        "COLA {:.3} {} {} id={} escritura_en_curso_ms={} ultima_escritura_us={}",
+                        s.fill, s.overflows, s.video_bytes, s.id, write_age_ms, last_write_us,
+                    );
+                }
+            }
+            all.extend(samples);
             audio_kbps = pipeline.info.audio_kbps;
         }
     }
     if !all.is_empty() {
         inner.link.lock().observe(&all, audio_kbps, now);
-    }
-    if super::rtmp::tracing() {
-        for s in &all {
-            log::info!("COLA {:.3} {} {}", s.fill, s.overflows, s.video_bytes);
-        }
     }
     for pipeline in session.pipelines.iter().flatten() {
         let Some(governor) = &pipeline.governor else { continue };

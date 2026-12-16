@@ -486,6 +486,9 @@ impl RtmpClient {
                 )
             )
         })?;
+        if tracing() && let Ok(peer) = sock.peer_addr() {
+            log::info!("RTMP conectado a {peer}");
+        }
         sock.set_nodelay(true).ok();
         sock.set_read_timeout(Some(IO_TIMEOUT))?;
         sock.set_write_timeout(Some(SEND_STALL))?;

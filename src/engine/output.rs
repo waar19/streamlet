@@ -33,6 +33,9 @@ pub struct DestStatus {
     pub name: String,
     delivery: Mutex<Delivery>,
     video_bytes_sent: AtomicU64,
+    /// Sólo en modo de traza: permite ver una escritura aún bloqueada.
+    write_started: Mutex<Option<Instant>>,
+    last_write_us: AtomicU64,
     pub dropped_frames: AtomicU64,
     /// Fotogramas de vídeo recibidos para este destino, enviados o descartados.
     pub total_frames: AtomicU64,
@@ -88,6 +91,8 @@ impl DestStatus {
             name: dest.name.clone(),
             delivery: Mutex::new(Delivery::new(DestState::Connecting)),
             video_bytes_sent: AtomicU64::new(0),
+            write_started: Mutex::new(None),
+            last_write_us: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             total_frames: AtomicU64::new(0),
             kbps: AtomicU32::new(0),
@@ -96,6 +101,10 @@ impl DestStatus {
 
     pub fn state(&self) -> DestState {
         self.delivery.lock().state.clone()
+    }
+    pub(super) fn write_trace(&self) -> (u64, u64) {
+        let age_ms = self.write_started.lock().as_ref().map_or(0, |t| t.elapsed().as_millis() as u64);
+        (age_ms, self.last_write_us.load(Ordering::Relaxed))
     }
     fn set(&self, state: DestState) {
         *self.delivery.lock() = Delivery::new(state);
@@ -692,7 +701,15 @@ impl Worker {
                             (self.request_keyframe)(Some(pkt.track), KeyframeNeed::Now);
                         }
                     }
-                    match client.flush_pending() {
+                    let tracing = super::rtmp::tracing();
+                    if tracing {
+                        *self.status.write_started.lock() = Some(Instant::now());
+                    }
+                    let sent = client.flush_pending();
+                    if tracing && let Some(started) = self.status.write_started.lock().take() {
+                        self.status.last_write_us.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                    match sent {
                         Ok(n) => {
                             window_bytes += n as u64;
                             self.status.video_bytes_sent.fetch_add(video_bytes, Ordering::Relaxed);
