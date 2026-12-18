@@ -49,7 +49,7 @@ Download `streamlet_…_amd64.deb` from [Releases](https://github.com/waar19/str
 sudo apt install ./streamlet_*_amd64.deb
 ```
 
-`apt` also installs the GStreamer plugins, PipeWire and the screen-sharing portal the app needs. The package in Releases is for Ubuntu 26.04 or later (x86-64). On an older release, build the package yourself, and it works on that release:
+`apt` also installs the GStreamer plugins, PipeWire and the screen-sharing portal the app needs. The package in Releases is for Ubuntu 24.04 or later (x86-64). On an older release, build the package yourself, and it works on that release:
 
 ```sh
 git clone https://github.com/waar19/streamlet && cd streamlet
