@@ -7,8 +7,10 @@ name: Windows
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
-    branches: [linux-port-phase0]
+    branches: [main, linux-port-phase0]
 
 permissions:
   contents: write

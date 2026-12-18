@@ -262,7 +262,7 @@ Sólo se publica el `.deb`. En otras (Fedora, Arch…) habría que instalar los 
 
 ## La comprobación de GitHub
 
-`.github/workflows/windows.yml` compila en cada push a `linux-port-phase0`: pasa las pruebas de `midulive-platform`, crea los paquetes de Windows, arranca la app, y la instala y desinstala. Tarda unos 27 minutos. No compila Linux ni pasa las pruebas de `midulive`.
+`.github/workflows/windows.yml` compila en los pull requests hacia `main` y en cada push a `main` o `linux-port-phase0`: pasa las pruebas de `midulive-platform`, crea los paquetes de Windows, arranca la app, y la instala y desinstala. Tarda unos 27 minutos. No compila Linux ni pasa las pruebas de `midulive`.
 
 **No publica nada.** Crear la etiqueta tampoco la lanza. Si se lanza **a mano sobre una etiqueta**, sustituye los archivos de Windows de esa release por los suyos, que no son los que se probaron: no lo hagas.
 
