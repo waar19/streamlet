@@ -3,6 +3,9 @@
 //! Sus capas no entran en la salida común del lienzo: `compose_at` las aparta y
 //! el bucle de render las pone encima de una copia del frame que sólo reciben
 //! los codificadores de Twitch (y el preview, donde la interfaz las marca).
+//!
+//! Linux tiene una copia en `engine/linux/twitch_alerts.rs` y las tarjetas en
+//! `engine/linux/cards.rs`: si cambias algo aquí, cámbialo también allí.
 
 use super::*;
 use crate::config::{TwitchAlert, TwitchAlertEvent, TwitchAlertStyle};
@@ -178,6 +181,7 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
     let icon = match alert.event {
         TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
         TwitchAlertEvent::Gift => "🎁",
+        TwitchAlertEvent::Follow => "💜",
     };
     let title = text_block(&format!("{icon} {}", alert.title.trim()), &title_font, style.rgb);
     let dims = |block: &TextBlock| (block.extent.size.width.ceil(), block.extent.size.height.ceil());

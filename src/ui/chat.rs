@@ -25,10 +25,6 @@ pub(super) const EVENT_BATCH: usize = 64;
 /// Mensajes de cada plataforma que reciben las fuentes «Chat»: más de los que caben.
 const FEED_LINES: usize = 50;
 
-/// Cuando este moderador menciona al canal, quiere avisar de algo: su mensaje se
-/// destaca y queda fijado si deja de verse.
-const MODERATOR: &str = "pheralb";
-const MENTION: &str = "@midudev";
 /// Lo que tarda en quitarse solo un aviso fijado, desde que llega.
 pub const ALERT_TIME: Duration = Duration::from_secs(120);
 
@@ -96,13 +92,20 @@ pub struct Message {
 }
 
 impl Message {
-    /// Aviso del moderador al canal.
-    pub fn is_alert(&self) -> bool {
-        self.name.trim_start_matches('@').eq_ignore_ascii_case(MODERATOR)
+    /// Un moderador que menciona al canal (`@nombre`, uno de `mentions`) quiere
+    /// avisar de algo: su mensaje se destaca y queda fijado si deja de verse.
+    pub fn is_alert(&self, mentions: &[String]) -> bool {
+        let moderator = self.badges.iter().any(|b| match b {
+            Badge::Moderator => true,
+            Badge::Twitch((set, _)) => set == "moderator",
+            _ => false,
+        });
+        moderator
             && self
                 .text
                 .split(|c: char| !(c.is_alphanumeric() || c == '@' || c == '_'))
-                .any(|word| word.eq_ignore_ascii_case(MENTION))
+                .filter_map(|word| word.strip_prefix('@'))
+                .any(|word| mentions.iter().any(|name| word.eq_ignore_ascii_case(name.trim_start_matches('@'))))
     }
 }
 
@@ -111,7 +114,30 @@ enum Picture {
     Loading,
     /// La del panel y el archivo, para la tarjeta del directo.
     Ready(Arc<Image>, Arc<[u8]>),
-    Failed,
+    /// Falló al descargarse: se vuelve a probar si el emoji sale otra vez
+    /// pasado `PICTURE_RETRY` (un corte de red no lo deja sin imagen para siempre).
+    Failed(std::time::Instant),
+}
+
+const PICTURE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hay que (volver a) descargar la imagen de un emoji.
+fn picture_wanted(picture: Option<&Picture>, now: std::time::Instant) -> bool {
+    match picture {
+        None => true,
+        Some(Picture::Failed(at)) => now.saturating_duration_since(*at) >= PICTURE_RETRY,
+        Some(Picture::Loading | Picture::Ready(..)) => false,
+    }
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn a_failed_emote_is_retried_after_a_while() {
+    let now = std::time::Instant::now();
+    assert!(picture_wanted(None, now));
+    assert!(!picture_wanted(Some(&Picture::Loading), now));
+    assert!(!picture_wanted(Some(&Picture::Failed(now)), now + std::time::Duration::from_secs(5)));
+    assert!(picture_wanted(Some(&Picture::Failed(now)), now + PICTURE_RETRY));
 }
 
 pub enum Line {
@@ -149,6 +175,11 @@ pub struct Chat {
     twitch_badges: bool,
     /// Alertas para las fuentes «Alertas de Twitch».
     twitch_alerts: twitch_alerts::AlertQueue,
+    /// Plataformas cuyos mensajes nuevos no entran (emitiendo, las que no
+    /// tienen un destino activo). Lo que ya está se queda.
+    hidden: Vec<Platform>,
+    /// Nombres del canal propio (Twitch, Kick): un moderador que los menciona avisa.
+    mentions: Vec<String>,
 }
 
 impl Chat {
@@ -167,7 +198,13 @@ impl Chat {
             zoom: ui.chat_zoom,
             twitch_badges: ui.twitch_badges,
             twitch_alerts: Default::default(),
+            hidden: Vec::new(),
+            mentions: Vec::new(),
         }
+    }
+
+    pub fn set_mentions(&mut self, mentions: Vec<String>) {
+        self.mentions = mentions;
     }
 
     pub fn set_look(&mut self, ui: &UiSettings, cx: &mut Context<Self>) {
@@ -201,9 +238,21 @@ impl Chat {
 
     /// Añade varios mensajes en una sola operación sobre la lista virtual y un
     /// único `notify` (evita O(N) re-mediciones y notificaciones en raids).
+    pub fn set_hidden(&mut self, hidden: Vec<Platform>, cx: &mut Context<Self>) {
+        if self.hidden != hidden {
+            self.hidden = hidden;
+            cx.notify();
+        }
+    }
+
     pub fn push_batch(&mut self, incoming: impl IntoIterator<Item = Line>, cx: &mut Context<Self>) {
         let mut added = 0usize;
         for line in incoming {
+            if let Line::Message(message) = &line
+                && self.hidden.contains(&message.platform)
+            {
+                continue;
+            }
             if let Line::Message(message) = &line {
                 for emote in &message.emotes {
                     self.load_picture(&emote.url, cx);
@@ -212,7 +261,7 @@ impl Chat {
             let key = self.next_key;
             self.next_key += 1;
             if let Line::Message(message) = &line
-                && message.is_alert()
+                && message.is_alert(&self.mentions)
             {
                 self.alerts.push((key, message.clone()));
                 cx.spawn(async move |this, cx| {
@@ -249,7 +298,7 @@ impl Chat {
 
     /// Pasa los últimos mensajes a las fuentes «Chat» (que sólo trabajan si se ven).
     fn update_feeds(&self) {
-        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES)];
+        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::Kick, FEED_LINES), (Platform::YouTube, FEED_LINES)];
         let mut messages = Vec::new();
         for line in self.lines.iter().rev().filter(|line| !line.deleted) {
             let Line::Message(message) = &line.line else { continue };
@@ -352,7 +401,7 @@ impl Chat {
                     Picture::Ready(_, file) => Some((emote.range.clone(), file.clone())),
                     // Sin bytes: se deja el hueco.
                     Picture::Loading => Some((emote.range.clone(), Arc::default())),
-                    Picture::Failed => None,
+                    Picture::Failed(_) => None,
                 })
                 .collect(),
         }
@@ -360,7 +409,7 @@ impl Chat {
 
     /// Descarga la imagen de un emoji la primera vez que aparece.
     fn load_picture(&mut self, url: &str, cx: &mut Context<Self>) {
-        if self.pictures.contains_key(url) {
+        if !picture_wanted(self.pictures.get(url), std::time::Instant::now()) {
             return;
         }
         self.pictures.insert(url.to_string(), Picture::Loading);
@@ -376,7 +425,7 @@ impl Chat {
                     log::warn!("Emoji del chat: {e:#}");
                     // Se queda su texto, que ocupa otro ancho.
                     this.scroller.update(cx, |s, cx| s.remeasure(cx));
-                    Picture::Failed
+                    Picture::Failed(std::time::Instant::now())
                 });
                 this.pictures.insert(url.clone(), picture);
                 if this.on_stream_copy.as_ref().is_some_and(|m| m.emotes.iter().any(|e| e.url == url)) {
@@ -658,7 +707,7 @@ fn rich_text(chat: &Chat, name: Option<Div>, pieces: Vec<(Piece<'_>, bool)>, act
                     img(image.clone()).size(emote_size).object_fit(ObjectFit::Contain).into_any_element()
                 }
                 Some(Picture::Loading) => div().size(emote_size).into_any_element(),
-                Some(Picture::Failed) | None => word(code).into_any_element(),
+                Some(Picture::Failed(_)) | None => word(code).into_any_element(),
             },
         };
         div().max_w_full().when(space, |d| d.mr(space_width)).child(el)
@@ -710,7 +759,7 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
     let paid = message.super_chat.as_ref().filter(|_| !line.deleted);
     // Los avisos del moderador y los mensajes especiales van sobre un fondo de su color.
     let tint: Option<Hsla> = match label {
-        _ if !line.deleted && message.is_alert() => Some(palette::warn()),
+        _ if !line.deleted && message.is_alert(&chat.mentions) => Some(palette::warn()),
         label => label.map(|label| rgb(label.color).into()),
     };
     let key = line.key;
@@ -897,15 +946,22 @@ mod tests {
     }
 
     #[test]
-    fn alerts_are_mentions_from_the_moderator() {
-        let alert = |name: &str, text: &str| {
-            Message { name: name.into(), text: text.into(), ..message(vec![], None) }.is_alert()
+    fn alerts_are_mentions_from_a_moderator() {
+        let mentions = ["brako".to_string()];
+        let alert = |badges: Vec<Badge>, text: &str| {
+            Message { text: text.into(), ..message(badges, None) }.is_alert(&mentions)
         };
-        assert!(alert("pheralb", "@midudev no se te oye"));
-        assert!(alert("@Pheralb", "oye, @MiduDev: el micro"));
-        assert!(!alert("pheralb", "hola midudev"));
-        assert!(!alert("pheralb", "mirad @midudev_fan"));
-        assert!(!alert("otro", "@midudev hola"));
+        let twitch_mod = || vec![Badge::Twitch(("moderator".into(), "1".into()))];
+        assert!(alert(vec![Badge::Moderator], "@brako no se te oye"));
+        assert!(alert(twitch_mod(), "oye, @Brako: el micro"));
+        assert!(!alert(twitch_mod(), "hola brako"));
+        assert!(!alert(twitch_mod(), "mirad @brako_fan"));
+        assert!(!alert(vec![], "@brako hola"), "sólo los moderadores");
+        assert!(!alert(vec![Badge::Twitch(("subscriber".into(), "1".into()))], "@brako hola"));
+        assert!(
+            !Message { text: "@brako".into(), ..message(vec![Badge::Moderator], None) }.is_alert(&[]),
+            "sin canal conectado no hay a quién mencionar"
+        );
     }
 
     #[test]

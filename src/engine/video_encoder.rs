@@ -572,6 +572,12 @@ impl VideoEncoder {
         self.ctx.failed.load(Ordering::Relaxed)
     }
 
+    /// VideoToolbox no pierde frames en una cola propia: los que no llegan
+    /// se cuentan como fallidos.
+    pub fn frames_dropped(&self) -> u64 {
+        0
+    }
+
     /// Veces que se ha recreado la sesión de VideoToolbox.
     #[cfg(test)]
     fn rebuilds(&self) -> u64 {

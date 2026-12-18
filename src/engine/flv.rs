@@ -217,6 +217,7 @@ fn decode_props(data: &mut &[u8], depth: u32) -> Option<Vec<(String, Amf)>> {
 
 // ---------- Cuerpos de tag ----------
 
+#[derive(Clone, Copy, Debug)]
 pub struct StreamInfo {
     pub width: u32,
     pub height: u32,
@@ -255,7 +256,7 @@ pub fn metadata_body(info: &StreamInfo) -> Vec<u8> {
         ("audiosamplesize".into(), Amf::Number(16.0)),
         ("stereo".into(), Amf::Bool(true)),
         ("audiocodecid".into(), Amf::Number(10.0)),
-        ("encoder".into(), Amf::str("Midulive")),
+        ("encoder".into(), Amf::str(crate::APP_NAME)),
     ])
     .encode(&mut body);
     body

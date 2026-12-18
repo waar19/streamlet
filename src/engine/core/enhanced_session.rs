@@ -87,7 +87,7 @@ impl Session {
                 .collect();
             let size = pipeline
                 .or(recording)
-                .map(|p| (p.info.width, p.info.height))
+                .map(|p| p.render)
                 .or_else(|| self.enhanced.as_ref().and_then(|e| e.canvases[i]))?;
             if pipeline.is_none() && recording.is_none() && tracks.is_empty() {
                 return None;
@@ -95,7 +95,7 @@ impl Session {
             let encoders = pipeline
                 .into_iter()
                 .chain(recording)
-                .map(|p| (p.encoder.clone(), 1, false))
+                .map(|p| (p.encoder.clone(), p.divisor, false))
                 .chain(tracks)
                 .collect();
             Some((encoders, size))
@@ -410,6 +410,7 @@ impl Engine {
         if let Some(e) = session.and_then(|s| s.enhanced.as_ref()) {
             for t in &e.tracks {
                 stats.frames_failed += t.encoder.frames_failed();
+                stats.frames_dropped += t.encoder.frames_dropped();
                 stats.encoders.push(EncoderStatus {
                     canvas: t.canvas,
                     kind: t.kind,
@@ -537,7 +538,7 @@ pub(super) mod tests {
 
     /// Acepta `cuts + 1` publicaciones; las `cuts` primeras se cortan al recibir
     /// la señal del emisor devuelto.
-    fn fake_publications(
+    pub(crate) fn fake_publications(
         mut resume: Option<mpsc::Receiver<()>>, cuts: usize,
     ) -> (u16, mpsc::Receiver<Message>, mpsc::Sender<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

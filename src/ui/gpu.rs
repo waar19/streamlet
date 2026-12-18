@@ -14,6 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Window
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[cfg(target_os = "macos")]
 const BATTERY_SETTINGS: &str = "x-apple.systempreferences:com.apple.Battery-Settings.extension";
 
 fn color(level: Level, _cx: &App) -> Hsla {
@@ -39,7 +40,10 @@ pub fn status_item(main: &Entity<MainView>, cx: &App) -> Stateful<Div> {
     let found = findings(s, m.config.output.encoder);
     let level = gpu::level(&found);
     let text = match (&s.gpu.renderer, s.gpu.utilization) {
+        #[cfg(target_os = "macos")]
         (Renderer::Failed, _) => tr("GPU: sin Metal", "GPU: no Metal").to_string(),
+        #[cfg(not(target_os = "macos"))]
+        (Renderer::Failed, _) => tr("GPU: sin compositor", "GPU: no compositor").to_string(),
         (_, Some(u)) => trf!("GPU {u:.0} %", "GPU {u:.0}%"),
         (_, None) => "GPU".to_string(),
     };
@@ -119,6 +123,7 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
                 .child(div().text_color(color(level, cx)).child(summary)),
         )
         .child(stages(s, configured, cx))
+        .children(detected(s, cx))
         .when(!found.is_empty(), |el| {
             el.child(v_flex().gap_2().children(
                 found.into_iter().enumerate().map(|(ix, f)| finding_card(ix, f, main, cx)),
@@ -128,10 +133,17 @@ fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(tr(
-                    "Captura, composición, preview y codificación comparten buffers de GPU (IOSurface): el vídeo no pasa por la CPU mientras todo esté en verde.",
-                    "Capture, compositing, preview and encoding share GPU buffers (IOSurface): video never goes through the CPU while everything is green.",
-                )),
+                .child(if cfg!(target_os = "macos") {
+                    tr(
+                        "Captura, composición, preview y codificación comparten buffers de GPU (IOSurface): el vídeo no pasa por la CPU mientras todo esté en verde.",
+                        "Capture, compositing, preview and encoding share GPU buffers (IOSurface): video never goes through the CPU while everything is green.",
+                    )
+                } else {
+                    tr(
+                        "Lo detectado es lo que el driver acepta ahora mismo (sesión de prueba de NVENC y perfiles de VA-API), no una suposición por el modelo.",
+                        "What is detected is what the driver accepts right now (a test NVENC session and VA-API profiles), not a guess from the model.",
+                    )
+                }),
         )
 }
 
@@ -149,9 +161,15 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             .when_some(level, |el, level| el.child(dot(level, cx)))
     };
     let (composition, composition_level) = match &s.gpu.renderer {
+        #[cfg(target_os = "macos")]
         Renderer::Metal { name, .. } => (format!("Metal · {name}"), Level::Ok),
+        #[cfg(not(target_os = "macos"))]
+        Renderer::Metal { name, .. } => (format!("wgpu · {name}"), Level::Ok),
         Renderer::Pending => (tr("Sin componer todavía", "Not compositing yet").into(), Level::Ok),
+        #[cfg(target_os = "macos")]
         Renderer::Failed => (tr("Sin GPU: no se pudo crear el dispositivo Metal", "No GPU: could not create the Metal device").into(), Level::Bad),
+        #[cfg(not(target_os = "macos"))]
+        Renderer::Failed => (tr("Todavía no en Linux", "Not on Linux yet").into(), Level::Warn),
     };
     let encoder_rows: Vec<Div> = if s.encoders.is_empty() {
         let level = if configured == EncoderKind::H264Software { Level::Warn } else { Level::Ok };
@@ -175,15 +193,56 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             .collect()
     };
     let usage = match (s.gpu.utilization, s.gpu.utilization_avg) {
-        (Some(u), Some(avg)) => (trf!("{u:.0} % en todo el sistema", "{u:.0}% system-wide"), Some(if avg >= gpu::BUSY_PERCENT { Level::Warn } else { Level::Ok })),
+        (Some(u), Some(avg)) => (
+            if cfg!(target_os = "macos") {
+                trf!("{u:.0} % en todo el sistema", "{u:.0}% system-wide")
+            } else {
+                trf!("{u:.0} % en la GPU del compositor", "{u:.0}% on the compositor's GPU")
+            },
+            Some(if avg >= gpu::BUSY_PERCENT { Level::Warn } else { Level::Ok }),
+        ),
         _ => (tr("No disponible", "Not available").to_string(), None),
     };
     let thermal = match s.gpu.thermal {
         Thermal::Nominal => ("Normal", Level::Ok),
         Thermal::Fair => (tr("Algo elevada", "Slightly elevated"), Level::Ok),
-        Thermal::Serious => (tr("Alta: macOS reduce el rendimiento", "High: macOS reduces performance"), Level::Warn),
-        Thermal::Critical => (tr("Crítica: macOS reduce mucho el rendimiento", "Critical: macOS greatly reduces performance"), Level::Bad),
+        Thermal::Serious => (
+            crate::i18n::tr_os(
+                ["Alta: macOS reduce el rendimiento", "High: macOS reduces performance"],
+                ["Alta: una GPU baja su frecuencia", "High: a GPU lowers its clock"],
+            ),
+            Level::Warn,
+        ),
+        Thermal::Critical => (
+            crate::i18n::tr_os(
+                ["Crítica: macOS reduce mucho el rendimiento", "Critical: macOS greatly reduces performance"],
+                ["Crítica: una GPU está en su límite", "Critical: a GPU is at its limit"],
+            ),
+            Level::Bad,
+        ),
     };
+    let macos = cfg!(target_os = "macos");
+    // Linux: la temperatura que se ve es la de la GPU del compositor; el nivel,
+    // el de la más caliente.
+    #[cfg(not(target_os = "macos"))]
+    let linux_rows = {
+        let temperature = match s.gpu.compositor_device().and_then(|d| d.temperature) {
+            Some(t) => format!("{t:.0} °C · {}", thermal.0),
+            None => thermal.0.to_string(),
+        };
+        let profile = s.gpu.power_profile.as_deref().map(|p| {
+            let name = match p {
+                "low-power" => tr("Ahorro de energía", "Power saver").to_string(),
+                "balanced" => tr("Equilibrado", "Balanced").to_string(),
+                "performance" => tr("Rendimiento", "Performance").to_string(),
+                other => other.to_string(),
+            };
+            row(tr("Perfil de energía", "Power profile"), name, Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }))
+        });
+        [Some(row(tr("Temperatura", "Temperature"), temperature, Some(thermal.1))), profile]
+    };
+    #[cfg(target_os = "macos")]
+    let linux_rows: [Option<Div>; 0] = [];
     v_flex()
         .text_sm()
         .child(row(tr("Composición", "Compositing"), composition, Some(composition_level)))
@@ -194,14 +253,124 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
         ))
         .children(encoder_rows)
         .child(row(tr("Uso de GPU", "GPU usage"), usage.0, usage.1))
-        .child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1)))
-        .child(row(
-            tr("Bajo consumo", "Low Power Mode"),
-            if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
-            Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
-        ))
+        // Temperatura y bajo consumo como los da macOS; en Linux, `linux_rows`.
+        .when(macos, |el| {
+            el.child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1))).child(row(
+                tr("Bajo consumo", "Low Power Mode"),
+                if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
+                Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
+            ))
+        })
+        .children(linux_rows.into_iter().flatten())
 }
 
+/// Linux: qué codificador por hardware se usaría para lo elegido en Ajustes.
+#[cfg(not(target_os = "macos"))]
+fn encoder_name(kind: EncoderKind, _status: Option<&EncoderStatus>) -> String {
+    let Some(codec) = gpu::hardware_codec(kind) else {
+        return tr("x264 por software (CPU)", "x264 software (CPU)").into();
+    };
+    match ::platform::hw::report() {
+        None => trf!("{} por hardware · detectando…", "Hardware {} · detecting…", codec.label()),
+        Some(report) => match report.best_encoder(codec) {
+            Some((gpu, encoder)) => format!("{} {} · {}", encoder.api.label(), codec.label(), gpu.name),
+            None => trf!("{} por hardware · no disponible", "Hardware {} · not available", codec.label()),
+        },
+    }
+}
+
+/// Las GPUs detectadas: en macOS no hace falta (el compositor dice la suya).
+#[cfg(target_os = "macos")]
+fn detected(_s: &Stats, _cx: &App) -> Option<Div> {
+    None
+}
+
+/// Linux: las GPUs detectadas, con lo que codifica y decodifica cada una.
+#[cfg(not(target_os = "macos"))]
+fn detected(s: &Stats, cx: &App) -> Option<Div> {
+    Some(detected_list(s, cx))
+}
+
+/// Linux: «Uso 12 % · NVENC 0 % · 56 °C · 2010 MHz · 3,5 W», o que está en reposo.
+#[cfg(not(target_os = "macos"))]
+fn live_line(d: &::platform::gpu_monitor::Sample) -> String {
+    if d.asleep {
+        return tr("En reposo para ahorrar energía", "Asleep to save power").into();
+    }
+    let percent = |label: &str, v: Option<f32>| v.map(|v| format!("{label} {v:.0} %"));
+    [
+        percent(tr("Uso", "Usage"), d.utilization),
+        percent("NVENC", d.encoder),
+        percent("NVDEC", d.decoder),
+        d.temperature.map(|t| format!("{t:.0} °C")),
+        d.clock_mhz.map(|c| format!("{c} MHz")),
+        d.power_w.map(|w| format!("{w:.1} W")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detected_list(s: &Stats, cx: &App) -> Div {
+    let theme = cx.theme();
+    let title = div().text_xs().text_color(theme.muted_foreground).child(tr("Hardware detectado", "Detected hardware"));
+    let Some(report) = ::platform::hw::report() else {
+        return v_flex().gap_1().child(title).child(div().text_sm().child(tr("Detectando GPUs y códecs…", "Detecting GPUs and codecs…")));
+    };
+    let list = |codecs: Vec<String>| if codecs.is_empty() { tr("nada", "nothing").to_string() } else { codecs.join(", ") };
+    let gpus = report.gpus.iter().map(|g| {
+        let encodes = list(
+            g.encoders
+                .iter()
+                .map(|e| {
+                    let ten = if e.ten_bit == Some(true) { " 10-bit" } else { "" };
+                    format!("{} {}{ten}", e.api.label(), e.codec.label())
+                })
+                .collect(),
+        );
+        let decodes = list(g.decoders.iter().map(|c| c.label().to_string()).collect());
+        let level = if g.encoders.is_empty() { Level::Warn } else { Level::Ok };
+        let live = s.gpu.devices.iter().find(|d| d.pci == g.pci).map(live_line).filter(|l| !l.is_empty());
+        v_flex()
+            .gap_0p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(dot(level, cx))
+                    .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(if g.primary {
+                        format!("{} · {}", g.driver, tr("principal", "primary"))
+                    } else {
+                        g.driver.clone()
+                    })),
+            )
+            .when_some(live, |el, live| el.child(div().text_xs().child(live)))
+            .child(div().text_xs().child(trf!("Codifica: {encodes}", "Encodes: {encodes}")))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(trf!("Decodifica: {decodes}", "Decodes: {decodes}")))
+            .children(g.notes.iter().map(|n| div().text_xs().text_color(palette::warn()).child(n.clone())))
+    });
+    let software = if report.x264 {
+        tr("x264 (software): instalado", "x264 (software): installed")
+    } else {
+        tr("x264 (software): no instalado", "x264 (software): not installed")
+    };
+    v_flex()
+        .gap_1()
+        .child(title)
+        .children(gpus)
+        .when(report.gpus.is_empty(), |el| {
+            el.child(div().text_sm().child(tr("No se encontró ninguna GPU con nodo de render (/dev/dri).", "No GPU with a render node (/dev/dri) was found.")))
+        })
+        .child(div().pt_1().text_xs().text_color(theme.muted_foreground).child(software))
+}
+
+#[cfg(target_os = "macos")]
 fn encoder_name(kind: EncoderKind, status: Option<&EncoderStatus>) -> String {
     let base = match kind {
         EncoderKind::H264Hardware => "VideoToolbox H.264",
@@ -231,7 +400,13 @@ fn finding_card(ix: usize, f: Finding, main: &Entity<MainView>, cx: &App) -> Div
         let main = main.clone();
         let (label, icon) = match fix {
             Fix::UseHardwareEncoder => (tr("Usar H.264 por hardware", "Use hardware H.264"), IconName::Cpu),
-            Fix::OpenBatterySettings => (tr("Abrir ajustes de batería", "Open battery settings"), IconName::ExternalLink),
+            Fix::OpenBatterySettings => (
+                crate::i18n::tr_os(
+                    ["Abrir ajustes de batería", "Open battery settings"],
+                    ["Abrir ajustes de energía", "Open power settings"],
+                ),
+                IconName::ExternalLink,
+            ),
             Fix::OpenVideoSettings => (tr("Ajustes de vídeo", "Video settings"), IconName::Settings),
         };
         Button::new(("gpu-fix", ix)).small().outline().icon(icon).label(label).on_click(move |_, window, cx| {
@@ -271,7 +446,17 @@ pub(super) fn apply(fix: Fix, main: &Entity<MainView>, window: &mut Window, cx: 
                 m.settings_changed(cx);
             });
         }
+        #[cfg(target_os = "macos")]
         Fix::OpenBatterySettings => cx.open_url(BATTERY_SETTINGS),
+        // GNOME: Configuración → Energía, donde se cambia el perfil.
+        #[cfg(not(target_os = "macos"))]
+        Fix::OpenBatterySettings => {
+            match std::process::Command::new("gnome-control-center").arg("power").spawn() {
+                // Se espera en otro hilo para que no quede un proceso zombi.
+                Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                Err(e) => log::warn!("No se pudo abrir Configuración → Energía: {e}"),
+            }
+        }
         Fix::OpenVideoSettings => {
             window.close_dialog(cx);
             // Pestañas de Ajustes: Emisión, Salida, Vídeo, Audio, Grabación.

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://github.com/waar19/streamlet/raw/linux-port-phase0/docs/streamlet-icon.png" width="128" height="128" alt="Streamlet icon">
+  <img src="docs/streamlet-icon.png" width="128" height="128" alt="Streamlet icon">
 </p>
 
 <h1 align="center">Streamlet</h1>
@@ -14,18 +14,16 @@
   &nbsp;·&nbsp;
   <a href="#windows-preview">Windows preview</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/waar19/streamlet/blob/linux-port-phase0/docs/GUIDE.md">Guide</a>
+  <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/waar19/streamlet/blob/linux-port-phase0/docs/DEVELOPMENT.md#linux-work-in-progress">Build from source</a>
+  <a href="docs/DEVELOPMENT.md#linux-work-in-progress">Build from source</a>
 </p>
 
 <p align="center">
-  <img src="https://github.com/waar19/streamlet/raw/linux-port-phase0/docs/streamlet-screenshot.png" alt="Streamlet's main window with an empty scene, the sources, the audio mixer and the destinations">
+  <img src="docs/streamlet-screenshot.png" alt="Streamlet's main window with an empty scene, the sources, the audio mixer and the destinations">
 </p>
 
 Based on Midulive by midudev (https://github.com/midudev/midulive). Streamlet is a modified version that runs on Linux; it is not the official Midulive and midudev does not endorse it.
-
-> Streamlet's code lives in the [`linux-port-phase0`](https://github.com/waar19/streamlet/tree/linux-port-phase0) branch. This `main` branch still holds the original Midulive code it started from.
 
 ## Features
 
@@ -88,7 +86,7 @@ To update, close Streamlet, delete the old `Streamlet` folder and extract the ne
 
 ### Without installing
 
-To run it without installing, see [Development](https://github.com/waar19/streamlet/blob/linux-port-phase0/docs/DEVELOPMENT.md#linux-work-in-progress). Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Platform credentials](https://github.com/waar19/streamlet/blob/linux-port-phase0/docs/DEVELOPMENT.md#platform-credentials).
+To run it without installing, see [Development](docs/DEVELOPMENT.md#linux-work-in-progress). Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Platform credentials](docs/DEVELOPMENT.md#platform-credentials).
 
 ## Thanks
 
@@ -96,9 +94,9 @@ To midudev, who wrote Midulive and shared it as free software: Streamlet is that
 
 ## License
 
-Streamlet is free software under the [GNU GPL v3](https://github.com/waar19/streamlet/blob/linux-port-phase0/LICENSE), with Midulive's two [additional terms](https://github.com/waar19/streamlet/blob/linux-port-phase0/NOTICE.md):
+Streamlet is free software under the [GNU GPL v3](LICENSE), with Midulive's two [additional terms](NOTICE.md):
 
 - **Credit**: anything built from it must say *"Based on Midulive by midudev"* in its About window.
-- **Name and icon**: modified versions need their own name and icon. See [TRADEMARKS.md](https://github.com/waar19/streamlet/blob/linux-port-phase0/TRADEMARKS.md).
+- **Name and icon**: modified versions need their own name and icon. See [TRADEMARKS.md](TRADEMARKS.md).
 
-Third-party notices are in [THIRD_PARTY_LICENSES.md](https://github.com/waar19/streamlet/blob/linux-port-phase0/THIRD_PARTY_LICENSES.md). Platform logos are trademarks of their owners.
+Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Platform logos are trademarks of their owners.

@@ -166,10 +166,26 @@ fn preflight_lists_what_to_fix() {
     assert!(preflight_problems(&config, true, &[(id, FrameHealth::Missing)])[0].contains("no muestra imagen"));
     assert!(preflight_problems(&config, true, &[(id, FrameHealth::Ok)]).is_empty());
 
+    // Una página que no carga: la dirección o, fuera de Mac, el navegador.
+    let page = config.new_source("Alertas", SourceKind::Browser(Default::default()));
+    let page_id = page.id;
+    config.scenes[0].sources.push(page);
+    let problems = preflight_problems(&config, true, &[(page_id, FrameHealth::Missing)]);
+    assert!(problems[0].contains("«Alertas»") && problems[0].contains("dirección"), "{problems:?}");
+    #[cfg(not(target_os = "macos"))]
+    assert!(problems[0].contains("Chrome"), "{problems:?}");
+
     let kick = config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap();
     kick.enabled = true;
     let problems = preflight_problems(&config, true, &[]);
     assert_eq!(problems, ["Kick: falta la clave de emisión."]);
+
+    let kick = config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap();
+    kick.key = "clave".into();
+    kick.server = "htps://mal".into();
+    let problems = preflight_problems(&config, true, &[]);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("Kick: La URL debe empezar por rtmp://") && problems[0].contains("no se emitirá"), "{problems:?}");
 }
 
 #[test]

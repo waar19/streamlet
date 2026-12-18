@@ -33,6 +33,9 @@ pub struct DestStatus {
     pub name: String,
     delivery: Mutex<Delivery>,
     video_bytes_sent: AtomicU64,
+    /// Sólo en modo de traza: permite ver una escritura aún bloqueada.
+    write_started: Mutex<Option<Instant>>,
+    last_write_us: AtomicU64,
     pub dropped_frames: AtomicU64,
     /// Fotogramas de vídeo recibidos para este destino, enviados o descartados.
     pub total_frames: AtomicU64,
@@ -88,6 +91,8 @@ impl DestStatus {
             name: dest.name.clone(),
             delivery: Mutex::new(Delivery::new(DestState::Connecting)),
             video_bytes_sent: AtomicU64::new(0),
+            write_started: Mutex::new(None),
+            last_write_us: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             total_frames: AtomicU64::new(0),
             kbps: AtomicU32::new(0),
@@ -96,6 +101,10 @@ impl DestStatus {
 
     pub fn state(&self) -> DestState {
         self.delivery.lock().state.clone()
+    }
+    pub(super) fn write_trace(&self) -> (u64, u64) {
+        let age_ms = self.write_started.lock().as_ref().map_or(0, |t| t.elapsed().as_millis() as u64);
+        (age_ms, self.last_write_us.load(Ordering::Relaxed))
     }
     fn set(&self, state: DestState) {
         *self.delivery.lock() = Delivery::new(state);
@@ -189,6 +198,25 @@ impl OutputWorkers {
         let mut workers = self.0.lock();
         workers.retain(|(w, _)| !w.is_finished());
         workers.push((worker, must_finish));
+    }
+
+    /// Espera (como mucho `limit`) a que cierren las conexiones de los destinos
+    /// detenidos, sin esperar a las grabaciones. Al reconectar con la misma
+    /// clave, Twitch y Kick se quedan con la publicación anterior si aún no ha
+    /// cerrado: la nueva conecta y envía, pero el directo no se ve.
+    /// Devuelve si cerraron todas a tiempo.
+    pub fn wait_network(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let closing = self.0.lock().iter().any(|(w, must_finish)| !must_finish && !w.is_finished());
+            if !closing {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Se llama después de detener todas las salidas, sin cerrojos de la sesión.
@@ -544,24 +572,25 @@ impl Worker {
     }
 
     fn run(self) {
-        let mut attempt = 0u32;
+        let mut retries = Retries::default();
         while !self.stopped() {
-            let error = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
+            let (error, refused, published) = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
                 Ok(client) => {
-                    attempt = 0;
+                    let since = Instant::now();
                     match self.publish(client) {
                         Exit::Stopped => break,
-                        Exit::Error(error) => error,
+                        Exit::Error(error) => (error, false, Some(since.elapsed())),
                     }
                 }
                 // `{:#}` incluye la causa (p. ej. clave incorrecta, DNS, TLS).
-                Err(error) => format!("{error:#}"),
+                Err(error) => (format!("{error:#}"), error.downcast_ref::<super::rtmp::Refused>().is_some(), None),
             };
             // Una caída larga reintenta cada 10 s: el registro no anota todos.
-            if attempt < 12 || attempt.is_multiple_of(30) {
-                log::warn!("[{}] {error} (intento {})", self.status.name, attempt + 1);
+            if retries.attempt < 12 || retries.attempt.is_multiple_of(30) {
+                log::warn!("[{}] {error} (intento {})", self.status.name, retries.attempt + 1);
             }
-            if !self.wait_before_retry(&mut attempt, error) {
+            let next = retries.after_error(refused, published, self.auto_reconnect, self.max_attempts);
+            if !self.wait_before_retry(retries.attempt, next, error) {
                 break;
             }
         }
@@ -572,19 +601,20 @@ impl Worker {
     }
 
     /// Espera con backoff descartando paquetes. Devuelve false si hay que abandonar.
-    fn wait_before_retry(&self, attempt: &mut u32, error: String) -> bool {
-        *attempt += 1;
+    fn wait_before_retry(&self, attempt: u32, next: Next, error: String) -> bool {
         self.status.kbps.store(0, Ordering::Relaxed);
-        let give_up = !self.auto_reconnect || self.max_attempts.is_some_and(|max| *attempt > max);
-        if give_up {
-            self.status.set(DestState::Failed(error));
-            // push() ya no encola. Libera los paquetes de la conexión anterior
-            // aunque la salida siga figurando en el panel hasta el fin del directo.
-            while self.rx.try_recv().is_ok() {}
-            return false;
-        }
-        self.status.set(DestState::Reconnecting { attempt: *attempt, error });
-        let until = Instant::now() + retry_delay(*attempt);
+        let delay = match next {
+            Next::Retry(delay) => delay,
+            Next::GiveUp => {
+                self.status.set(DestState::Failed(error));
+                // push() ya no encola. Libera los paquetes de la conexión anterior
+                // aunque la salida siga figurando en el panel hasta el fin del directo.
+                while self.rx.try_recv().is_ok() {}
+                return false;
+            }
+        };
+        self.status.set(DestState::Reconnecting { attempt, error });
+        let until = Instant::now() + delay;
         loop {
             if self.stopped() {
                 return false;
@@ -671,7 +701,15 @@ impl Worker {
                             (self.request_keyframe)(Some(pkt.track), KeyframeNeed::Now);
                         }
                     }
-                    match client.flush_pending() {
+                    let tracing = super::rtmp::tracing();
+                    if tracing {
+                        *self.status.write_started.lock() = Some(Instant::now());
+                    }
+                    let sent = client.flush_pending();
+                    if tracing && let Some(started) = self.status.write_started.lock().take() {
+                        self.status.last_write_us.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                    match sent {
                         Ok(n) => {
                             window_bytes += n as u64;
                             self.status.video_bytes_sent.fetch_add(video_bytes, Ordering::Relaxed);
@@ -713,6 +751,42 @@ impl Worker {
 /// Backoff del reintento `attempt` (desde 1): 1, 2, 4, 8 y luego cada 10 s.
 /// Un directo caído pierde espectadores a cada segundo: en cuanto vuelve el
 /// servidor (o la red) se reconecta como mucho 10 s después. En los tests, ms.
+/// Una publicación que dura esto se da por buena: el siguiente corte vuelve a
+/// reintentar enseguida. Una que cae antes sigue esperando cada vez más.
+const STEADY: Duration = Duration::from_secs(30);
+/// Rechazos seguidos del servidor (clave o aplicación) antes de rendirse.
+const REFUSALS: u32 = 3;
+
+/// Cuándo volver a intentarlo y cuándo dar un destino por perdido.
+#[derive(Default)]
+struct Retries {
+    attempt: u32,
+    refusals: u32,
+}
+
+enum Next {
+    Retry(Duration),
+    GiveUp,
+}
+
+impl Retries {
+    /// `refused`: el servidor rechazó la conexión o la publicación (clave
+    /// incorrecta…). `published`: cuánto duró la publicación, si la hubo.
+    fn after_error(&mut self, refused: bool, published: Option<Duration>, auto_reconnect: bool, max: Option<u32>) -> Next {
+        if published.is_some_and(|d| d >= STEADY) {
+            self.attempt = 0;
+        }
+        if refused {
+            self.refusals += 1;
+        } else if published.is_some() {
+            self.refusals = 0;
+        }
+        self.attempt += 1;
+        let give_up = !auto_reconnect || max.is_some_and(|max| self.attempt > max) || self.refusals >= REFUSALS;
+        if give_up { Next::GiveUp } else { Next::Retry(retry_delay(self.attempt)) }
+    }
+}
+
 fn retry_delay(attempt: u32) -> Duration {
     let units = (1u64 << attempt.saturating_sub(1).min(4)).min(10);
     if cfg!(test) { Duration::from_millis(units) } else { Duration::from_secs(units) }
@@ -736,6 +810,83 @@ mod tests {
     use super::*;
     use crate::config::Platform;
     use crossbeam_channel::bounded;
+
+    fn delay(next: Next) -> Duration {
+        match next {
+            Next::Retry(d) => d,
+            Next::GiveUp => panic!("se rindió"),
+        }
+    }
+
+    #[test]
+    fn a_refused_key_gives_up_after_three_tries() {
+        let mut r = Retries::default();
+        assert!(matches!(r.after_error(true, None, true, None), Next::Retry(_)));
+        assert!(matches!(r.after_error(true, None, true, None), Next::Retry(_)));
+        assert!(matches!(r.after_error(true, None, true, None), Next::GiveUp));
+    }
+
+    #[test]
+    fn network_errors_never_give_up() {
+        let mut r = Retries::default();
+        for _ in 0..500 {
+            delay(r.after_error(false, None, true, None));
+        }
+    }
+
+    #[test]
+    fn a_publication_in_between_forgives_refusals() {
+        let mut r = Retries::default();
+        delay(r.after_error(true, None, true, None));
+        delay(r.after_error(true, None, true, None));
+        delay(r.after_error(false, Some(Duration::from_secs(1)), true, None));
+        delay(r.after_error(true, None, true, None));
+        delay(r.after_error(true, None, true, None));
+    }
+
+    #[test]
+    fn a_quick_drop_keeps_backing_off() {
+        let mut r = Retries::default();
+        let delays: Vec<_> = (0..6).map(|_| delay(r.after_error(false, Some(Duration::from_secs(2)), true, None))).collect();
+        assert!(delays.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(delays.last(), Some(&retry_delay(6)));
+        assert!(delays[5] > delays[0]);
+    }
+
+    #[test]
+    fn a_long_publication_resets_the_backoff() {
+        let mut r = Retries::default();
+        for _ in 0..6 {
+            delay(r.after_error(false, None, true, None));
+        }
+        assert_eq!(delay(r.after_error(false, Some(STEADY), true, None)), retry_delay(1));
+    }
+
+    #[test]
+    fn without_auto_reconnect_the_first_error_is_final() {
+        assert!(matches!(Retries::default().after_error(false, None, false, None), Next::GiveUp));
+        let mut r = Retries::default();
+        delay(r.after_error(false, None, true, Some(2)));
+        delay(r.after_error(false, None, true, Some(2)));
+        assert!(matches!(r.after_error(false, None, true, Some(2)), Next::GiveUp));
+    }
+
+    #[test]
+    fn a_reconnect_waits_for_old_connections_but_not_for_recordings() {
+        let workers = OutputWorkers::default();
+        let (_hold, recording_blocks) = std::sync::mpsc::channel::<()>();
+        workers.track(std::thread::spawn(move || {
+            let _ = recording_blocks.recv();
+        }));
+        workers.track_network(std::thread::spawn(|| std::thread::sleep(Duration::from_millis(200))));
+        let started = Instant::now();
+        assert!(workers.wait_network(Duration::from_secs(2)), "la conexión vieja cerró");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(200), "esperó al cierre: {took:?}");
+        assert!(took < Duration::from_secs(1), "no esperó a la grabación: {took:?}");
+        workers.track_network(std::thread::spawn(|| std::thread::sleep(Duration::from_secs(5))));
+        assert!(!workers.wait_network(Duration::from_millis(100)), "con plazo agotado avisa");
+    }
 
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {

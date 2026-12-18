@@ -6,12 +6,21 @@ mod dialogs;
 mod gpu;
 mod history;
 mod main_view;
+mod prompt;
 mod measured;
 mod meters;
+mod session_keys;
 mod settings;
+mod strain;
+mod setup_wizard;
 mod chat;
 mod live_panel;
+#[cfg(not(target_os = "macos"))]
+mod linux_preview;
+mod kick;
 mod twitch;
+mod updates;
+mod whats_new;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;
@@ -28,8 +37,9 @@ actions!(
     midulive,
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
+        BringToFront, BringForward, SendBackward, SendToBack, FitToCanvas,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel, ChatZoomIn, ChatZoomOut
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut, SaveClip, SaveShort, ToggleMic, StudioGoLive
     ]
 );
 
@@ -59,6 +69,8 @@ pub enum AppIcon {
     MessagesSquare,
     Send,
     LogIn,
+    SlidersVertical,
+    SlidersHorizontal,
     Wrench,
     BadgeCheck,
     MonitorUp,
@@ -98,6 +110,8 @@ impl AppIcon {
             AppIcon::MessagesSquare => "midulive/messages-square.svg",
             AppIcon::Send => "midulive/send.svg",
             AppIcon::LogIn => "midulive/log-in.svg",
+            AppIcon::SlidersVertical => "midulive/sliders-vertical.svg",
+            AppIcon::SlidersHorizontal => "midulive/sliders-horizontal.svg",
             AppIcon::Wrench => "midulive/wrench.svg",
             AppIcon::BadgeCheck => "midulive/badge-check.svg",
             AppIcon::MonitorUp => "midulive/monitor-up.svg",
@@ -128,7 +142,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "monitor", "window", "camera", "image", "type", "lock", "unlock", "volume", "volume-off", "mic-off",
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
-    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
+    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch", "sliders-vertical", "sliders-horizontal",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
@@ -183,9 +197,16 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
 /// Recursos de gpui-kit más los iconos propios incrustados en el binario.
 struct AppAssets;
 
+/// Iconos de Lucide que se piden con `lucide("…")` y no vienen en el lote de
+/// gpui-kit.
+const LUCIDE_EXTRA: &[(&str, &[u8])] = &[
+    ("icons/columns-2.svg", include_bytes!("../../resources/icons/columns-2.svg")),
+    ("icons/arrow-big-right.svg", include_bytes!("../../resources/icons/arrow-big-right.svg")),
+];
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).chain(LUCIDE_EXTRA).find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -262,56 +283,111 @@ fn apply_theme(cx: &mut App) {
         t.danger_hover = rgb(0xFF5A6A).into();
         t.danger_active = rgb(0xE5303F).into();
         t.slider_bar = palette::accent();
-        t.radius = px(6.);
-        t.radius_lg = px(10.);
+        // Esquinas suaves, como en macOS: controles a 8 px, superficies grandes
+        // (diálogos, menús, paneles) a 12 y la ventana a 12. En Linux la app
+        // dibuja su propio marco (decoración del cliente) y lo redondea; en macOS
+        // la ventana ya lo es y `window_radius` no se usa.
+        t.radius = px(8.);
+        t.radius_lg = px(12.);
+        t.window_radius = px(12.);
         t.font_size = px(13.);
     });
 }
 
-fn bind_keys(cx: &mut App) {
+/// La tecla de los atajos con otra detrás: ⌘ en macOS y Ctrl en los demás
+/// sistemas. `KeyBinding::new` no acepta «secondary», que depende del sistema.
+macro_rules! cmd {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $keys) } else { concat!("ctrl-", $keys) }
+    };
+}
+
+/// El atajo de la app para una acción que se puede cambiar; `None` si las
+/// teclas guardadas no se entienden (se avisa en el registro).
+fn shortcut_binding(action: crate::shortcuts::ShortcutAction, keys: &str, cx: &App) -> Option<KeyBinding> {
+    use crate::shortcuts::ShortcutAction as A;
+    let boxed: Box<dyn gpui_kit::Action> = match action {
+        A::ToggleStream => Box::new(ToggleStream),
+        A::ToggleRecord => Box::new(ToggleRecord),
+        A::ToggleMic => Box::new(ToggleMic),
+        A::SaveClip => Box::new(SaveClip),
+        // X, junto a la C: Ctrl+Mayús+V es «pegar sin formato» en muchas apps.
+        A::SaveShort => Box::new(SaveShort),
+        A::StudioGoLive => Box::new(StudioGoLive),
+    };
+    KeyBinding::load(keys, boxed, None, false, None, cx)
+        .map_err(|e| log::warn!("Atajo «{keys}» no válido: {e}"))
+        .ok()
+}
+
+fn is_shortcut_action(action: &dyn gpui_kit::Action) -> bool {
+    let any = action.as_any();
+    any.is::<ToggleStream>() || any.is::<ToggleRecord>() || any.is::<ToggleMic>() || any.is::<SaveClip>() || any.is::<SaveShort>()
+        || any.is::<StudioGoLive>()
+}
+
+/// Pone los atajos que se pueden cambiar (Ajustes → General), quitando los
+/// que hubiera: el resto (los de la app y los de los campos de texto) siguen.
+pub fn rebind_shortcuts(cx: &mut App, shortcuts: &crate::shortcuts::Shortcuts) {
+    let kept: Vec<KeyBinding> =
+        cx.key_bindings().borrow().bindings().filter(|b| !is_shortcut_action(b.action())).cloned().collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(kept);
+    let bindings: Vec<KeyBinding> =
+        shortcuts.active().into_iter().filter_map(|(action, keys)| shortcut_binding(action, &keys, cx)).collect();
+    cx.bind_keys(bindings);
+}
+
+fn bind_keys(cx: &mut App, shortcuts: &crate::shortcuts::Shortcuts) {
+    rebind_shortcuts(cx, shortcuts);
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
+        KeyBinding::new(cmd!("q"), Quit, None),
+        KeyBinding::new(cmd!(","), OpenSettings, None),
+        KeyBinding::new(cmd!("1"), Scene1, None),
+        KeyBinding::new(cmd!("2"), Scene2, None),
+        KeyBinding::new(cmd!("3"), Scene3, None),
+        KeyBinding::new(cmd!("4"), Scene4, None),
+        KeyBinding::new(cmd!("5"), Scene5, None),
+        KeyBinding::new(cmd!("6"), Scene6, None),
+        KeyBinding::new(cmd!("7"), Scene7, None),
+        KeyBinding::new(cmd!("8"), Scene8, None),
+        KeyBinding::new(cmd!("9"), Scene9, None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
+        KeyBinding::new(cmd!("+"), ChatZoomIn, None),
+        KeyBinding::new(cmd!("="), ChatZoomIn, None),
+        KeyBinding::new(cmd!("-"), ChatZoomOut, None),
         KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
         KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
         KeyBinding::new("left", NudgeLeft, Some("Midulive")),
         KeyBinding::new("right", NudgeRight, Some("Midulive")),
         KeyBinding::new("up", NudgeUp, Some("Midulive")),
         KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        // Orden de capas y ajuste de la fuente seleccionada. Con flechas y no con
+        // corchetes: en muchos teclados (el español, por ejemplo) «]» va con AltGr.
+        KeyBinding::new(cmd!("up"), BringForward, Some("Midulive")),
+        KeyBinding::new(cmd!("down"), SendBackward, Some("Midulive")),
+        KeyBinding::new(cmd!("shift-up"), BringToFront, Some("Midulive")),
+        KeyBinding::new(cmd!("shift-down"), SendToBack, Some("Midulive")),
+        KeyBinding::new(cmd!("f"), FitToCanvas, Some("Midulive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+        KeyBinding::new(cmd!("z"), Undo, Some("Midulive")),
+        KeyBinding::new(cmd!("shift-z"), Redo, Some("Midulive")),
+        KeyBinding::new(cmd!("y"), Redo, Some("Midulive")),
+        KeyBinding::new(cmd!("c"), CopyItem, Some("Midulive")),
+        KeyBinding::new(cmd!("v"), PasteItem, Some("Midulive")),
     ]);
 }
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+        Menu::new(crate::APP_NAME).items([
+            MenuItem::action(tr(concat!("Acerca de ", app_name!()), concat!("About ", app_name!())), ShowAbout),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+            MenuItem::action(tr(concat!("Salir de ", app_name!()), concat!("Quit ", app_name!())), Quit),
         ]),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),
@@ -323,6 +399,9 @@ pub fn set_menus(cx: &mut App) {
         Menu::new(tr("Emisión", "Stream")).items([
             MenuItem::action(tr("Iniciar / detener transmisión", "Start / Stop Streaming"), ToggleStream),
             MenuItem::action(tr("Iniciar / detener grabación", "Start / Stop Recording"), ToggleRecord),
+            MenuItem::action(tr("Guardar clip (último minuto)", "Save Clip (Last Minute)"), SaveClip),
+            MenuItem::action(tr("Guardar short (último minuto)", "Save Short (Last Minute)"), SaveShort),
+            MenuItem::action(tr("Silenciar / activar micrófono", "Mute / Unmute Microphone"), ToggleMic),
             MenuItem::separator(),
             MenuItem::action(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"), ToggleChatPanel),
         ]),
@@ -334,18 +413,21 @@ pub fn run() {
         |cx: &mut App| {
             gpui_kit::init(cx);
             apply_theme(cx);
-            bind_keys(cx);
+            // Las preguntas de confirmación, con el tema de la app (no blancas).
+            prompt::install(cx);
             // El idioma del sistema antes de cargar: una configuración nueva crea
             // su escena por defecto con el nombre en ese idioma.
             crate::i18n::apply(crate::i18n::Language::System);
             let config = Config::load();
             crate::i18n::apply(config.ui.language);
+            bind_keys(cx, &config.ui.shortcuts);
             set_menus(cx);
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1040.), px(640.))),
+                    window_min_size: Some(size(px(crate::config::UiSettings::MIN_WINDOW.0), px(crate::config::UiSettings::MIN_WINDOW.1))),
+                    app_id: Some(crate::APP_ID.into()),
                     titlebar: Some(TitlebarOptions {
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
@@ -355,7 +437,13 @@ pub fn run() {
                     ..TitleBar::window_options()
                 },
                 cx,
-                |window, cx| cx.new(|cx| main_view::Shell::new(config, window, cx)),
+                |window, cx| {
+                    // Antes de abrir las fuentes: el diálogo de captura del
+                    // escritorio sale delante de Streamlet, no escondido detrás.
+                    #[cfg(target_os = "linux")]
+                    ::platform::screencast::set_parent_window(&*window);
+                    cx.new(|cx| main_view::Shell::new(config, window, cx))
+                },
             );
             if let Err(error) = opened {
                 eprintln!("{}", trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}"));
@@ -431,4 +519,49 @@ mod tests {
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("zzzzzz"), None);
     }
+
+    /// Cada `lucide("…")` del código tiene su SVG: si falta, el botón sale sin
+    /// icono y cada repintado escribe un error en el registro.
+    #[core::prelude::v1::test]
+    fn every_lucide_icon_in_the_code_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![root];
+        let mut missing = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                const CALL: &str = "lucide(\"";
+                for (i, _) in text.match_indices(CALL) {
+                    let name: String = text[i + CALL.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let asset = format!("icons/{name}.svg");
+                    if !matches!(AppAssets.load(&asset), Ok(Some(_))) {
+                        missing.push(asset);
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "iconos que no existen: {missing:?}");
+    }
+}
+
+/// Aplica el zoom de la interfaz que cabe en la ventana tal como está (ver
+/// `UiSettings::zoom_for`).
+pub fn apply_zoom(ui: &crate::config::UiSettings, window: &mut Window, cx: &mut App) {
+    let view = window.viewport_size();
+    let current = window.ui_zoom();
+    let content = (f32::from(view.width) * current, f32::from(view.height) * current);
+    window.set_ui_zoom(ui.zoom_for(content), cx);
 }

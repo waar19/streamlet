@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+use crate::APP_NAME;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Las respuestas de la API de Twitch ocupan unos pocos KB.
@@ -120,6 +121,26 @@ pub enum Body<'a> {
     Json(&'a serde_json::Value),
 }
 
+/// Primera línea y cabeceras de una petición, sin la línea en blanco final.
+/// Un `User-Agent` o un `Accept` en `headers` sustituye al de la app (Kick
+/// sólo responde a un navegador).
+pub fn request_head(method: &str, host: &str, path: &str, headers: &[(&str, &str)]) -> String {
+    let given = |wanted: &str| headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(wanted));
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !given("user-agent") {
+        head.push_str(&format!("User-Agent: {APP_NAME}/{}\r\n", env!("CARGO_PKG_VERSION")));
+    }
+    if !given("accept") {
+        head.push_str("Accept: application/json\r\n");
+    }
+    for (name, value) in headers {
+        let clean_name: String = name.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        let clean_val: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        head.push_str(&format!("{clean_name}: {clean_val}\r\n"));
+    }
+    head
+}
+
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
     let (content_type, payload) = match body {
         Body::None => (None, Vec::new()),
@@ -131,18 +152,11 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
     for _ in 0..=5 {
         let (host, port, path) = split_url(&current_url)?;
         let same_host = host.eq_ignore_ascii_case(&origin_host);
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: close\r\n",
-            env!("CARGO_PKG_VERSION")
-        );
-        for (name, value) in headers {
-            if !same_host && name.eq_ignore_ascii_case("authorization") {
-                continue;
-            }
-            let clean_name: String = name.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-            let clean_val: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-            head.push_str(&format!("{clean_name}: {clean_val}\r\n"));
-        }
+        // La autorización no sigue a una redirección a otro servidor.
+        let kept: Vec<(&str, &str)> =
+            headers.iter().copied().filter(|(name, _)| same_host || !name.eq_ignore_ascii_case("authorization")).collect();
+        let mut head = request_head(method, host, path, &kept);
+        head.push_str("Connection: close\r\n");
         if let Some(content_type) = content_type {
             head.push_str(&format!("Content-Type: {content_type}\r\n"));
         }
@@ -192,14 +206,94 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
             && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = location
         {
-            current_url = if loc.starts_with('/') {
-                if port == 443 { format!("https://{host}{loc}") } else { format!("https://{host}:{port}{loc}") }
-            } else {
-                loc
-            };
+            current_url = redirect_url(host, port, loc);
             continue;
         }
         return Ok(resp);
+    }
+    bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
+}
+
+/// La URL a la que lleva una redirección (`Location` puede ser una ruta).
+fn redirect_url(host: &str, port: u16, location: String) -> String {
+    if !location.starts_with('/') {
+        location
+    } else if port == 443 {
+        format!("https://{host}{location}")
+    } else {
+        format!("https://{host}:{port}{location}")
+    }
+}
+
+/// Descarga un archivo grande (el instalador de una actualización) en trozos
+/// hacia `out`, sin guardarlo en memoria, hasta `max` bytes. Sigue
+/// redirecciones: GitHub sirve los archivos de una release desde otro
+/// servidor. `progress` recibe lo escrito y el total, si se conoce.
+pub fn download_to(url: &str, out: &mut dyn Write, max: u64, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<u64> {
+    let mut current_url = url.to_string();
+    for _ in 0..=5 {
+        let (host, port, path) = split_url(&current_url)?;
+        let mut head = request_head("GET", host, path, &[("Accept", "application/octet-stream")]);
+        head.push_str("Connection: close\r\n\r\n");
+        let mut stream = tls_connect(host, port, TIMEOUT)?;
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let mut chunk = vec![0u8; 64 * 1024];
+        let parsed = loop {
+            if let Some(h) = parse_head(&buf)? {
+                break h;
+            }
+            if buf.len() > 64 * 1024 {
+                bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => bail!("{}", tr("La conexión se cerró antes de recibir la respuesta", "The connection closed before the response arrived")),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
+            }
+        };
+        if matches!(parsed.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = parsed.location
+        {
+            current_url = redirect_url(host, port, loc);
+            continue;
+        }
+        if !(200..300).contains(&parsed.status) {
+            bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", parsed.status));
+        }
+        if parsed.chunked {
+            bail!("{}", tr("Descarga en trozos HTTP no admitida", "Chunked HTTP downloads aren't supported"));
+        }
+        let total = parsed.content_length.map(|len| len as u64);
+        if total.is_some_and(|len| len > max) {
+            bail!("{}", tr("Archivo demasiado grande", "File too large"));
+        }
+        let mut written = 0u64;
+        let mut write = |data: &[u8], written: &mut u64| -> Result<()> {
+            *written += data.len() as u64;
+            if *written > max {
+                bail!("{}", tr("Archivo demasiado grande", "File too large"));
+            }
+            out.write_all(data)?;
+            progress(*written, total);
+            Ok(())
+        };
+        write(&buf[parsed.body_start..], &mut written)?;
+        while total.is_none_or(|len| written < len) {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => write(&chunk[..n], &mut written)?,
+                // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
+            }
+        }
+        if total.is_some_and(|len| written != len) {
+            bail!("{}", tr("La descarga se cortó a medias", "The download was cut off halfway"));
+        }
+        out.flush()?;
+        return Ok(written);
     }
     bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
 }
@@ -385,5 +479,57 @@ mod network_tests {
         let png = download("https://static-cdn.jtvnw.net/badges/v1/5527c58c-fb7d-422d-b71b-f309dcb85cc1/2").unwrap();
         println!("badge: {} bytes", png.len());
         assert!(png.starts_with(b"\x89PNG"));
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    #[test]
+    fn custom_user_agent_replaces_the_apps() {
+        let head = request_head("GET", "kick.com", "/api/v2/channels/x", &[("User-Agent", "Mozilla/5.0 X")]);
+        assert_eq!(head.matches("User-Agent:").count(), 1);
+        assert!(head.contains("User-Agent: Mozilla/5.0 X\r\n"));
+    }
+
+    #[test]
+    fn default_user_agent_stays() {
+        let head = request_head("GET", "api.twitch.tv", "/helix/users", &[]);
+        assert!(head.contains(&format!("User-Agent: {APP_NAME}/")));
+        assert!(head.starts_with("GET /helix/users HTTP/1.1\r\nHost: api.twitch.tv\r\n"));
+    }
+
+    #[test]
+    fn custom_accept_replaces_the_default_and_headers_lose_line_breaks() {
+        let head = request_head("GET", "h", "/", &[("Accept", "text/html"), ("X-A", "b\r\nEvil: 1")]);
+        assert_eq!(head.matches("Accept:").count(), 1);
+        assert!(head.contains("Accept: text/html\r\n"));
+        assert!(head.contains("X-A: bEvil: 1\r\n"));
+    }
+}
+
+#[cfg(test)]
+mod kick_network_tests {
+    use super::*;
+
+    /// `cargo test -- --ignored kick_feed_is_reachable` (necesita red): el
+    /// primer paso del chat de Kick con este cliente.
+    #[test]
+    #[ignore]
+    fn kick_feed_is_reachable_with_the_apps_client() {
+        let ua = ("User-Agent", crate::kick::BROWSER_UA);
+        let origin = ("Origin", "https://kick.com");
+        let r = request("GET", "https://kick.com/api/v2/channels/xqc", &[ua], Body::None).unwrap();
+        assert_eq!(r.status, 200, "{}", r.error_message());
+        let id = r.json::<serde_json::Value>().unwrap()["id"].as_u64().unwrap();
+        let caps = serde_json::json!({"client": {"id": "00000000-0000-4000-8000-000000000001", "type": "web"},
+            "capabilities": {"accepted_providers": [{"provider": "centrifugo"}]}});
+        let url = format!("https://web.kick.com/api/v1/realtime/channels/{id}/chat/connection");
+        let r = request("POST", &url, &[ua, origin], Body::Json(&caps)).unwrap();
+        assert_eq!(r.status, 200, "{}", r.error_message());
+        let v: serde_json::Value = r.json().unwrap();
+        let wss = v["data"]["connections"][0]["credentials"]["url"].as_str().unwrap();
+        crate::ws::connect(wss, &[ua, origin], TIMEOUT).unwrap();
     }
 }

@@ -138,7 +138,15 @@ fn stream_shortcut_starts_and_stops_the_broadcast(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-shift-s");
     main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "⇧⌘S debe iniciar la transmisión"));
     cx.simulate_keystrokes("cmd-shift-s");
-    main.read_with(&cx, |m, _| assert!(!m.engine.is_streaming(), "⇧⌘S de nuevo la detiene"));
+    main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "⇧⌘S de nuevo no corta sin preguntar"));
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancelar");
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "cancelar sigue en directo"));
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_prompt_answer("Detener");
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| assert!(!m.engine.is_streaming(), "al confirmar se detiene"));
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -414,4 +422,229 @@ fn clicking_a_canvas_in_the_preview_edits_it(cx: &mut TestAppContext) {
     main.read_with(&cx, |m, _| assert_eq!(m.editing_canvas(), Canvas::Vertical));
     cx.simulate_click(horizontal.center(), Modifiers::default());
     main.read_with(&cx, |m, _| assert_eq!(m.editing_canvas(), Canvas::Main));
+}
+
+/// Una fuente del vertical más ancha que el lienzo (p. ej. una pantalla que lo
+/// rellena) saca sus tiradores por encima del horizontal: agarrarlos sigue
+/// editando el vertical en vez de saltar al otro lienzo.
+#[gpui_kit::test]
+fn a_handle_sticking_out_of_the_vertical_canvas_can_be_dragged(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (mut config, id) = config_with_box();
+    config.vertical.enabled = true;
+    let vertical_size = config.canvas_size(Canvas::Vertical);
+    // En el vertical, la caja sobresale 600 px por la izquierda.
+    let source = config.scenes[0].sources.iter_mut().find(|s| s.id == id).unwrap();
+    let mut view = source.view(Canvas::Vertical);
+    (view.x, view.y, view.w, view.h) = (-600., 660., 1680., 600.);
+    source.apply_view(Canvas::Vertical, view);
+    let main_layout = source.layout(Canvas::Main);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1320.), px(860.)),
+        })),
+        ..WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| {
+        m.set_editing(Canvas::Vertical, cx);
+        m.selected = Some(id);
+    });
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+    }
+    let rect = |canvas| shell.read_with(cx, |shell, cx| shell.preview_canvas_rect(canvas, cx)).expect("lienzo visible");
+    let (horizontal, vertical) = (rect(Canvas::Main), rect(Canvas::Vertical));
+    let grip = on_screen(vertical, vertical_size, -600., 960.);
+    assert!(horizontal.contains(&grip), "el tirador izquierdo cae sobre el horizontal: {grip:?} {horizontal:?}");
+
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let none = Modifiers::default();
+    let dragged = point(grip.x + px(20.), grip.y);
+    cx.simulate_mouse_down(grip, MouseButton::Left, none);
+    cx.simulate_mouse_move(dragged, Some(MouseButton::Left), none);
+    cx.simulate_mouse_up(dragged, MouseButton::Left, none);
+    main.read_with(&cx, |m, _| {
+        assert_eq!(m.editing_canvas(), Canvas::Vertical, "sigue editando el vertical");
+        assert_eq!(m.selected, Some(id), "y la misma fuente");
+        let s = m.source(id).unwrap();
+        assert!(s.x > -600. && s.w < 1680., "el tirador la estrecha por la izquierda: x={} w={}", s.x, s.w);
+        let stored = m.config.active_scene().sources.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(stored.layout(Canvas::Main), main_layout, "el horizontal no se toca");
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn right_clicking_the_preview_selects_and_opens_the_source_menu(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (config, id) = config_with_box();
+    let canvas = (config.video.width, config.video.height);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(1320.), px(860.)) })),
+        ..WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+    }
+    let rect = shell.read_with(cx, |shell, cx| shell.preview_video_rect(cx)).expect("preview laid out");
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let none = Modifiers::default();
+    let right_click = |cx: &mut VisualTestContext, at| {
+        cx.simulate_mouse_down(at, MouseButton::Right, none);
+        cx.simulate_mouse_up(at, MouseButton::Right, none);
+        cx.run_until_parked();
+    };
+
+    // Sobre la caja: queda elegida y se abre su menú. Su primera opción
+    // («Copiar fuente») copia esa fuente.
+    let press = on_screen(rect, canvas, 440., 335.);
+    right_click(&mut cx, press);
+    main.read_with(&cx, |m, _| assert_eq!(m.selected, Some(id)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let item = point(press.x + px(30.), press.y + px(17.));
+    cx.simulate_mouse_move(item, None, none);
+    cx.simulate_click(item, none);
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| {
+        assert!(matches!(&m.clipboard, Some(super::clipboard::Clip::Source(s)) if s.id == id), "el menú es el de la caja");
+    });
+
+    // En vacío: sin fuente elegida.
+    right_click(&mut cx, on_screen(rect, canvas, 1500., 900.));
+    main.read_with(&cx, |m, _| assert_eq!(m.selected, None));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn mic_shortcut_mutes_and_unmutes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.bind_keys([gpui_kit::KeyBinding::new("cmd-shift-m", super::ToggleMic, None)]);
+    });
+    let (config, _) = config_with_box();
+    let (handle, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Shell::new(config, window, cx))
+            })
+        })
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let muted = main.read_with(&cx, |m, _| m.config.audio.mic_muted);
+    cx.simulate_keystrokes("cmd-shift-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted, "silencia el micro"));
+    cx.simulate_keystrokes("cmd-shift-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, muted, "y lo vuelve a abrir"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Los tiradores de una fuente mucho mayor que el preview quedan en su borde.
+#[test]
+fn handles_of_a_huge_source_stay_inside_the_preview() {
+    use super::main_view::handles_within;
+    let area = Some((-100., -10., 1300., 1940.));
+    let all = handles_within((-3000., 0., 5000., 1920.), area);
+    for ((x, y), _) in all {
+        assert!((-100. ..=1200.).contains(&x) && (-10. ..=1930.).contains(&y), "({x}, {y})");
+    }
+    assert_eq!(all[6].0, (-100., 960.), "el izquierdo, en el borde y a media altura");
+    assert_eq!(handles_within((10., 20., 100., 50.), area)[3].0, (110., 70.), "uno que cabe no se mueve");
+    assert_eq!(handles_within((10., 20., 100., 50.), None)[0].0, (10., 20.));
+}
+
+/// Un atajo cambiado en Ajustes responde con sus teclas nuevas y ya no con
+/// las de siempre; los demás siguen igual.
+#[gpui_kit::test]
+fn a_changed_shortcut_takes_effect_at_once(cx: &mut TestAppContext) {
+    use crate::shortcuts::ShortcutAction;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (config, _) = config_with_box();
+    cx.update(|cx| super::bind_keys(cx, &config.ui.shortcuts));
+    let (handle, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Shell::new(config, window, cx))
+            })
+        })
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let muted = main.read_with(&cx, |m, _| m.config.audio.mic_muted);
+    main.update(&mut cx, |m, cx| m.set_shortcut(ShortcutAction::ToggleMic, Some("alt-m"), cx)).unwrap();
+    cx.simulate_keystrokes("ctrl-shift-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, muted, "las teclas de antes ya no"));
+    cx.simulate_keystrokes("alt-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted, "las nuevas sí"));
+    main.update(&mut cx, |m, cx| m.set_shortcut(ShortcutAction::ToggleMic, None, cx)).unwrap();
+    cx.simulate_keystrokes("alt-m");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted, "sin atajo no hace nada"));
+    let taken = main.update(&mut cx, |m, cx| m.set_shortcut(ShortcutAction::SaveClip, Some("ctrl-z"), cx));
+    assert!(taken.is_err(), "deshacer es de la app");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Modo estudio: la vista previa a la izquierda (la que se edita) y el
+/// programa a la derecha, sin solaparse, dentro del escenario y con sitio
+/// encima para su rótulo. Sin modo estudio, todo es vista previa.
+#[test]
+fn studio_mode_puts_the_program_next_to_the_preview() {
+    use super::main_view::{CANVAS_LABEL, stage_layout};
+    use crate::config::Canvas;
+    use gpui_kit::{Bounds, point, px, size};
+    let stage = Bounds { origin: point(px(10.), px(20.)), size: size(px(1200.), px(500.)) };
+    let one = [(Canvas::Main, (1920, 1080))];
+    let (preview, program) = stage_layout(stage, &one, false);
+    assert_eq!((preview.len(), program.len()), (1, 0));
+    let (preview, program) = stage_layout(stage, &one, true);
+    assert_eq!((preview.len(), program.len()), (1, 1));
+    let (p, q) = (preview[0].1, program[0].1);
+    assert!(p.right() <= q.left(), "la vista previa queda a la izquierda: {p:?} {q:?}");
+    assert!(p.size.width > q.size.width, "y es la más grande");
+    for r in [p, q] {
+        assert!(r.left() >= stage.left() && r.right() <= stage.right() && r.bottom() <= stage.bottom(), "{r:?}");
+        assert!(r.top() >= stage.top() + px(CANVAS_LABEL), "sitio para el rótulo: {r:?}");
+    }
+    let two = [(Canvas::Main, (1920, 1080)), (Canvas::Vertical, (1080, 1920))];
+    let (preview, program) = stage_layout(stage, &two, true);
+    assert_eq!((preview.len(), program.len()), (2, 2));
+    let rightmost_preview = preview.iter().map(|(_, r)| r.right()).fold(px(0.), |a, b| a.max(b));
+    assert!(program.iter().all(|(_, r)| r.left() >= rightmost_preview));
 }

@@ -4,6 +4,8 @@
 //! que caben se juntan en una imagen. Quieta es una capa más; cuando llegan
 //! mensajes, la GPU sólo desplaza esa imagen. Por muy rápido que vaya el chat, se
 //! prepara como mucho una imagen por `STEP`: los que llegan mientras tanto entran juntos.
+//!
+//! Linux tiene una copia en `engine/linux/chat_feed.rs`: si cambias algo aquí, cámbialo también allí.
 
 use super::*;
 use crate::config::{ChatBackground, ChatFeed, Platform};
