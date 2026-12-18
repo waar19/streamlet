@@ -8,13 +8,14 @@
 
 use crate::config::{
     AUDIO_BITRATES, COUNTDOWN_MAX_SECS, Config, Countdown, CountdownFont, CountdownFormat, CountdownWeight,
-    Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, Rect, Scene, Source,
+    Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, RecordFormat, Rect, Scene, Source,
     SourceKind,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use crate::APP_NAME;
 
 /// UUID fijo del lienzo principal de OBS (empieza por «libobs» en hexadecimal).
 const MAIN_CANVAS: &str = "6c69626f-6273-4c00-9d88-c5136d61696e";
@@ -72,7 +73,7 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
             let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
@@ -85,6 +86,13 @@ impl Machine for System {
     }
 }
 
+/// Todavía no se enumeran las pantallas fuera de macOS.
+#[cfg(not(target_os = "macos"))]
+fn system_displays() -> Vec<ObsDisplay> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 
@@ -472,7 +480,7 @@ impl Importer<'_> {
         self.canvas = (output.0 as f32, output.1 as f32);
         if base != output {
             self.note(format!(
-                "OBS componía a {}×{} y reescalaba a {}×{}: Midulive compone directamente a {}×{} (posiciones reescaladas)",
+                "OBS componía a {}×{} y reescalaba a {}×{}: {APP_NAME} compone directamente a {}×{} (posiciones reescaladas)",
                 base.0, base.1, output.0, output.1, output.0, output.1
             ));
         }
@@ -545,10 +553,12 @@ impl Importer<'_> {
         if let Some(dir) = dir {
             out.record_dir = dir;
         }
-        if let Some(format) = format
-            && format != "mp4"
-        {
-            self.notes.push(format!("Grabación en «{format}» de OBS: Midulive graba en MP4"));
+        if let Some(format) = format {
+            let (ours, exact) = record_format(&format);
+            out.record_format = ours;
+            if !exact {
+                self.notes.push(format!("Grabación en «{format}» de OBS: {APP_NAME} graba en MP4 o MKV (se usa MP4)"));
+            }
         }
         if let Some(reconnect) = ini.flag("Output", "Reconnect") {
             out.auto_reconnect = reconnect;
@@ -574,7 +584,7 @@ impl Importer<'_> {
                     self.note(format!("Servicio principal «{name}»: no se conoce su servidor RTMP; no se importa"));
                 } else {
                     if settings["use_auth"].as_bool() == Some(true) {
-                        self.note("El servidor personalizado de OBS usa usuario y contraseña: Midulive no los admite");
+                        self.note(concat!("El servidor personalizado de OBS usa usuario y contraseña: ", app_name!(), " no los admite"));
                     }
                     let label = if name.is_empty() { platform.label() } else { name };
                     targets.push((platform, label.to_string(), server.to_string(), key));
@@ -609,7 +619,7 @@ impl Importer<'_> {
             .flat_map(|c| c["stream_outputs"].as_array().into_iter().flatten())
             .count();
         if vertical_outputs > 0 {
-            self.note(format!("{vertical_outputs} emisión(es) del lienzo vertical no importadas (Midulive tiene un solo lienzo)"));
+            self.note(format!("{vertical_outputs} emisión(es) del lienzo vertical no importadas ({APP_NAME} tiene un solo lienzo)"));
         }
         targets
     }
@@ -941,7 +951,7 @@ impl Importer<'_> {
                     self.note(format!("«{name}»: el volteo no se importa"));
                 }
                 if item.bounds_type == 1 || item.bounds_type == 3 {
-                    self.note(format!("«{name}»: Midulive encaja sin deformar ni recortar (en OBS se estiraba o cubría la caja)"));
+                    self.note(format!("«{name}»: {APP_NAME} encaja sin deformar ni recortar (en OBS se estiraba o cubría la caja)"));
                 }
                 let (x, y, w, h) = rect;
                 let mut out = Source::new(name, kind, (self.canvas.0 as u32, self.canvas.1 as u32));
@@ -952,11 +962,10 @@ impl Importer<'_> {
                 out.locked = item_value["locked"].as_bool().unwrap_or(false);
                 scene.sources.push(out);
             }
-            if has_mic {
-                if let Some((_, count)) = mic.as_mut() {
+            if has_mic
+                && let Some((_, count)) = mic.as_mut() {
                     *count += 1;
                 }
-            }
             if Some(scene_name) == active {
                 active_id = Some(scene.id);
             }
@@ -979,7 +988,7 @@ impl Importer<'_> {
             self.mic(source, config);
             if count < scenes.len() {
                 self.note(format!(
-                    "El micrófono estaba en {count} de {} escenas de OBS; en Midulive suena en todas",
+                    "El micrófono estaba en {count} de {} escenas de OBS; en {APP_NAME} suena en todas",
                     scenes.len()
                 ));
             }
@@ -996,7 +1005,7 @@ impl Importer<'_> {
         }
         for (canvas, names) in skipped {
             self.notes.push(format!(
-                "Lienzo «{canvas}» no importado (Midulive tiene un único lienzo): {}",
+                "Lienzo «{canvas}» no importado ({APP_NAME} tiene un único lienzo): {}",
                 names.join(", ")
             ));
         }
@@ -1024,7 +1033,7 @@ impl Importer<'_> {
             self.note(format!("Filtros de audio no soportados en «{name}»: {}", unsupported.join(", ")));
         }
         if volume > 1.5 {
-            self.note(format!("«{name}»: la ganancia de OBS supera el máximo de Midulive (150 %)"));
+            self.note(format!("«{name}»: la ganancia de OBS supera el máximo de {APP_NAME} (150 %)"));
         }
         if let Some(device) = device
             && !self.machine.microphones().iter().any(|m| m == device)
@@ -1112,7 +1121,7 @@ pub fn cli(args: &[String]) -> i32 {
     let dry_run = args.iter().any(|a| a == "--dry-run");
     if !dry_run && !args.iter().any(|a| a == "--force") && app_running() {
         eprintln!(
-            "Midulive está abierto: ciérralo antes de importar (al salir guarda su configuración y \
+            "{APP_NAME} está abierto: ciérralo antes de importar (al salir guarda su configuración y \
              sobrescribiría la importada). Usa --force para importar igualmente."
         );
         return 1;
@@ -1151,13 +1160,33 @@ pub fn cli(args: &[String]) -> i32 {
     }
 }
 
-/// ¿Hay otra instancia de Midulive (la app, no esta orden) en marcha?
+/// ¿Hay otra instancia de la app (no esta orden) en marcha? Se busca por el
+/// nombre de este ejecutable, que en un paquete puede no ser `midulive`.
+#[cfg(unix)]
 fn app_running() -> bool {
     let own = std::process::id().to_string();
+    let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     std::process::Command::new("pgrep")
-        .args(["-x", "midulive"])
+        .args(["-x", exe.as_deref().unwrap_or("midulive")])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))
+        .unwrap_or(false)
+}
+
+/// En Windows, con `tasklist` (está en todas las versiones): otra fila con el
+/// nombre de este ejecutable y un PID distinto.
+#[cfg(windows)]
+fn app_running() -> bool {
+    let own = std::process::id().to_string();
+    let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let exe = exe.as_deref().unwrap_or("midulive.exe");
+    std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("IMAGENAME eq {exe}")])
+        .output()
+        .map(|out| {
+            // «"midulive.exe","1234",…»
+            String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split(',').nth(1)).any(|pid| pid.trim_matches('"') != own)
+        })
         .unwrap_or(false)
 }
 
@@ -1176,7 +1205,7 @@ fn print_report(result: &Import) {
         c.output.keyframe_interval_sec,
         c.output.audio_bitrate_kbps
     );
-    println!("Grabación: MP4 en {}", c.output.record_dir);
+    println!("Grabación: {} en {}", c.output.record_format.extension().to_uppercase(), c.output.record_dir);
     let a = &c.audio;
     println!(
         "Micro:     {} · volumen {:.0} %{}",
@@ -1218,6 +1247,15 @@ fn print_report(result: &Import) {
         for note in &result.notes {
             println!("  · {note}");
         }
+    }
+}
+
+/// El formato de grabación de OBS en los nuestros, y si es el mismo.
+fn record_format(obs: &str) -> (RecordFormat, bool) {
+    match obs {
+        "mkv" => (RecordFormat::Mkv, true),
+        "mp4" | "fragmented_mp4" | "hybrid_mp4" => (RecordFormat::Mp4, true),
+        _ => (RecordFormat::Mp4, false),
     }
 }
 
@@ -1269,6 +1307,18 @@ mod tests {
             v[k] = x.clone();
         }
         v
+    }
+
+    /// MKV de OBS se mantiene; MP4 y sus variantes son MP4; lo demás avisa.
+    #[test]
+    fn obs_recording_formats_map_to_ours() {
+        assert_eq!(record_format("mkv"), (RecordFormat::Mkv, true));
+        for mp4 in ["mp4", "fragmented_mp4", "hybrid_mp4"] {
+            assert_eq!(record_format(mp4), (RecordFormat::Mp4, true), "{mp4}");
+        }
+        for other in ["mov", "fragmented_mov", "flv", "ts"] {
+            assert_eq!(record_format(other), (RecordFormat::Mp4, false), "{other}");
+        }
     }
 
     /// Instalación de OBS de prueba parecida a una real (claves inventadas).

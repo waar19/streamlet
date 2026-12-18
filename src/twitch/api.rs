@@ -17,7 +17,43 @@ const HELIX: &str = "https://api.twitch.tv/helix";
 pub const SCOPES: &str = "channel:read:stream_key channel:manage:broadcast chat:read chat:edit \
     moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:chat_settings \
     moderator:manage:announcements moderator:manage:shoutouts channel:manage:raids \
-    channel:manage:moderators channel:manage:vips channel:edit:commercial";
+    channel:manage:moderators channel:manage:vips channel:edit:commercial moderator:read:followers";
+
+/// La sesión de Twitch es de antes de pedir el permiso de los seguidores.
+#[derive(Debug)]
+pub struct MissingFollowScope;
+
+impl std::fmt::Display for MissingFollowScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(
+            "Para ver los seguidores, desconecta y vuelve a conectar Twitch en Ajustes → Emisión",
+            "To see new followers, disconnect and reconnect Twitch in Settings → Stream",
+        ))
+    }
+}
+
+impl std::error::Error for MissingFollowScope {}
+
+/// Respuesta de crear la suscripción de seguidores. Un 409 es que ya existía
+/// (tras un `session_reconnect`): no es un error.
+pub fn follow_subscribe_result(status: u16, message: &str) -> Result<()> {
+    match status {
+        200..=299 | 409 => Ok(()),
+        403 => Err(MissingFollowScope.into()),
+        401 if message.to_lowercase().contains("scope") => Err(MissingFollowScope.into()),
+        _ => bail!("{message} ({status})"),
+    }
+}
+
+/// Cuerpo de la suscripción a `channel.follow` v2 (el canal es su propio moderador).
+pub fn follow_subscription(session_id: &str, user_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "channel.follow",
+        "version": "2",
+        "condition": {"broadcaster_user_id": user_id, "moderator_user_id": user_id},
+        "transport": {"method": "websocket", "session_id": session_id},
+    })
+}
 
 /// Permisos de `SCOPES` que no concede el token.
 pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
@@ -291,6 +327,19 @@ impl Client {
         Ok(resp)
     }
 
+    /// Avisos de nuevos seguidores en la sesión de EventSub `session_id`.
+    /// Sin el permiso de seguidores devuelve [`MissingFollowScope`].
+    pub fn subscribe_follows(&self, session_id: &str, user_id: &str) -> Result<()> {
+        let url = format!("{HELIX}/eventsub/subscriptions");
+        let body = follow_subscription(session_id, user_id);
+        let resp = self.authed(|token| {
+            let auth = format!("Bearer {token}");
+            let headers = [("Authorization", auth.as_str()), ("Client-Id", self.client_id.as_str())];
+            http::request("POST", &url, &headers, Body::Json(&body))
+        })?;
+        follow_subscribe_result(resp.status, &resp.error_message())
+    }
+
     fn first<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let data: Data<T> = self.helix("GET", path, None)?.json()?;
         data.data.into_iter().next().ok_or_else(|| anyhow!(tr("Twitch devolvió una respuesta vacía", "Twitch returned an empty response")))
@@ -545,6 +594,14 @@ pub fn parse_tags(text: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scopes_include_followers() {
+        assert!(super::SCOPES.split_whitespace().any(|s| s == "moderator:read:followers"));
+        // Una sesión de antes de pedirlo: sólo falta ese.
+        let old: Vec<String> = super::SCOPES.split_whitespace().filter(|s| *s != "moderator:read:followers").map(String::from).collect();
+        assert_eq!(super::missing_scopes(&old), vec!["moderator:read:followers"]);
+    }
+
     use super::*;
 
     #[test]

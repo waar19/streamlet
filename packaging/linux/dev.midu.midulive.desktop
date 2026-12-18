@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Midulive
+GenericName=Live Streaming
+GenericName[es]=Emisión en directo
+Comment=Go live everywhere at once: a native alternative to OBS
+Comment[es]=Emite en directo en varias plataformas a la vez: una alternativa nativa a OBS
+Exec=midulive
+Icon=dev.midu.midulive
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=stream;streaming;live;broadcast;twitch;youtube;kick;record;obs;
+Keywords[es]=directo;emisión;stream;twitch;youtube;kick;grabar;obs;
+StartupNotify=true
+StartupWMClass=dev.midu.midulive
+SingleMainWindow=true

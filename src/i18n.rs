@@ -58,8 +58,24 @@ pub fn tr(es: &'static str, en: &'static str) -> &'static str {
     pick(is_english(), es, en)
 }
 
+/// Como [`tr`], con un texto para macOS y otro para los demás sistemas: lo que
+/// habla del Mac, de Finder o de Ajustes del Sistema no vale en Linux.
+pub fn tr_os(mac: [&'static str; 2], other: [&'static str; 2]) -> &'static str {
+    let [es, en] = if cfg!(target_os = "macos") { mac } else { other };
+    tr(es, en)
+}
+
 fn pick<T>(english: bool, es: T, en: T) -> T {
     if english { en } else { es }
+}
+
+/// Nombre de la app como literal, para `concat!` en textos fijos:
+/// `tr(concat!("Salir de ", app_name!()), …)`. Lo fija `build.rs` (`brand.env`).
+/// En textos con formato se usa `{APP_NAME}`.
+macro_rules! app_name {
+    () => {
+        env!("MIDULIVE_APP_NAME")
+    };
 }
 
 /// `format!` en el idioma actual: `trf!("{n} fuentes", "{n} sources")`. Admite
@@ -77,6 +93,19 @@ macro_rules! trf {
 
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
+#[cfg(not(target_os = "macos"))]
+fn system_prefers_english() -> bool {
+    // Como gettext: LANGUAGE (lista separada por «:»), después LC_ALL, LC_MESSAGES y LANG.
+    let mut codes = Vec::new();
+    for var in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            codes.extend(value.split(':').filter(|c| !c.is_empty() && *c != "C" && *c != "POSIX").map(str::to_string));
+        }
+    }
+    prefers_english(codes.iter().map(String::as_str))
+}
+
+#[cfg(target_os = "macos")]
 fn system_prefers_english() -> bool {
     objc2::rc::autoreleasepool(|_| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();

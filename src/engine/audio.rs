@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -14,6 +14,25 @@ pub const BLOCK_FRAMES: usize = 1024;
 const CHANNELS: usize = 2;
 /// Latencia máxima acumulada por entrada antes de descartar (≈170 ms).
 const MAX_BUFFERED: usize = BLOCK_FRAMES * 8;
+
+/// Lo que se espera a que llegue el audio antes de mezclar un bloque. En
+/// Linux (PipeWire) y Windows cada captura entrega paquetes de 10 a 43 ms al
+/// terminarlos y con unos ms de retraso: sin esperar, el final de casi cada
+/// bloque saldría en silencio y su audio se tiraría al llegar. Las marcas de
+/// tiempo no cambian (la sincronía con el vídeo tampoco): el audio sólo sale
+/// este rato más tarde. Core Audio entrega antes de la hora.
+pub(crate) const INPUT_LATENCY: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 0 } else { 50 });
+
+/// Cuándo se mezcla el bloque que termina en `block_end`.
+fn mix_due(block_end: Instant) -> Instant {
+    block_end + INPUT_LATENCY
+}
+/// Retardo máximo de una entrada (ver `AudioInput::set_delay`).
+pub const MAX_DELAY: Duration = Duration::from_millis(1000);
+
+fn sample_distance_of(d: Duration) -> usize {
+    (d.as_nanos() * SAMPLE_RATE as u128 / 1_000_000_000) as usize
+}
 const PRIME_LEVEL: usize = BLOCK_FRAMES * 2;
 /// Desfase máximo absorbido como flujo continuo (25 ms = 1200 muestras):
 /// evita insertar ceros o recortar muestras por el jitter de los relojes de captura.
@@ -44,6 +63,11 @@ pub struct AudioInput {
     peak: [AtomicU32; 2],
     /// Marca de tiempo (ns) del último push; para saber si la entrada está viva.
     last_push_ns: AtomicU64,
+    /// Última señal no silenciosa que realmente llegó a la mezcla.
+    #[cfg(windows)]
+    last_mixed_signal_ns: AtomicU64,
+    /// Retardo (ns) que se suma a la marca de tiempo de cada paquete.
+    delay: AtomicU64,
     /// Micrófono: si sólo llega señal por un canal, se oye por los dos.
     fix_one_sided: bool,
     /// Paso alto y compresor (ver `voice`), antes del volumen.
@@ -54,7 +78,18 @@ pub struct AudioInput {
     last_clip_ns: AtomicU64,
     /// Último aviso en el registro y recortes contados desde entonces.
     clip_log: Mutex<(u64, u32)>,
+    /// Si se oye en el directo y si se graba (ver `Mixer::start_record_audio`).
+    to_stream: AtomicBool,
+    to_record: AtomicBool,
+    /// Canal del mezclador al que pertenece (`CHANNEL_*`; 0 = ninguno, como el
+    /// audio de un vídeo). Decide su pista propia en la grabación.
+    channel: AtomicU8,
 }
+
+/// Etiquetas de canal (ver `AudioInput::set_channel`). Las apps van desde `CHANNEL_FIRST_APP`.
+pub const CHANNEL_MIC: u8 = 1;
+pub const CHANNEL_SYSTEM: u8 = 2;
+pub const CHANNEL_FIRST_APP: u8 = 3;
 
 /// Tiempo que el mezclador muestra el aviso de saturación tras un recorte.
 const CLIP_HOLD_NS: u64 = 3_000_000_000;
@@ -164,6 +199,40 @@ fn sample_distance(later: Instant, earlier: Instant) -> usize {
         / 1_000_000_000) as usize
 }
 
+/// Sello de tiempo de los bloques de una captura. La hora de llegada no sirve:
+/// con el equipo cargado (un juego), el hilo de captura se atasca y entrega
+/// varios bloques de golpe; el mezclador vería un hueco (y metería silencio) y
+/// luego un solapamiento (y recortaría audio). Se usa la marca de tiempo de la
+/// propia captura (PTS), anclada a la llegada del primer bloque.
+#[derive(Default)]
+pub struct CaptureClock {
+    anchor: Option<(Instant, Duration)>,
+}
+
+impl CaptureClock {
+    /// Más lejos que esto de la llegada, el sello ya no es fiable (la captura
+    /// se reinició o su reloj saltó): se vuelve a anclar.
+    const RESYNC: Duration = Duration::from_millis(500);
+
+    /// Instante de la primera muestra de un bloque de `frames` muestras con
+    /// sello `pts` que llega en `arrival` (que marca su final).
+    pub fn stamp(&mut self, pts: Option<Duration>, frames: usize, arrival: Instant) -> Instant {
+        let arrived = arrival.checked_sub(sample_duration_u64(frames as u64)).unwrap_or(arrival);
+        let Some(pts) = pts else { return arrived };
+        if let Some((origin, base)) = self.anchor
+            && let Some(offset) = pts.checked_sub(base)
+        {
+            let at = origin + offset;
+            let drift = if at > arrived { at - arrived } else { arrived - at };
+            if drift <= Self::RESYNC {
+                return at;
+            }
+        }
+        self.anchor = Some((arrived, pts));
+        arrived
+    }
+}
+
 #[derive(Default)]
 struct Resampler {
     rate: u32,
@@ -183,11 +252,17 @@ impl Default for AudioInput {
             muted: AtomicBool::new(false),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
             last_push_ns: AtomicU64::new(0),
+            #[cfg(windows)]
+            last_mixed_signal_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
+            to_stream: AtomicBool::new(true),
+            to_record: AtomicBool::new(true),
+            channel: AtomicU8::new(0),
+            delay: AtomicU64::new(0),
         }
     }
 }
@@ -266,6 +341,29 @@ impl AudioInput {
         self.muted.store(m, Ordering::Relaxed);
     }
 
+    /// A qué salidas va: se aplica en el siguiente bloque.
+    pub fn set_routes(&self, stream: bool, record: bool) {
+        self.to_stream.store(stream, Ordering::Relaxed);
+        self.to_record.store(record, Ordering::Relaxed);
+    }
+
+    pub fn set_channel(&self, tag: u8) {
+        self.channel.store(tag, Ordering::Relaxed);
+    }
+
+    /// (directo, grabación)
+    pub fn routes(&self) -> (bool, bool) {
+        (self.to_stream.load(Ordering::Relaxed), self.to_record.load(Ordering::Relaxed))
+    }
+
+    pub fn channel(&self) -> u8 {
+        self.channel.load(Ordering::Relaxed)
+    }
+
+    pub fn volume(&self) -> f32 {
+        load_f32(&self.volume)
+    }
+
     /// Pico por canal (0..1+) desde la última lectura.
     pub fn take_peak(&self) -> (f32, f32) {
         (
@@ -277,6 +375,41 @@ impl AudioInput {
     pub fn is_live(&self) -> bool {
         let last = self.last_push_ns.load(Ordering::Relaxed);
         last != 0 && super::sys::now_ns().saturating_sub(last) < 500_000_000
+    }
+
+    #[cfg(windows)]
+    pub fn has_recent_mixed_signal(&self, now_ns: u64) -> bool {
+        let last = self.last_mixed_signal_ns.load(Ordering::Relaxed);
+        last != 0 && now_ns.saturating_sub(last) < 2_000_000_000
+    }
+
+    /// Posición de la primera muestra respecto a ahora y tamaño del búfer.
+    /// Sólo se consulta desde el diagnóstico del audio por app en Windows.
+    #[cfg(windows)]
+    pub fn diagnostic_buffer(&self) -> (usize, Option<i64>, bool, f32) {
+        let buf = self.buf.lock();
+        let now = Instant::now();
+        let start_ms = buf.start().map(|start| {
+            if start >= now {
+                start.duration_since(now).as_millis() as i64
+            } else {
+                -(now.duration_since(start).as_millis() as i64)
+            }
+        });
+        (buf.samples.len(), start_ms, self.muted.load(Ordering::Relaxed), load_f32(&self.volume))
+    }
+
+    /// Retrasa la entrada (sincronía con una cámara que llega tarde). Sólo
+    /// afecta a las entradas con marca de tiempo; el cambio vacía el búfer.
+    pub fn set_delay(&self, delay: Duration) {
+        let delay = delay.min(MAX_DELAY).as_nanos() as u64;
+        if self.delay.swap(delay, Ordering::Relaxed) != delay {
+            self.clear();
+        }
+    }
+
+    fn delay(&self) -> Duration {
+        Duration::from_nanos(self.delay.load(Ordering::Relaxed))
     }
 
     pub fn clear(&self) {
@@ -295,6 +428,10 @@ impl AudioInput {
     // Si se supera la latencia máxima, sólo se conserva la mitad más reciente.
     // Descarta antes de copiar para que ni un bloque grande haga crecer el anillo.
     fn append(&self, frames: usize, at: Option<Instant>, write: impl FnOnce(&mut VecDeque<[f32; CHANNELS]>, std::ops::Range<usize>)) {
+        // Con retardo, las muestras se colocan más tarde y el búfer guarda ese tramo de más.
+        let delay = self.delay();
+        let at = at.map(|at| at + delay);
+        let max_buffered = MAX_BUFFERED + sample_distance_of(delay);
         let mut buf = self.buf.lock();
         let mut first = 0;
         let mut fade_in = std::mem::take(&mut buf.fade_next);
@@ -304,13 +441,13 @@ impl AudioInput {
             if let Some(end) = buf.end() {
                 let gap = sample_distance(at, end);
                 let overlap = sample_distance(end, at);
-                if gap >= MAX_BUFFERED {
+                if gap >= max_buffered {
                     buf.samples.clear();
                     buf.anchor = Some((at, 0));
                     fade_in = true;
                 } else if gap > JITTER_TOLERANCE {
                     fade_tail(&mut buf.samples);
-                    let capacity = MAX_BUFFERED.saturating_sub(gap + frames);
+                    let capacity = max_buffered.saturating_sub(gap + frames);
                     let discard = buf.samples.len().saturating_sub(capacity);
                     buf.samples.drain(..discard);
                     buf.advance(discard);
@@ -336,8 +473,8 @@ impl AudioInput {
         }
         let buffered = buf.samples.len();
         let total = buffered + frames - first;
-        if total > MAX_BUFFERED {
-            let discard = total - MAX_BUFFERED / 2;
+        if total > max_buffered {
+            let discard = total - max_buffered / 2;
             buf.samples.drain(..discard.min(buffered));
             first += discard.saturating_sub(buffered);
             buf.advance(discard);
@@ -499,6 +636,10 @@ impl AudioInput {
             }
         }
         buf.drain(..n);
+        #[cfg(windows)]
+        if peak[0].max(peak[1]) > 0.001 {
+            self.last_mixed_signal_ns.store(super::sys::now_ns(), Ordering::Relaxed);
+        }
         for ch in 0..2 {
             let prev = load_f32(&self.peak[ch]);
             if peak[ch] > prev {
@@ -563,11 +704,20 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
     match AacEncoder::new(SAMPLE_RATE, rate, CHANNELS as u32, BLOCK_FRAMES as u32, bitrate) {
         Ok(encoder) => Ok(encoder),
+        #[cfg(target_os = "macos")]
         Err(status) => bail!(
             "{}",
             trf!(
                 "No se pudo crear el codificador AAC (AudioToolbox {status})",
                 "Could not create the AAC encoder (AudioToolbox {status})"
+            )
+        ),
+        #[cfg(not(target_os = "macos"))]
+        Err(_) => bail!(
+            "{}",
+            crate::i18n::tr(
+                "No se pudo crear el codificador AAC: instala gstreamer1.0-libav",
+                "Could not create the AAC encoder: install gstreamer1.0-libav"
             )
         ),
     }
@@ -670,7 +820,7 @@ impl Encoding {
                     log::warn!("Error del codificador AAC ({} seguidos): {e:#}", self.failures);
                 }
                 // Si reiniciarlo no basta, uno nuevo (si no, el directo sigue sin audio).
-                if self.failures % 8 == 0 {
+                if self.failures.is_multiple_of(8) {
                     match aac_encoder(self.rate, self.bitrate_kbps) {
                         Ok(fresh) => {
                             self.encoder = fresh;
@@ -696,7 +846,64 @@ pub struct Mixer {
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
     master_peak: [AtomicU32; 2],
+    /// Sonoridad de la mezcla del directo (LUFS a corto plazo).
+    loudness: Mutex<super::loudness::Loudness>,
+    /// La mezcla de la grabación, mientras se graba.
+    record: Mutex<RecordState>,
     running: AtomicBool,
+}
+
+/// Recibe el audio codificado de la grabación: la pista del MP4 (0 = la
+/// mezcla; 1.. = cada canal, en el orden de `start_record_audio`) y el paquete.
+pub type RecordSinkFn = Arc<dyn Fn(u8, MediaPacket) + Send + Sync>;
+
+/// Una mezcla aparte, con su limitador y su codificación.
+struct Bus {
+    mix: Vec<f32>,
+    limiter: Limiter,
+    encoding: Encoding,
+}
+
+impl Bus {
+    fn new(bitrate_kbps: u32, started: Instant, track: u8, sink: &RecordSinkFn) -> Result<Self> {
+        let sink = sink.clone();
+        Ok(Self {
+            mix: vec![0.0; BLOCK_FRAMES * CHANNELS],
+            limiter: Limiter::default(),
+            encoding: Encoding::new(SAMPLE_RATE, bitrate_kbps, started, Box::new(move |pkt| sink(track, pkt)))?,
+        })
+    }
+
+    /// Limitador (con la misma anticipación que el máster: el reloj de la
+    /// codificación cuenta con ella), red de seguridad y codificación. Devuelve el pico.
+    fn finish(&mut self, block_time: Instant, discontinuity: bool) -> [f32; 2] {
+        let (frames, _) = self.mix.as_chunks_mut::<CHANNELS>();
+        if discontinuity {
+            self.limiter.reset();
+        }
+        self.limiter.process(frames);
+        let mut peak = [0f32; 2];
+        for frame in frames {
+            for ch in 0..CHANNELS {
+                let s = soft_clip(frame[ch]);
+                frame[ch] = s;
+                peak[ch] = peak[ch].max(s.abs());
+            }
+        }
+        self.encoding.encode(&self.mix, block_time, discontinuity);
+        peak
+    }
+}
+
+#[derive(Default)]
+struct RecordState {
+    /// La mezcla de la grabación y una por canal (etiqueta, mezcla).
+    bus: Option<(Bus, Vec<(u8, Bus)>)>,
+    /// El bitrate con el que se creó `bus`.
+    bitrate_kbps: u32,
+    /// La contribución de una entrada en el bloque en curso.
+    scratch: Vec<f32>,
+    peak: [f32; 2],
 }
 
 impl Mixer {
@@ -708,6 +915,8 @@ impl Mixer {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
+            record: Mutex::default(),
             running: AtomicBool::new(true),
         });
         let weak = Arc::downgrade(&mixer);
@@ -724,7 +933,7 @@ impl Mixer {
                 let mut index = 0;
                 let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
                 loop {
-                    let deadline = boundary(index + 1);
+                    let deadline = mix_due(boundary(index + 1));
                     let now = Instant::now();
                     if deadline > now {
                         std::thread::sleep(deadline - now);
@@ -737,7 +946,7 @@ impl Mixer {
                     let discontinuity = now.saturating_duration_since(deadline) > Duration::from_millis(250);
                     if discontinuity {
                         // Se retoma el último bloque completo, incluso tras la suspensión del Mac.
-                        let elapsed = now.saturating_duration_since(origin).as_nanos();
+                        let elapsed = now.saturating_duration_since(origin + INPUT_LATENCY).as_nanos();
                         index = ((elapsed * u128::from(SAMPLE_RATE) / block_ns) as u64).saturating_sub(1);
                     }
                     mixer.process(&mut mix, boundary(index), discontinuity);
@@ -750,13 +959,58 @@ impl Mixer {
 
     fn process(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
         mix.fill(0.0);
-        self.mic.mix_into(mix, block_time);
-        self.system.mix_into(mix, block_time);
+        let mut record = self.record.lock();
+        let record = &mut *record;
+        if let Some((bus, stems)) = record.bus.as_mut() {
+            bus.mix.fill(0.0);
+            for (_, stem) in stems.iter_mut() {
+                stem.mix.fill(0.0);
+            }
+        }
+        record.scratch.resize(mix.len(), 0.0);
+        let mut route = |input: &AudioInput| {
+            let to_stream = input.to_stream.load(Ordering::Relaxed);
+            let recording = record.bus.as_mut().filter(|_| input.to_record.load(Ordering::Relaxed));
+            let Some((bus, stems)) = recording else {
+                if to_stream {
+                    input.mix_into(mix, block_time);
+                } else {
+                    // Se consume igual: lo que no suena hoy no debe sonar tarde mañana.
+                    record.scratch.fill(0.0);
+                    input.mix_into(&mut record.scratch, block_time);
+                }
+                return;
+            };
+            let scratch = &mut record.scratch;
+            scratch.fill(0.0);
+            if !input.mix_into(scratch, block_time) {
+                return;
+            }
+            let tag = input.channel.load(Ordering::Relaxed);
+            let stem = stems.iter_mut().find(|(t, _)| tag != 0 && *t == tag).map(|(_, b)| &mut b.mix);
+            let outs = [to_stream.then_some(&mut *mix), Some(&mut bus.mix[..]), stem.map(|m| &mut m[..])];
+            for out in outs.into_iter().flatten() {
+                for (o, v) in out.iter_mut().zip(scratch.iter()) {
+                    *o += v;
+                }
+            }
+        };
+        route(&self.mic);
+        route(&self.system);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
-            input.mix_into(mix, block_time);
+            route(&input);
             true
         });
+        if let Some((bus, stems)) = record.bus.as_mut() {
+            let peak = bus.finish(block_time, discontinuity);
+            for ch in 0..2 {
+                record.peak[ch] = record.peak[ch].max(peak[ch]);
+            }
+            for (_, stem) in stems.iter_mut() {
+                stem.finish(block_time, discontinuity);
+            }
+        }
         // También sin entradas: el limitador retrasa la señal y tiene que
         // soltar lo último que sonó.
         let (frames, _) = mix.as_chunks_mut::<CHANNELS>();
@@ -769,12 +1023,19 @@ impl Mixer {
         }
         // Tras el limitador no debería actuar nunca; queda como red (y filtra NaN).
         let mut peak = [0f32; 2];
-        for frame in frames {
+        for frame in frames.iter_mut() {
             for ch in 0..CHANNELS {
                 let s = soft_clip(frame[ch]);
                 frame[ch] = s;
                 peak[ch] = peak[ch].max(s.abs());
             }
+        }
+        {
+            let mut loudness = self.loudness.lock();
+            if discontinuity {
+                loudness.reset();
+            }
+            loudness.push(frames);
         }
         for ch in 0..2 {
             if peak[ch] > load_f32(&self.master_peak[ch]) {
@@ -789,6 +1050,12 @@ impl Mixer {
     /// Añade una entrada a la mezcla mientras siga viva.
     pub fn add_input(&self, input: &Arc<AudioInput>) {
         self.media.lock().push(Arc::downgrade(input));
+    }
+
+    /// Cuánto se oye el directo: LUFS de los últimos 3 s (`None` en silencio
+    /// o hasta tenerlos).
+    pub fn loudness(&self) -> Option<f32> {
+        self.loudness.lock().short_term()
     }
 
     pub fn take_master_peak(&self) -> (f32, f32) {
@@ -832,6 +1099,69 @@ impl Mixer {
             // ya están alineadas y pueden cruzar la resincronización sin un corte.
             enc.resync_at = Some(at);
         }
+        if let Some((bus, stems)) = self.record.lock().bus.as_mut() {
+            for enc in std::iter::once(bus).chain(stems.iter_mut().map(|(_, b)| b)) {
+                enc.encoding.resync_at = Some(at);
+            }
+        }
+    }
+
+    /// Empieza la mezcla de la grabación: las entradas que van a la grabación,
+    /// con el reloj de la codificación del directo (el vídeo de las dos sale de
+    /// él). `stems`: canales (`CHANNEL_*`) que además van solos a su pista,
+    /// la 1 el primero. Sustituye a la que hubiera.
+    pub fn start_record_audio(&self, bitrate_kbps: u32, stems: &[u8], sink: RecordSinkFn) -> Result<()> {
+        let Some(started) = self.encodings.lock().first().map(|e| e.started) else {
+            bail!("No hay codificación de audio en marcha");
+        };
+        // Los codificadores se crean fuera del cerrojo, sin frenar al hilo de audio.
+        let keep_mix = {
+            let record = self.record.lock();
+            record.bus.is_some() && record.bitrate_kbps == bitrate_kbps
+        };
+        let bus = if keep_mix { None } else { Some(Bus::new(bitrate_kbps, started, 0, &sink)?) };
+        let stems = stems
+            .iter()
+            .enumerate()
+            .map(|(i, &tag)| Ok((tag, Bus::new(bitrate_kbps, started, i as u8 + 1, &sink)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut record = self.record.lock();
+        // Con el mismo bitrate, la mezcla sigue (la pista de los clips no se
+        // corta) y sólo cambian las pistas separadas.
+        let old = match (bus, record.bus.as_mut()) {
+            (None, Some((_, current))) => Some(std::mem::replace(current, stems)).map(|old| (None, old)),
+            (bus, _) => {
+                let bus = bus.map_or_else(|| Bus::new(bitrate_kbps, started, 0, &sink), Ok)?;
+                record.peak = [0.0; 2];
+                record.bus.replace((bus, stems)).map(|(mix, old)| (Some(mix), old))
+            }
+        };
+        record.bitrate_kbps = bitrate_kbps;
+        drop(record);
+        drop(old);
+        Ok(())
+    }
+
+    pub fn stop_record_audio(&self) {
+        // Los codificadores se sueltan fuera del cerrojo, sin frenar al hilo de audio.
+        let old = self.record.lock().bus.take();
+        drop(old);
+    }
+
+    /// Pico de la mezcla de la grabación desde la última llamada; None sin grabar.
+    pub fn take_record_peak(&self) -> Option<(f32, f32)> {
+        let mut record = self.record.lock();
+        record.bus.as_ref()?;
+        let [l, r] = std::mem::take(&mut record.peak);
+        Some((l, r))
+    }
+
+    /// La última mezcla de una pista de la grabación (0 = la mezcla).
+    #[cfg(test)]
+    fn record_track_mix(&self, track: usize) -> Option<Vec<f32>> {
+        let record = self.record.lock();
+        let (bus, stems) = record.bus.as_ref()?;
+        Some(if track == 0 { bus.mix.clone() } else { stems.get(track - 1)?.1.mix.clone() })
     }
 
     pub fn stop_encoding(&self) {
@@ -882,7 +1212,7 @@ mod tests {
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(), record: Mutex::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -907,12 +1237,167 @@ mod tests {
         }
     }
 
+    fn bare_mixer() -> Mixer {
+        Mixer {
+            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(),
+            record: Mutex::default(), running: AtomicBool::new(false),
+        }
+    }
+
+    fn block_at(epoch: Instant, i: u64) -> Instant {
+        epoch + Duration::from_millis(500)
+            + Duration::from_nanos(i * BLOCK_FRAMES as u64 * 1_000_000_000 / u64::from(SAMPLE_RATE))
+    }
+
+    type Packets = Arc<Mutex<Vec<(u8, u32)>>>;
+
+    fn record_sink(log: &Packets) -> RecordSinkFn {
+        let log = log.clone();
+        Arc::new(move |track, pkt| if !pkt.header { log.lock().push((track, pkt.ts_ms)) })
+    }
+
+    fn stream_log(mixer: &Mixer) -> (Instant, Arc<Mutex<Vec<u32>>>) {
+        let log: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let sink = log.clone();
+        let epoch = mixer.start_encoding(160, Box::new(move |pkt| if !pkt.header { sink.lock().push(pkt.ts_ms) })).unwrap();
+        (epoch, log)
+    }
+
+    #[test]
+    fn routes_split_stream_and_record() {
+        let mixer = bare_mixer();
+        let (epoch, _) = stream_log(&mixer);
+        mixer.start_record_audio(160, &[], record_sink(&Packets::default())).unwrap();
+        let (a, b) = (Arc::new(AudioInput::default()), Arc::new(AudioInput::default()));
+        a.set_routes(true, false);
+        b.set_routes(false, true);
+        mixer.add_input(&a);
+        mixer.add_input(&b);
+        a.push_interleaved(&vec![0.25f32; BLOCK_FRAMES * 6], 2, None);
+        b.push_interleaved(&vec![0.125f32; BLOCK_FRAMES * 6], 2, None);
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        mixer.process(&mut mix, block_at(epoch, 0), false);
+        let at = LIMITER_LOOKAHEAD * CHANNELS;
+        assert!((mix[at] - 0.25).abs() < 1e-6, "el directo sólo lleva A: {}", mix[at]);
+        let record = mixer.record_track_mix(0).expect("se graba");
+        assert!((record[at] - 0.125).abs() < 1e-6, "la grabación sólo lleva B: {}", record[at]);
+    }
+
+    #[test]
+    fn record_mix_keeps_block_count_when_routes_change() {
+        let mixer = bare_mixer();
+        let (epoch, stream) = stream_log(&mixer);
+        let log = Packets::default();
+        mixer.start_record_audio(160, &[], record_sink(&log)).unwrap();
+        let input = Arc::new(AudioInput::default());
+        mixer.add_input(&input);
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..20 {
+            input.set_routes(i % 2 == 0, i % 3 != 0);
+            input.push_interleaved(&vec![0.1f32; BLOCK_FRAMES * 2], 2, None);
+            mixer.process(&mut mix, block_at(epoch, i), false);
+        }
+        let record: Vec<u32> = log.lock().iter().map(|&(_, ts)| ts).collect();
+        assert!(record.len() >= 17, "{} paquetes", record.len());
+        assert_eq!(*stream.lock(), record, "las dos codificaciones avanzan a la par");
+    }
+
+    #[test]
+    fn record_audio_runs_silent_when_nothing_goes_to_it() {
+        let mixer = bare_mixer();
+        let (epoch, stream) = stream_log(&mixer);
+        let log = Packets::default();
+        mixer.start_record_audio(160, &[], record_sink(&log)).unwrap();
+        let input = Arc::new(AudioInput::default());
+        input.set_routes(true, false);
+        mixer.add_input(&input);
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..10 {
+            input.push_interleaved(&vec![0.3f32; BLOCK_FRAMES * 2], 2, None);
+            mixer.process(&mut mix, block_at(epoch, i), false);
+        }
+        assert!(log.lock().len() >= 7, "la pista sigue aunque no le llegue nada");
+        assert_eq!(log.lock().len(), stream.lock().len());
+        assert_eq!(mixer.take_record_peak(), Some((0., 0.)));
+        assert!(mixer.take_master_peak().0 > 0.2, "el directo sí suena");
+    }
+
+    /// Activar o parar «Pistas separadas» en directo no corta la mezcla (la
+    /// pista de los clips): sólo se añaden o quitan las demás.
+    #[test]
+    fn changing_stems_keeps_the_mix_track_going() {
+        let mixer = bare_mixer();
+        let (epoch, _) = stream_log(&mixer);
+        let log = Packets::default();
+        mixer.start_record_audio(160, &[], record_sink(&log)).unwrap();
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..30 {
+            if i == 10 {
+                mixer.start_record_audio(160, &[1], record_sink(&log)).unwrap();
+            }
+            if i == 20 {
+                mixer.start_record_audio(160, &[], record_sink(&log)).unwrap();
+            }
+            mixer.process(&mut mix, block_at(epoch, i), false);
+        }
+        let pts: Vec<u32> = log.lock().iter().filter(|(t, _)| *t == 0).map(|(_, ts)| *ts).collect();
+        assert!(pts.len() >= 27, "{pts:?}");
+        assert!(pts.windows(2).all(|w| matches!(w[1].wrapping_sub(w[0]), 21 | 22)), "sin hueco ni repetición: {pts:?}");
+        assert!(log.lock().iter().any(|(t, _)| *t == 1), "la pista separada sí salió");
+    }
+
+    #[test]
+    fn stems_follow_channel_tags() {
+        let mixer = bare_mixer();
+        let (epoch, _) = stream_log(&mixer);
+        let log = Packets::default();
+        mixer.start_record_audio(160, &[3, 1], record_sink(&log)).unwrap();
+        let (x, y) = (Arc::new(AudioInput::default()), Arc::new(AudioInput::default()));
+        x.set_channel(1);
+        y.set_channel(3);
+        mixer.add_input(&x);
+        mixer.add_input(&y);
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..6 {
+            x.push_interleaved(&vec![0.25f32; BLOCK_FRAMES * 2], 2, None);
+            y.push_interleaved(&vec![0.125f32; BLOCK_FRAMES * 2], 2, None);
+            mixer.process(&mut mix, block_at(epoch, i), false);
+        }
+        let at = LIMITER_LOOKAHEAD * CHANNELS;
+        assert!((mixer.record_track_mix(1).unwrap()[at] - 0.125).abs() < 1e-6, "la pista 1 es el canal 3");
+        assert!((mixer.record_track_mix(2).unwrap()[at] - 0.25).abs() < 1e-6, "la pista 2 es el canal 1");
+        assert!((mixer.record_track_mix(0).unwrap()[at] - 0.375).abs() < 1e-6, "la mezcla lleva los dos");
+        let tracks: std::collections::BTreeSet<u8> = log.lock().iter().map(|&(t, _)| t).collect();
+        assert_eq!(tracks.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn stopping_record_audio_leaves_stream_encoding_alone() {
+        let mixer = bare_mixer();
+        let (epoch, stream) = stream_log(&mixer);
+        mixer.start_record_audio(160, &[1], record_sink(&Packets::default())).unwrap();
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for i in 0..20 {
+            if i == 10 {
+                mixer.stop_record_audio();
+            }
+            mixer.process(&mut mix, block_at(epoch, i), false);
+        }
+        let pts = stream.lock().clone();
+        assert!(pts.len() >= 17);
+        assert!(pts.windows(2).all(|w| matches!(w[1] - w[0], 21 | 22)), "sin hueco: {pts:?}");
+        assert_eq!(mixer.take_record_peak(), None);
+        assert!(mixer.start_record_audio(160, &[], record_sink(&Packets::default())).is_ok());
+        assert!(bare_mixer().start_record_audio(160, &[], record_sink(&Packets::default())).is_err(), "sin directo ni sesión no hay reloj");
+    }
+
     /// Instagram recibe el audio a 44,1 kHz: el mismo, con el mismo reloj.
     #[test]
     fn a_second_rate_keeps_the_clock_of_the_first() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(), record: Mutex::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
@@ -942,7 +1427,7 @@ mod tests {
         let encode = |resync: bool| {
             let mixer = Mixer {
                 mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), loudness: Mutex::default(), record: Mutex::default(), running: AtomicBool::new(false),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -967,6 +1452,30 @@ mod tests {
         assert!(reference.len() >= 55);
         assert_eq!(resynced.len(), reference.len());
         assert!(resynced.iter().zip(reference).all(|(ts, expected)| ts.abs_diff(expected) <= 1));
+    }
+
+    #[test]
+    fn a_delayed_input_plays_its_samples_later() {
+        let block = Instant::now();
+        let input = AudioInput::default();
+        input.set_delay(Duration::from_millis(300));
+        let delay = SAMPLE_RATE as usize * 3 / 10;
+        let blocks = delay / BLOCK_FRAMES + 3;
+        // Una señal continua desde `block`, en paquetes de 512 como un micro real.
+        let signal: Vec<f32> = (0..blocks * BLOCK_FRAMES).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
+        let mut mix = vec![0.; blocks * BLOCK_FRAMES * CHANNELS];
+        for (i, part) in mix.chunks_exact_mut(BLOCK_FRAMES * CHANNELS).enumerate() {
+            for (j, chunk) in signal[i * BLOCK_FRAMES..(i + 1) * BLOCK_FRAMES].chunks_exact(512).enumerate() {
+                input.push_interleaved(chunk, 1, Some(block + sample_duration(i * BLOCK_FRAMES + j * 512)));
+            }
+            input.mix_into(part, block + sample_duration(i * BLOCK_FRAMES));
+        }
+        let left: Vec<f32> = mix.iter().step_by(2).copied().collect();
+        assert!(left[..delay].iter().all(|v| *v == 0.0), "nada antes del retardo");
+        let heard = &left[delay..];
+        let expected = &signal[..heard.len()];
+        let off = heard.iter().zip(expected).filter(|(a, b)| (*a - *b).abs() > 1e-5).count();
+        assert!(off < 64, "la señal sale intacta, sólo más tarde ({off} muestras distintas)");
     }
 
     #[test]
@@ -1059,6 +1568,42 @@ mod tests {
         }
     }
 
+    /// En Linux (PipeWire) y Windows el audio de un instante llega después:
+    /// en paquetes de 10 a 43 ms (el «quantum») que se entregan al terminar,
+    /// con unos ms de retraso. El mezclador lee cada bloque cuando ya ha
+    /// llegado todo (`mix_due`): sin margen, el final de casi cada bloque
+    /// salía en silencio y se tiraba al llegar (el audio «a gorgoteo»).
+    #[test]
+    fn packets_that_arrive_after_their_time_mix_without_gaps() {
+        for packet in [480usize, 1024, 2048] {
+            let input = AudioInput::default();
+            let origin = Instant::now();
+            let mut produced = 0usize;
+            let mut out = Vec::new();
+            for block in 0..(10 * SAMPLE_RATE as usize / BLOCK_FRAMES) {
+                let block_time = origin + sample_duration(block * BLOCK_FRAMES);
+                let due = mix_due(block_time + sample_duration(BLOCK_FRAMES));
+                loop {
+                    let at = origin + sample_duration(produced);
+                    // Llega al terminar el paquete y con 0 a 4 ms de retraso.
+                    let jitter = Duration::from_millis((produced / packet % 5) as u64);
+                    if at + sample_duration(packet) + jitter > due {
+                        break;
+                    }
+                    input.push_interleaved(&vec![0.5; packet], 1, Some(at));
+                    produced += packet;
+                }
+                let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+                input.mix_into(&mut mix, block_time);
+                out.push(mix);
+            }
+            for (i, mix) in out.iter().enumerate().skip(4) {
+                let silent = mix.iter().filter(|v| (**v - 0.5).abs() > 1e-6).count();
+                assert_eq!(silent, 0, "paquetes de {packet}: {silent} muestras perdidas en el bloque {i}");
+            }
+        }
+    }
+
     #[test]
     fn a_mic_on_one_channel_is_heard_on_both() {
         let input = AudioInput::microphone();
@@ -1139,6 +1684,8 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
+            record: Mutex::default(),
             running: AtomicBool::new(false),
         };
         let input = Arc::new(AudioInput::default());
@@ -1163,6 +1710,8 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
+            record: Mutex::default(),
             running: AtomicBool::new(false),
         };
         let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
@@ -1185,6 +1734,36 @@ mod tests {
         assert_eq!(mixer.take_master_peak(), (0., 0.));
     }
 
+    /// La mezcla del directo mide su sonoridad: un tono de 1 kHz a −20 dBFS
+    /// por el micro (en los dos canales) da unos −20 LUFS a los 3 s.
+    #[test]
+    fn the_stream_mix_reports_its_loudness() {
+        let mixer = Mixer {
+            mic: Arc::new(AudioInput::default()),
+            system: Arc::new(AudioInput::default()),
+            media: Mutex::new(Vec::new()),
+            encodings: Mutex::default(),
+            limiter: Mutex::default(),
+            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
+            record: Mutex::default(),
+            running: AtomicBool::new(false),
+        };
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        let mut n = 0usize;
+        assert_eq!(mixer.loudness(), None);
+        while n < SAMPLE_RATE as usize * 7 / 2 {
+            let tone: Vec<f32> = (0..BLOCK_FRAMES)
+                .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 997.0 * (n + i) as f32 / SAMPLE_RATE as f32).sin())
+                .collect();
+            n += BLOCK_FRAMES;
+            mixer.mic.push_interleaved(&tone, 1, None);
+            mixer.process(&mut mix, Instant::now(), false);
+        }
+        let lufs = mixer.loudness().expect("3 s de tono");
+        assert!((lufs + 20.0).abs() < 1.0, "{lufs}");
+    }
+
     #[test]
     fn hot_microphone_is_limited_and_reported_as_clipping() {
         // Un grito que ya llega recortado del micro, con el volumen a +3,5 dB
@@ -1196,6 +1775,8 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: Mutex::default(),
+            record: Mutex::default(),
             running: AtomicBool::new(false),
         };
         mixer.mic.set_voice_processing(true);
@@ -1283,5 +1864,79 @@ mod tests {
             input.push_interleaved(&vec![0.1f32; BLOCK_FRAMES * 2], 2, None);
         }
         assert!(input.buf.lock().samples.len() <= MAX_BUFFERED);
+    }
+
+    /// Bloques de 256 muestras como los de PipeWire con un juego abierto: cada
+    /// 12 bloques el hilo de captura se atasca 30 ms y los que esperaban llegan
+    /// de golpe. Devuelve la mezcla tras el arranque, con el sello de `stamp`.
+    fn bursty_capture_mix(mut stamp: impl FnMut(Duration, usize, Instant) -> Instant) -> Vec<f32> {
+        let epoch = Instant::now();
+        let input = AudioInput::default();
+        let chunk = 256usize;
+        let chunks = 400usize;
+        let mut arrivals = Vec::with_capacity(chunks);
+        let mut last = epoch;
+        for k in 0..chunks {
+            let natural = epoch + sample_duration((k + 1) * chunk) + Duration::from_millis(1);
+            let stall = if k % 12 == 0 { Duration::from_millis(30) } else { Duration::ZERO };
+            last = (natural + stall).max(last);
+            arrivals.push(last);
+        }
+        let mut next = 0;
+        let mut phase = 0f32;
+        let mut out = Vec::new();
+        let blocks = chunks * chunk / BLOCK_FRAMES - 4;
+        for i in 0..blocks {
+            let block_time = epoch + sample_duration(i * BLOCK_FRAMES);
+            // El mezclador procesa el bloque `i` al terminar: con lo que ya llegó.
+            let processed_at = epoch + sample_duration((i + 1) * BLOCK_FRAMES);
+            while next < chunks && arrivals[next] <= processed_at {
+                let samples: Vec<f32> = (0..chunk).map(|_| { phase += 0.05; phase.sin() * 0.5 + 0.6 }).collect();
+                let pts = sample_duration(next * chunk);
+                input.push_interleaved(&samples, 1, Some(stamp(pts, chunk, arrivals[next])));
+                next += 1;
+            }
+            let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+            input.mix_into(&mut mix, block_time);
+            if i >= 4 {
+                out.extend(mix.chunks(CHANNELS).map(|f| f[0]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bursty_capture_stays_continuous_with_its_own_timestamps() {
+        // Con la hora de llegada, cada atasco mete silencio y recorta audio: el
+        // «uuu aaa» que se oía con el audio de Fortnite en directo.
+        let by_arrival = bursty_capture_mix(|_, frames, arrival| arrival - sample_duration(frames));
+        assert!(by_arrival.contains(&0.0), "la hora de llegada debería trocear el audio");
+        let mut clock = CaptureClock::default();
+        let by_pts = bursty_capture_mix(|pts, frames, arrival| clock.stamp(Some(pts), frames, arrival));
+        let silent = by_pts.iter().filter(|v| **v == 0.0).count();
+        assert_eq!(silent, 0, "con la marca de tiempo de cada bloque no hay huecos");
+        // Cada muestra sigue a la anterior: ni recortes ni repeticiones.
+        let steps = by_pts.windows(2).filter(|w| (w[1] - w[0]).abs() > 0.03).count();
+        assert_eq!(steps, 0, "la señal sale continua");
+    }
+
+    #[test]
+    fn capture_clock_follows_the_capture_and_resyncs_after_a_jump() {
+        let now = Instant::now() + Duration::from_secs(5);
+        let mut clock = CaptureClock::default();
+        let block = sample_duration(256);
+        // El primer bloque se ancla a su llegada (que marca su final).
+        assert_eq!(clock.stamp(Some(Duration::from_secs(10)), 256, now), now - block);
+        // Llega 40 ms tarde, pero su sello es el suyo.
+        let late = now + block + Duration::from_millis(40);
+        assert_eq!(clock.stamp(Some(Duration::from_secs(10) + block), 256, late), now);
+        // Sin sello: la hora de llegada, como antes.
+        assert_eq!(clock.stamp(None, 256, late), late - block);
+        // La captura se reinicia (el sello vuelve atrás): nuevo ancla.
+        let later = now + Duration::from_secs(1);
+        assert_eq!(clock.stamp(Some(Duration::ZERO), 256, later), later - block);
+        // Un sello que se aleja de la llegada más de lo razonable: nuevo ancla.
+        let far = later + Duration::from_secs(3);
+        assert_eq!(clock.stamp(Some(Duration::from_millis(20)), 256, far), far - block);
     }
 }

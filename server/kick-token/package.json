@@ -1,0 +1,9 @@
+{
+  "name": "streamlet-kick-token",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "deploy": "wrangler deploy"
+  }
+}

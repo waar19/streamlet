@@ -61,6 +61,10 @@ impl YouTube {
         }
     }
 
+    pub fn client(&self) -> Option<Arc<api::Client>> {
+        self.client.clone().filter(|_| !self.expired)
+    }
+
     pub fn is_live(&self) -> bool {
         matches!(self.status, Status::Live { .. }) && !self.expired
     }
@@ -597,7 +601,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
     let muted = theme.muted_foreground;
     let act = |f: fn(&mut YouTube, &mut Context<YouTube>)| {
         let yt = yt.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, |t, cx| f(t, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, f)
     };
     if t.credentials(cx).is_none() {
         return h_flex()
@@ -627,12 +631,15 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                 tr("Vuelve a conectar para usar el chat de YouTube.", "Reconnect to use the YouTube chat.").to_string(),
             )
         } else {
-            let detail = match &t.status {
-                Status::Live { title } => trf!("En directo: {title}", "Live: {title}"),
-                Status::Waiting => tr("El chat aparecerá al empezar el directo.", "The chat will appear when the stream starts.").into(),
-                Status::Error(e) => e.clone(),
+            let (color, detail) = match &t.status {
+                Status::Live { title } => (palette::ok(), trf!("En directo: {title}", "Live: {title}")),
+                Status::Waiting => (
+                    palette::ok(),
+                    tr("El chat aparecerá al empezar el directo.", "The chat will appear when the stream starts.").into(),
+                ),
+                Status::Error(e) => (palette::warn(), e.clone()),
             };
-            (palette::ok(), trf!("Conectado como {}", "Connected as {}", channel.title), detail)
+            (color, trf!("Conectado como {}", "Connected as {}", channel.title), detail)
         };
         return status_box(color, cx)
             .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
@@ -715,8 +722,8 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
                 .child(div().text_sm().child(tr(
-                    "Autoriza Midulive con tu cuenta de Google en el navegador.",
-                    "Authorize Midulive with your Google account in the browser.",
+                    concat!("Autoriza ", app_name!(), " con tu cuenta de Google en el navegador."),
+                    concat!("Authorize ", app_name!(), " with your Google account in the browser."),
                 )))
                 .child(
                     h_flex()
@@ -735,7 +742,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                 .into_any_element()
         }
         Login::Finishing => status_box(palette::accent(), cx)
-            .child(div().text_sm().child(tr(
+            .child(div().flex_1().min_w_0().text_sm().child(tr(
                 "Autorizado. Obteniendo tu canal y la clave de emisión…",
                 "Authorized. Getting your channel and stream key…",
             )))

@@ -13,7 +13,11 @@ use std::time::Duration;
 const OUT_CHUNK_SIZE: usize = 4096;
 const CONTROL_READS_PER_POLL: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const WRITE_DEADLINE: Duration = Duration::from_secs(15);
+const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
+/// Lo que puede tardar la red en aceptar datos ya emitiendo. Starlink (cambio
+/// de satélite, lluvia) o un wifi que se recoloca paran la subida unos
+/// segundos: mejor perder esos fotogramas que cortar y reconectar.
+const SEND_STALL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtmpUrl {
@@ -100,7 +104,7 @@ impl Write for Transport {
 /// segundos no mantenga el hilo bloqueado indefinidamente.
 fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
     IoSlice::advance_slices(&mut bufs, 0);
-    let deadline = std::time::Instant::now() + WRITE_DEADLINE;
+    let deadline = std::time::Instant::now() + SEND_STALL;
     let mut retried = false;
     while !bufs.is_empty() {
         if retried && std::time::Instant::now() >= deadline {
@@ -416,6 +420,24 @@ pub struct RtmpClient {
     pub bytes_sent: u64,
 }
 
+/// Con `MIDULIVE_TCP_TRACE` se anota la red cada segundo y la cola de envío en
+/// cada muestra del bitrate dinámico.
+pub(super) fn tracing() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("MIDULIVE_TCP_TRACE").is_some())
+}
+
+/// Al soltar la conexión, cómo fue la red: sirve para saber si los atascos
+/// vienen de paquetes perdidos por el camino.
+#[cfg(not(target_os = "macos"))]
+impl Drop for RtmpClient {
+    fn drop(&mut self) {
+        if let Some(health) = platform::net::stream_health(self.io.socket()) {
+            log::info!("Red de la emisión: {health}");
+        }
+    }
+}
+
 impl RtmpClient {
     /// Conecta, hace el handshake y deja el stream en estado "publicando".
     pub fn connect(server: &str, key: &str, hevc: bool) -> Result<Self> {
@@ -428,10 +450,17 @@ impl RtmpClient {
             .to_socket_addrs()
             .with_context(|| trf!("No se pudo resolver {}", "Could not resolve {}", url.host))?
             .collect();
+        // `MIDULIVE_IP=4` (o 6): sólo esa familia, para comparar rutas.
+        #[cfg(not(target_os = "macos"))]
+        let addrs: Vec<_> = match std::env::var("MIDULIVE_IP").as_deref() {
+            Ok("4") => addrs.into_iter().filter(std::net::SocketAddr::is_ipv4).collect(),
+            Ok("6") => addrs.into_iter().filter(std::net::SocketAddr::is_ipv6).collect(),
+            _ => addrs,
+        };
         let mut sock = None;
         let mut last_err = None;
         let per_addr = if addrs.len() > 1 { Duration::from_secs(4) } else { IO_TIMEOUT };
-        let connect_deadline = std::time::Instant::now() + WRITE_DEADLINE;
+        let connect_deadline = std::time::Instant::now() + CONNECT_DEADLINE;
         for addr in addrs {
             let left = connect_deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -457,9 +486,20 @@ impl RtmpClient {
                 )
             )
         })?;
+        if tracing() && let Ok(peer) = sock.peer_addr() {
+            log::info!("RTMP conectado a {peer}");
+        }
         sock.set_nodelay(true).ok();
         sock.set_read_timeout(Some(IO_TIMEOUT))?;
-        sock.set_write_timeout(Some(IO_TIMEOUT))?;
+        sock.set_write_timeout(Some(SEND_STALL))?;
+        #[cfg(not(target_os = "macos"))]
+        if !platform::net::limit_unsent(&sock) {
+            log::debug!("No se pudo limitar lo pendiente de enviar en el socket");
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(control) = platform::net::prefer_bbr(&sock) {
+            log::info!("Control de congestión de la emisión: {control}");
+        }
 
         let io = if url.tls {
             let name = rustls::pki_types::ServerName::try_from(url.host.clone())
@@ -487,14 +527,14 @@ impl RtmpClient {
         let mut props = vec![
             ("app".to_string(), Amf::str(&url.app)),
             ("type".to_string(), Amf::str("nonprivate")),
-            ("flashVer".to_string(), Amf::str("FMLE/3.0 (compatible; Midulive)")),
+            ("flashVer".to_string(), Amf::str(concat!("FMLE/3.0 (compatible; ", app_name!(), ")"))),
             ("tcUrl".to_string(), Amf::str(&url.tc_url)),
         ];
         if hevc {
             props.push(("fourCcList".to_string(), Amf::StrictArray(vec![Amf::str("hvc1")])));
         }
         client.send_command(0, &[Amf::str("connect"), Amf::Number(1.0), Amf::Object(props)])?;
-        client.wait_result(1.0).context(tr("El servidor rechazó la conexión", "The server rejected the connection"))?;
+        client.wait_result(1.0).map_err(|e| refused(e, tr("El servidor rechazó la conexión", "The server rejected the connection")))?;
 
         let key_amf = Amf::str(key);
         client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(2.0), Amf::Null, key_amf.clone()])?;
@@ -505,10 +545,9 @@ impl RtmpClient {
 
         let sid = client.stream_id;
         client.send_command(sid, &[Amf::str("publish"), Amf::Number(5.0), Amf::Null, key_amf, Amf::str("live")])?;
-        client.wait_publish_start().context(tr(
-            "El servidor rechazó la publicación (¿clave incorrecta?)",
-            "The server rejected publishing (wrong key?)",
-        ))?;
+        client.wait_publish_start().map_err(|e| {
+            refused(e, tr("El servidor rechazó la publicación (¿clave incorrecta?)", "The server rejected publishing (wrong key?)"))
+        })?;
         Ok(client)
     }
 
@@ -671,6 +710,14 @@ impl RtmpClient {
 
     /// Drena sin bloquear lo que envíe el servidor (acks, pings, errores).
     pub fn poll_incoming(&mut self) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            if tracing()
+                && let Some(line) = platform::net::stream_trace(self.io.socket())
+            {
+                log::info!("TCP {line}");
+            }
+        }
         self.io.socket().set_nonblocking(true)?;
         let mut buf = [0u8; 4096];
         let mut pending = Vec::new();
@@ -767,6 +814,26 @@ impl RtmpClient {
     }
 }
 
+/// El servidor respondió y dijo que no (clave, aplicación…): repetirlo igual
+/// no sirve de nada. Va como contexto del error para poder reconocerlo.
+#[derive(Debug)]
+pub struct Refused(&'static str);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Un rechazo, salvo que sea un tiempo de espera: ése puede ser la red.
+fn refused(error: anyhow::Error, what: &'static str) -> anyhow::Error {
+    let timeout = error.to_string() == tr("El servidor no respondió a tiempo", "The server did not respond in time")
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
+        });
+    if timeout { error.context(what) } else { error.context(Refused(what)) }
+}
+
 fn status_info(cmd: &[Amf]) -> Option<&Amf> {
     let name = cmd.first().and_then(Amf::as_str)?;
     if name != "onStatus" && name != "_error" {
@@ -807,6 +874,17 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_recognised_but_a_timeout_is_not() {
+        let no = refused(anyhow!("NetStream.Publish.BadName"), "rechazo");
+        assert!(no.downcast_ref::<Refused>().is_some());
+        let slow = refused(anyhow!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time")), "rechazo");
+        assert!(slow.downcast_ref::<Refused>().is_none());
+        let io = refused(anyhow::Error::from(io::Error::from(io::ErrorKind::WouldBlock)), "rechazo");
+        assert!(io.downcast_ref::<Refused>().is_none());
+        assert_eq!(format!("{no:#}"), "rechazo: NetStream.Publish.BadName");
+    }
 
     fn loopback_client() -> (RtmpClient, TcpStream) {
         use std::net::TcpListener;

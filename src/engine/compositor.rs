@@ -6,6 +6,9 @@
 //! - preview: NV12 rango completo BT.601 a resolución de pantalla → `gpui::surface`
 //!
 //! CoreImage sólo se usa para rasterizar texto e imágenes una vez (al cambiar).
+//!
+//! Las tarjetas de texto (textos, cuentas atrás, chat y alertas) tienen una copia
+//! en `engine/linux/cards.rs` para Linux: si cambias sus medidas, cámbialas también allí.
 
 mod chat_feed;
 mod twitch_alerts;
@@ -712,7 +715,7 @@ impl Compositor {
 
     /// Dispositivo Metal con el que compone.
     pub fn renderer(&self) -> super::gpu::Renderer {
-        super::gpu::Renderer::Metal { name: self.metal.device.name().to_string(), registry_id: self.metal.device.registryID() }
+        super::gpu::Renderer::Metal { name: self.metal.device.name().to_string(), registry_id: self.metal.device.registryID(), pci: None }
     }
 
     pub fn set_canvas(&mut self, width: u32, height: u32) {

@@ -33,13 +33,23 @@ pub(super) fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView
 }
 
 fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Entity<Shell>) {
+    open_shell_sized(cx, config, None)
+}
+
+/// Como `open_shell`, con la ventana de `size` (ancho, alto).
+fn open_shell_sized(cx: &mut TestAppContext, config: Config, size: Option<(f32, f32)>) -> (AnyWindowHandle, Entity<Shell>) {
+    use gpui_kit::{Bounds, WindowBounds, point, px};
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
+    let options = WindowOptions {
+        window_bounds: size.map(|(w, h)| WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: gpui_kit::size(px(w), px(h)) })),
+        ..WindowOptions::default()
+    };
     let (handle, shell) = cx
         .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Shell::new(config, window, cx))
             })
         })
@@ -252,6 +262,29 @@ fn settings_body_is_not_rebuilt_by_preview_frames(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+/// En Linux, «Elegir otra ventana…» da a la fuente un id nuevo: la captura se
+/// abre de nuevo sin permiso guardado y el sistema vuelve a preguntar qué ventana
+/// compartir. El nombre que le puso el usuario no cambia.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn a_window_source_can_pick_another_window(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let kind = SourceKind::Window { window_id: 7, title: String::new() };
+    let id = main.update(cx, |m, cx| m.add_source("Mi juego".into(), kind, cx));
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx))).unwrap();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let button = vcx.debug_bounds("window-choose").expect("botón para elegir otra ventana");
+    vcx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    vcx.run_until_parked();
+    let source = main.read_with(&vcx, |m, _| m.source(id).expect("la fuente sigue"));
+    let SourceKind::Window { window_id, .. } = source.kind else { panic!("sigue siendo una ventana") };
+    assert_ne!(window_id, 7, "id nuevo: el sistema vuelve a preguntar");
+    assert_eq!(source.name, "Mi juego");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
 /// El editor de una fuente y el panel de GPU tienen alto variable: van medidos
 /// y cacheados, así que los frames del preview no los rehacen; un cambio de la
 /// app, sí. El hueco que reservan es el alto natural de su contenido.
@@ -311,6 +344,115 @@ fn variable_height_dialogs_are_not_rebuilt_by_preview_frames(cx: &mut TestAppCon
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+/// Un canal del mezclador por aplicación: con su fila, su vúmetro y su
+/// volumen; sin repetir apps ni pasar del máximo.
+#[gpui_kit::test]
+fn apps_get_their_own_mixer_channels(cx: &mut TestAppContext) {
+    use crate::config::MAX_APP_CHANNELS;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| {
+        m.add_app_audio("firefox".into(), "Firefox".into(), cx);
+        m.add_app_audio("firefox".into(), "Firefox".into(), cx);
+    });
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let (id, sliders) = main.read_with(cx, |m, _| (m.config.audio.apps[0].id, m.app_sliders.len()));
+    assert_eq!(main.read_with(cx, |m, _| m.config.audio.apps.len()), 1, "la misma app una sola vez");
+    assert_eq!(sliders, 1);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("mixer-app-0").is_some(), "fila del canal");
+    let slots = shell.read_with(&mut vcx, |shell, _| shell.meter_slots());
+    assert!(slots[6].is_some() && slots[7].is_some(), "vúmetro L/R del canal");
+    // Silenciar y quitar.
+    main.update(&mut vcx, |m, cx| m.toggle_app_muted(id, cx));
+    assert!(main.read_with(&mut vcx, |m, _| m.config.audio.apps[0].muted));
+    for (ix, app) in ["chrome", "spotify", "discord", "obs"].into_iter().enumerate() {
+        main.update(&mut vcx, |m, cx| m.add_app_audio(app.into(), format!("App {ix}"), cx));
+    }
+    assert_eq!(main.read_with(&mut vcx, |m, _| m.config.audio.apps.len()), MAX_APP_CHANNELS, "como mucho {MAX_APP_CHANNELS}");
+    main.update(&mut vcx, |m, cx| m.remove_app_audio(id, cx));
+    let (apps, sliders) = main.read_with(&mut vcx, |m, _| (m.config.audio.apps.clone(), m.app_sliders.len()));
+    assert_eq!(apps.len(), MAX_APP_CHANNELS - 1);
+    assert!(apps.iter().all(|a| a.id != id));
+    assert_eq!(sliders, MAX_APP_CHANNELS - 1, "un deslizador por canal");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn route_buttons_change_config(cx: &mut TestAppContext) {
+    use super::main_view::{Output, RouteChannel};
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| m.add_app_audio("spotify".into(), "Spotify".into(), cx));
+    let id = main.read_with(cx, |m, _| m.config.audio.apps[0].id);
+    main.update(cx, |m, cx| m.toggle_route(RouteChannel::App(id), Output::Record, cx));
+    let routes = main.read_with(cx, |m, _| m.config.audio.apps[0].routes);
+    assert_eq!((routes.stream, routes.record), (true, false), "la música sigue en el directo pero no se graba");
+    main.update(cx, |m, cx| m.toggle_route(RouteChannel::App(id), Output::Record, cx));
+    assert!(main.read_with(cx, |m, _| m.config.audio.apps[0].routes.record));
+    main.update(cx, |m, cx| {
+        m.toggle_route(RouteChannel::Mic, Output::Stream, cx);
+        m.toggle_route(RouteChannel::System, Output::Record, cx);
+    });
+    let audio = main.read_with(cx, |m, _| m.config.audio.clone());
+    assert!(!audio.mic_routes.stream && audio.mic_routes.record);
+    assert!(audio.system_routes.stream && !audio.system_routes.record);
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("mixer-route-mic-record").is_some(), "botón de grabación del micrófono");
+    assert!(vcx.debug_bounds("mixer-route-app-0-stream").is_some(), "botón de directo de la app");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn mixer_switches_to_vertical_columns(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| m.add_app_audio("spotify".into(), "Spotify".into(), cx));
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("mixer-columns").is_none(), "empieza en filas");
+    assert!(vcx.debug_bounds("stream-loudness").is_some(), "el máster dice cuánto se oye (filas)");
+    let toggle = vcx.debug_bounds("mixer-layout").expect("botón de diseño del mezclador");
+    vcx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(main.read_with(&vcx, |m, _| m.config.ui.mixer_vertical), "se recuerda");
+    let columns = vcx.debug_bounds("mixer-columns").expect("columnas");
+    assert!(vcx.debug_bounds("stream-loudness").is_some(), "y en columnas");
+    let mic = vcx.debug_bounds("mixer-route-mic-record").expect("rutas del micro");
+    let app = vcx.debug_bounds("mixer-route-app-0-record").expect("rutas de la app");
+    assert!(app.origin.x > mic.origin.x, "los canales van uno al lado del otro");
+    assert!(columns.size.height > columns.size.width / 4., "columnas altas");
+    // Los botones siguen funcionando en columnas.
+    vcx.simulate_click(app.center(), gpui_kit::Modifiers::default());
+    assert!(!main.read_with(&vcx, |m, _| m.config.audio.apps[0].routes.record));
+    let toggle = vcx.debug_bounds("mixer-layout").unwrap();
+    vcx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(vcx.debug_bounds("mixer-columns").is_none(), "vuelve a filas");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn record_meter_only_when_mixes_differ(cx: &mut TestAppContext) {
+    use super::main_view::{Output, RouteChannel};
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("mixer-record").is_none(), "si la grabación suena como el directo, nada nuevo");
+    main.update(&mut vcx, |m, cx| {
+        m.add_app_audio("spotify".into(), "Spotify".into(), cx);
+        let id = m.config.audio.apps[0].id;
+        m.toggle_route(RouteChannel::App(id), Output::Record, cx);
+    });
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(vcx.debug_bounds("mixer-record").is_some(), "vúmetro de lo que se graba");
+    let slots = shell.read_with(&mut vcx, |shell, _| shell.meter_slots());
+    assert!(slots[super::meters::RECORD_SLOT].is_some() && slots[super::meters::RECORD_SLOT + 1].is_some());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
 /// El nivel de los vúmetros se pinta encima de sus pistas: el panel anota dónde
 /// quedan (micro, sistema y máster; L y R) y siguen ahí aunque el panel se
 /// reutilice de la caché.
@@ -319,7 +461,9 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, test_config());
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     let slots = shell.read_with(cx, |shell, _| shell.meter_slots());
-    let tracks: Vec<_> = slots.iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    // Micro, sistema y máster; sin canales de app, sus barras quedan sin anotar.
+    let tracks: Vec<_> = slots[..6].iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    assert!(slots[6..].iter().all(Option::is_none));
     for track in &tracks {
         assert_eq!(f32::from(track.size.height), 4., "{track:?}");
         assert!(f32::from(track.size.width) > 100., "{track:?}");
@@ -334,7 +478,7 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let meters = shell.read_with(cx, |shell, _| shell.dock_meters());
     let before = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
     meters.update(cx, |m, cx| {
-        m.db = [-6., -3., -30., -12., 0., -60.];
+        m.db[..6].copy_from_slice(&[-6., -3., -30., -12., 0., -60.]);
         cx.notify();
     });
     cx.update_window(handle, |_, window, cx| {
@@ -374,6 +518,14 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+    // Novedades de todas las versiones a la vez (la lista más larga), por apartados.
+    cx.update_window(handle, |_, window, cx| {
+        super::whats_new::open(Some("0.0.0"), window, cx);
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx), "novedades");
+        window.close_dialog(cx);
+    })
+    .unwrap();
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
@@ -652,13 +804,14 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
     let width = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
         f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
     };
-    // Cada panel ocupa su columna menos 4 + 4 px de separación.
+    // Cada panel ocupa su columna menos 4 + 4 px de separación y el borde de
+    // 1 px a cada lado de su tarjeta.
     for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Controles"].into_iter().enumerate() {
         let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
-        assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
+        assert_eq!(width(&mut cx, selector), sizes[ix] - 10., "{title}: {sizes:?}");
     }
     // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
+    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 34., "{sizes:?}");
     assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
     assert_eq!(width(&mut cx, "status-bar"), window_width);
@@ -866,6 +1019,30 @@ fn renders_twitch_enhanced_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn twitch_client_is_set_from_settings(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let twitch = main.read_with(&cx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::Twitch).unwrap());
+    let row = cx.debug_bounds(format!("settings-dest-{twitch}").leak()).expect("fila de Twitch");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
+    // Sin Client ID no hay botón de conectar: primero hay que pegarlo.
+    assert!(cx.debug_bounds("twitch-login").is_none());
+    let input = cx.debug_bounds("twitch-client-id").expect("campo del Client ID de Twitch");
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("abc123");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.twitch_client_id, "abc123"));
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("twitch-login").is_some(), "con el Client ID ya se puede conectar");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     cx.update_window(handle, |_, window, cx| {
@@ -887,6 +1064,74 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
     cx.update(|window, cx| frame(window, cx));
     main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Ajustes → General → Tamaño de la interfaz: el slider agranda toda la ventana
+/// al soltarlo, y los clics del sistema caen donde se ven.
+#[gpui_kit::test]
+fn interface_size_zooms_the_whole_window(cx: &mut TestAppContext) {
+    // Una ventana grande: en ella cabe el zoom máximo (ver `UiSettings::zoom_for`).
+    const BIG: Option<(f32, f32)> = Some((1920., 1080.));
+    let (handle, shell) = open_shell_sized(cx, test_config(), BIG);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let (viewport, scale) = cx.update_window(handle, |_, window, _| (window.viewport_size(), window.scale_factor())).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.ui_zoom(), 1.0);
+        main.update(cx, |m, cx| settings::open_tab(m, 5, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let slider = vcx.debug_bounds("settings-zoom").expect("slider del tamaño");
+    // Al pulsar el extremo derecho todavía no cambia nada: se aplica al soltar.
+    let end = gpui_kit::point(slider.right() - gpui_kit::px(1.), slider.center().y);
+    vcx.simulate_mouse_down(end, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    vcx.update(|window, _| assert_eq!(window.ui_zoom(), 1.0, "aún pulsado"));
+    vcx.simulate_mouse_up(end, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    let max = *crate::config::UiSettings::ZOOM_RANGE.end();
+    vcx.update(|window, cx| {
+        assert_eq!(window.ui_zoom(), max);
+        assert_eq!(window.scale_factor(), scale * max);
+        let size = window.viewport_size();
+        assert!((f32::from(size.width) * max - f32::from(viewport.width)).abs() < 0.5, "{size:?} de {viewport:?}");
+        assert!((f32::from(size.height) * max - f32::from(viewport.height)).abs() < 0.5);
+        frame(window, cx);
+    });
+    main.read_with(&vcx, |m, _| assert_eq!(m.config.ui.zoom, max));
+    // Un movimiento del ratón que llega del sistema, en puntos de la ventana,
+    // queda en los de la interfaz agrandada.
+    let at = gpui_kit::point(gpui_kit::px(300.), gpui_kit::px(150.));
+    let event = gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: gpui_kit::Modifiers::default() };
+    vcx.simulate_event(event);
+    let mouse = vcx.update(|window, _| window.mouse_position());
+    assert!((f32::from(mouse.x) - 300. / max).abs() < 0.01 && (f32::from(mouse.y) - 150. / max).abs() < 0.01, "{mouse:?}");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+
+    // Al abrir la app se aplica el guardado; uno fuera de rango se acota.
+    for (saved, applied) in [(1.2, 1.2), (0.0, 1.0), (9.0, max)] {
+        let mut config = test_config();
+        config.ui.zoom = saved;
+        let (handle, shell) = open_shell_sized(cx, config, BIG);
+        cx.update_window(handle, |_, window, _| assert_eq!(window.ui_zoom(), applied, "guardado {saved}")).unwrap();
+        shell.read_with(cx, |shell, _| shell.main().clone()).update(cx, |m, _| m.engine.shutdown());
+    }
+    // En la ventana mínima, el zoom grande guardado se reduce a lo que cabe; el
+    // guardado no cambia.
+    let mut config = test_config();
+    config.ui.zoom = max;
+    let (handle, shell) = open_shell_sized(cx, config, Some(crate::config::UiSettings::MIN_WINDOW));
+    cx.update_window(handle, |_, window, _| assert_eq!(window.ui_zoom(), 1.0, "en la ventana mínima")).unwrap();
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.read_with(cx, |m, _| assert_eq!(m.config.ui.zoom, max));
+    // Al agrandar la ventana vuelve el elegido, y al encogerla se reduce otra vez.
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1920.), gpui_kit::px(1080.)));
+    vcx.run_until_parked();
+    vcx.update(|window, _| assert_eq!(window.ui_zoom(), max, "ventana grande"));
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1300.), gpui_kit::px(800.)));
+    vcx.run_until_parked();
+    vcx.update(|window, _| assert!((window.ui_zoom() - 1.25).abs() < 0.001, "{}", window.ui_zoom()));
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
 }
 
 /// En Ajustes → Emisión cada destino es una fila: al pulsarla se despliega, su
@@ -976,4 +1221,1441 @@ fn chat_source_styles(cx: &mut TestAppContext) {
     }
     assert_eq!(feed(&cx).background, ChatBackground::Bubbles);
     main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+fn local_stream_config(port: u16, record_with_stream: bool) -> Config {
+    use crate::config::Destination;
+    let mut config = test_config();
+    config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
+    config.output.record_with_stream = record_with_stream;
+    let mut dest = Destination::new(Platform::Custom);
+    dest.enabled = true;
+    dest.key = "local".into();
+    dest.server = format!("rtmp://127.0.0.1:{port}/live");
+    config.destinations = vec![dest];
+    config
+}
+
+/// (emitiendo, grabando)
+fn live_state(main: &Entity<MainView>, cx: &mut TestAppContext) -> (bool, bool) {
+    main.read_with(cx, |m, _| (m.engine.is_streaming(), m.engine.is_recording()))
+}
+
+#[gpui_kit::test]
+fn stream_starts_and_stops_its_recording(cx: &mut TestAppContext) {
+    let (port, _received) = crate::engine::core::fake_server();
+    let (handle, shell) = open_shell(cx, local_stream_config(port, true));
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.start_stream(window, cx))).unwrap();
+    assert_eq!(live_state(&main, cx), (true, true), "el directo arranca su grabación");
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.toggle_stream(window, cx))).unwrap();
+    assert_eq!(live_state(&main, cx), (false, false), "y la guarda al terminar");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn manual_recording_survives_stream_end(cx: &mut TestAppContext) {
+    let (port, _received) = crate::engine::core::fake_server();
+    let (handle, shell) = open_shell(cx, local_stream_config(port, true));
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| {
+            m.toggle_record(window, cx);
+            m.start_stream(window, cx);
+        })
+    })
+    .unwrap();
+    assert_eq!(live_state(&main, cx), (true, true));
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.toggle_stream(window, cx))).unwrap();
+    assert_eq!(live_state(&main, cx), (false, true), "la grabación empezada a mano sigue");
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.toggle_record(window, cx))).unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn no_auto_record_without_setting(cx: &mut TestAppContext) {
+    let (port, _received) = crate::engine::core::fake_server();
+    let (handle, shell) = open_shell(cx, local_stream_config(port, false));
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.start_stream(window, cx))).unwrap();
+    assert_eq!(live_state(&main, cx), (true, false));
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.toggle_stream(window, cx))).unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Espera (de verdad, el motor va en sus hilos) a que el clip de `canvas` esté listo.
+fn wait_clip_ready(main: &Entity<MainView>, canvas: usize, cx: &mut TestAppContext) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if main.read_with(cx, |m, _| m.engine.stats().clips[canvas] == crate::engine::ClipState::Ready) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+fn start_live(handle: AnyWindowHandle, main: &Entity<MainView>, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.start_stream(window, cx))).unwrap();
+}
+
+/// Refresca las estadísticas (como el temporizador de la app) y pinta.
+fn refresh(handle: AnyWindowHandle, main: &Entity<MainView>, cx: &mut TestAppContext) {
+    main.update(cx, |m, cx| {
+        m.stats = m.engine.stats();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+}
+
+#[gpui_kit::test]
+fn clip_buttons_only_while_live(cx: &mut TestAppContext) {
+    let (port, _received) = crate::engine::core::fake_server();
+    let (handle, shell) = open_shell(cx, local_stream_config(port, false));
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("save-clip").is_none(), "sin directo no hay botón de clip");
+    start_live(handle, &main, cx);
+    assert!(wait_clip_ready(&main, 0, cx));
+    refresh(handle, &main, cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("save-clip").is_some(), "en directo, «Clip»");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn short_button_hidden_without_vertical(cx: &mut TestAppContext) {
+    let (port, _received) = crate::engine::core::fake_server();
+    let (handle, shell) = open_shell(cx, local_stream_config(port, false));
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    start_live(handle, &main, cx);
+    assert!(wait_clip_ready(&main, 0, cx));
+    refresh(handle, &main, cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("save-clip").is_some());
+    assert!(vcx.debug_bounds("save-short").is_none(), "sin lienzo vertical no hay shorts");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Espera a que aparezca en `dir` un MP4 cuyo nombre cumpla `name`.
+fn wait_clip_file(dir: &std::path::Path, cx: &mut TestAppContext, name: impl Fn(&str) -> bool) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        let found = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| name(n));
+        if found.is_some() {
+            return found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+#[gpui_kit::test]
+fn save_short_writes_file_named_after_stream_title(cx: &mut TestAppContext) {
+    use crate::engine::clip::ClipKind;
+    let (port, _received) = crate::engine::core::fake_server();
+    let files = tempfile::tempdir().unwrap();
+    let mut config = local_stream_config(port, false);
+    config.output.record_dir = files.path().to_string_lossy().into_owned();
+    config.vertical.enabled = true;
+    config.vertical.width = 360;
+    config.vertical.height = 640;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let twitch = main.read_with(cx, |m, _| m.twitch.clone());
+    twitch.update(cx, |t, cx| {
+        t.fake_session(cx);
+        t.channel = Some(crate::twitch::api::ChannelInfo { title: "Jugando Elden Ring".into(), ..Default::default() });
+    });
+    start_live(handle, &main, cx);
+    // El búfer vertical no corre hasta pulsar «Short» la primera vez.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !main.read_with(cx, |m, _| m.engine.shorts_on_demand()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(main.read_with(cx, |m, _| m.engine.shorts_on_demand()), "sin pedirlo, el short espera");
+    main.update(cx, |m, cx| m.save_clip(ClipKind::Short, cx));
+    assert!(wait_clip_ready(&main, 1, cx));
+    refresh(handle, &main, cx);
+    assert!(gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("save-short").is_some());
+    main.update(cx, |m, cx| m.save_clip(ClipKind::Short, cx));
+    let file = wait_clip_file(files.path(), cx, |n| n.ends_with(".mp4"));
+    main.update(cx, |m, _| m.engine.shutdown());
+    let file = file.expect("se guarda el short");
+    assert!(file.starts_with("Jugando Elden Ring – short "), "{file}");
+}
+
+#[gpui_kit::test]
+fn mouse_action_saves_a_clip(cx: &mut TestAppContext) {
+    use crate::config::MouseAction;
+    let (port, _received) = crate::engine::core::fake_server();
+    let files = tempfile::tempdir().unwrap();
+    let mut config = local_stream_config(port, false);
+    config.output.record_dir = files.path().to_string_lossy().into_owned();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    start_live(handle, &main, cx);
+    assert!(wait_clip_ready(&main, 0, cx));
+    main.update(cx, |m, cx| m.run_mouse_action(MouseAction::SaveClip, cx));
+    let file = wait_clip_file(files.path(), cx, |n| n.ends_with(".mp4"));
+    main.update(cx, |m, _| m.engine.shutdown());
+    let file = file.expect("el botón del ratón guarda un clip");
+    assert!(file.starts_with("Clip "), "sin Twitch, nombre con la fecha: {file}");
+}
+
+#[gpui_kit::test]
+fn clip_shortcut_says_why_it_cannot_save(cx: &mut TestAppContext) {
+    use crate::engine::clip::ClipKind;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let count = |cx: &mut TestAppContext| cx.update_window(handle, |_, window, cx| window.notifications(cx).len()).unwrap();
+    let before = count(cx);
+    // Atajo, botón y menú llaman desde dentro de la ventana (sin directo: no hay clip).
+    cx.update_window(handle, |_, _, cx| main.update(cx, |m, cx| m.save_clip(ClipKind::Clip, cx))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(count(cx), before + 1, "avisa de por qué no se guardó");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn clip_shortcuts_do_not_clash_with_copy_and_paste(cx: &mut TestAppContext) {
+    let clipboard = ["c", "v", "x", "shift-v", "insert", "shift-insert"];
+    let clashes = cx.update(|cx| {
+        super::bind_keys(cx, &Default::default());
+        let mut clashes = Vec::new();
+        for key in clipboard {
+            for modifier in ["ctrl-", "cmd-"] {
+                let source: &'static str = Box::leak(format!("{modifier}{key}").into_boxed_str());
+                let keystroke = gpui_kit::Keystroke::parse(source).unwrap();
+                for binding in cx.all_bindings_for_input(&[keystroke]) {
+                    let action = binding.action().as_any();
+                    if action.is::<super::SaveClip>() || action.is::<super::SaveShort>() {
+                        clashes.push(source);
+                    }
+                }
+            }
+        }
+        clashes
+    });
+    assert!(clashes.is_empty(), "atajos de clips sobre copiar y pegar: {clashes:?}");
+}
+
+/// Abre Ajustes → Emisión y despliega la fila del destino Kick.
+fn open_kick_row(cx: &mut TestAppContext) -> (Entity<MainView>, gpui_kit::VisualTestContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let kick = main.read_with(&cx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::Kick).unwrap());
+    let row = cx.debug_bounds(format!("settings-dest-{kick}").leak()).expect("fila de Kick");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
+    (main, cx)
+}
+
+#[gpui_kit::test]
+fn kick_settings_show_channel_and_app_fields(cx: &mut TestAppContext) {
+    let (main, mut cx) = open_kick_row(cx);
+    for selector in ["kick-channel", "kick-client-id", "kick-client-secret", "kick-connect"] {
+        assert!(cx.debug_bounds(selector).is_some(), "falta {selector}");
+    }
+    let input = cx.debug_bounds("kick-channel").unwrap();
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("brako0718");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.kick_channel, "brako0718"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Al desconectar, el campo del canal muestra el de la cuenta (lo que queda
+/// guardado), no lo que tenía antes de conectar.
+#[gpui_kit::test]
+fn the_kick_channel_field_follows_connect_and_disconnect(cx: &mut TestAppContext) {
+    let (main, mut cx) = open_kick_row(cx);
+    main.update(&mut cx, |m, cx| {
+        m.config.kick_channel = "brako".into();
+        m.config.kick = Some(crate::config::KickAccount {
+            slug: "brako".into(),
+            broadcaster_user_id: 1,
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 0,
+        });
+        cx.notify();
+    });
+    cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, cx| {
+        m.config.kick = None;
+        cx.notify();
+    });
+    cx.update(|window, cx| frame(window, cx));
+    let input = cx.debug_bounds("kick-channel").expect("campo del canal");
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("1");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.kick_channel, "brako1", "el campo tenía que mostrar «brako»"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn connected_kick_locks_the_channel_to_the_account(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    main.update(cx, |m, _| {
+        m.config.kick_channel = "otro".into();
+        m.config.kick = Some(crate::config::KickAccount {
+            slug: "brako".into(),
+            broadcaster_user_id: 1,
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 0,
+        });
+    });
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let (main, mut cx) = {
+        cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+            frame(window, cx);
+        })
+        .unwrap();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let kick = main.read_with(&vcx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::Kick).unwrap());
+        let row = vcx.debug_bounds(format!("settings-dest-{kick}").leak()).expect("fila de Kick");
+        vcx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+        vcx.update(|window, cx| frame(window, cx));
+        (main, vcx)
+    };
+    assert!(cx.debug_bounds("kick-channel").is_none(), "con cuenta, el canal no se edita");
+    assert!(cx.debug_bounds("kick-channel-locked").is_some());
+    assert!(cx.debug_bounds("kick-logout").is_some());
+    let reading = main.read_with(&cx, |m, cx| m.kick.read(cx).channel(cx));
+    assert_eq!(reading.as_deref(), Some("brako"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn an_expired_kick_session_shows_reconnect_progress_and_errors(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    main.update(cx, |m, cx| {
+        m.config.kick = Some(crate::config::KickAccount {
+            slug: "brako".into(),
+            broadcaster_user_id: 1,
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 0,
+        });
+        m.kick.update(cx, |k, _| {
+            k.expired = true;
+            k.login = crate::ui::kick::Login::Waiting { url: "https://id.kick.com/x".into() };
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let kick = main.read_with(&vcx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::Kick).unwrap());
+    let row = vcx.debug_bounds(format!("settings-dest-{kick}").leak()).expect("fila de Kick");
+    vcx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(vcx.debug_bounds("kick-cancel").is_some(), "al volver a conectar se puede cancelar");
+    main.update(&mut vcx, |m, cx| m.kick.update(cx, |k, _| k.login = crate::ui::kick::Login::Failed("El puerto está ocupado".into())));
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(vcx.debug_bounds("kick-login-error").is_some(), "el error se ve también con cuenta");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+fn kick_message(id: &str, name: &str, text: &str) -> crate::kick::feed::FeedStatus {
+    crate::kick::feed::FeedStatus::Event(crate::kick::feed::FeedEvent::Message(crate::kick::feed::KickMessage {
+        id: id.into(),
+        user_id: 7,
+        username: name.into(),
+        color: Some(0x53FC18),
+        content: text.into(),
+        emotes: Vec::new(),
+    }))
+}
+
+#[gpui_kit::test]
+fn kick_feed_messages_reach_the_chat(cx: &mut TestAppContext) {
+    let (_, main) = open(cx);
+    let kick = main.read_with(cx, |m, _| m.kick.clone());
+    // Como en Twitch: lo que llega junto entra en el chat de una vez, en orden.
+    kick.update(cx, |k, cx| {
+        k.on_feed_batch(
+            vec![
+                kick_message("k1", "pepe", "hola"),
+                crate::kick::feed::FeedStatus::Event(crate::kick::feed::FeedEvent::Deleted("k1".into())),
+                kick_message("k2", "ana", "qué tal"),
+            ],
+            cx,
+        );
+    });
+    main.update(cx, |m, cx| {
+        let chat = m.chat.read(cx);
+        let messages: Vec<_> = chat
+            .lines()
+            .iter()
+            .filter_map(|l| match &l.line {
+                crate::ui::chat::Line::Message(msg) => Some((msg.platform, msg.name.as_str(), msg.text.as_str(), l.deleted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, vec![(Platform::Kick, "pepe", "hola", true), (Platform::Kick, "ana", "qué tal", false)]);
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
+fn a_broken_kick_feed_says_so_once(cx: &mut TestAppContext) {
+    let (_, main) = open(cx);
+    let kick = main.read_with(cx, |m, _| m.kick.clone());
+    kick.update(cx, |k, cx| {
+        for _ in 0..3 {
+            k.on_feed(crate::kick::feed::FeedStatus::Error("Kick respondió 403".into()), cx);
+        }
+    });
+    main.update(cx, |m, cx| {
+        let errors = m.chat.read(cx).lines().iter().filter(|l| matches!(&l.line, crate::ui::chat::Line::Error(e) if e.contains("Kick"))).count();
+        assert_eq!(errors, 1);
+        m.engine.shutdown();
+    });
+}
+
+// ----- asistente de configuración -----
+
+fn wizard_speed() -> crate::setup::recommend::Speed {
+    crate::setup::recommend::Speed { down_mbps: 100.0, up_mbps: 40.0, ping_ms: 20.0, jitter_ms: 2.0, ..Default::default() }
+}
+
+fn wizard_system() -> crate::setup::system::SystemInfo {
+    crate::setup::system::SystemInfo {
+        os: "Ubuntu 26.04".into(),
+        session: Some("Wayland".into()),
+        cpu: "AMD Ryzen 7".into(),
+        cores: 8,
+        threads: 16,
+        ram_gb: 32.0,
+        gpus: vec![crate::setup::system::GpuLine { name: "NVIDIA GeForce RTX 4060".into(), encoders: "NVENC H.264".into() }],
+        encoder: Some("NVENC · NVIDIA GeForce RTX 4060".into()),
+        notes: Vec::new(),
+        laptop: true,
+        on_battery: false,
+    }
+}
+
+/// Abre el asistente con un equipo de prueba y devuelve su entidad.
+fn open_wizard(
+    cx: &mut TestAppContext,
+) -> (Entity<MainView>, Entity<super::setup_wizard::SetupWizard>, gpui_kit::VisualTestContext) {
+    let (handle, main) = open(cx);
+    main.update(cx, |m, _| {
+        let twitch = m.config.destinations.iter_mut().find(|d| d.platform == Platform::Twitch).unwrap();
+        twitch.server = "rtmp://127.0.0.1:9/live".into();
+        twitch.key = "test".into();
+        twitch.enabled = true;
+    });
+    let wizard = cx
+        .update_window(handle, |_, window, cx| {
+            let wizard = super::setup_wizard::open(main.downgrade(), window, cx);
+            wizard.update(cx, |w, cx| w.fake_system(wizard_system(), cx));
+            frame(window, cx);
+            wizard
+        })
+        .unwrap();
+    (main, wizard, gpui_kit::VisualTestContext::from_window(handle, cx))
+}
+
+fn click(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+    let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("falta {selector}"));
+    cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
+}
+
+#[gpui_kit::test]
+fn wizard_walks_the_three_steps(cx: &mut TestAppContext) {
+    let (main, _wizard, mut cx) = open_wizard(cx);
+    assert!(cx.debug_bounds("setup-step-0").is_some(), "empieza por el equipo");
+    assert!(cx.debug_bounds("setup-back").is_none());
+    click(&mut cx, "setup-next");
+    assert!(cx.debug_bounds("setup-step-1").is_some(), "luego la conexión");
+    assert!(cx.debug_bounds("setup-speed-start").is_some());
+    click(&mut cx, "setup-next");
+    assert!(cx.debug_bounds("setup-step-2").is_some(), "y la recomendación, aunque no se mida");
+    assert!(cx.debug_bounds("setup-apply").is_some());
+    click(&mut cx, "setup-back");
+    assert!(cx.debug_bounds("setup-step-1").is_some());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn apply_changes_canvas_bitrate_and_encoder(cx: &mut TestAppContext) {
+    let (main, wizard, mut cx) = open_wizard(cx);
+    main.update(&mut cx, |m, _| {
+        m.config.video.fps = 30;
+        m.config.output.video_bitrate_kbps = 2500;
+        m.config.output.encoder = crate::config::EncoderKind::H264Software;
+    });
+    wizard.update(&mut cx, |w, cx| {
+        w.on_progress(crate::setup::speed::Progress::Done(wizard_speed()), cx);
+        w.set_step(2, cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    click(&mut cx, "setup-apply");
+    main.read_with(&cx, |m, _| {
+        assert_eq!((m.config.video.width, m.config.video.height, m.config.video.fps), (1920, 1080, 60));
+        assert_eq!(m.config.output.video_bitrate_kbps, 6000);
+        assert_eq!(m.config.output.encoder, crate::config::EncoderKind::H264Hardware);
+        assert!(m.is_dirty());
+    });
+    assert!(cx.debug_bounds("setup-applied").is_some(), "dice que se aplicó");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[test]
+fn applying_while_live_changes_nothing() {
+    use crate::setup::recommend::{Activities, Hardware, recommend};
+    let rec = recommend(
+        &Hardware { hardware_encoder: Some("NVENC".into()), cores: 8, ram_gb: 16.0, ..Default::default() },
+        Some(&wizard_speed()),
+        &[Platform::Twitch],
+        160,
+        Activities { game: true, music: true },
+    );
+    let mut config = Config::default();
+    config.video.fps = 30;
+    let before = config.clone();
+    let error = super::setup_wizard::apply_recommendation(&mut config, &rec, true).unwrap_err();
+    assert!(error.contains("Detén"), "{error}");
+    assert_eq!(config, before);
+    super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
+    assert_eq!(config.video.fps, 60);
+    // El vertical cuenta en la subida como una copia más del principal: no puede pasar de su bitrate.
+    config.vertical.bitrate_kbps = 20_000;
+    super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
+    assert_eq!(config.vertical.bitrate_kbps, rec.video_kbps);
+    config.vertical.bitrate_kbps = 1000;
+    super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
+    assert_eq!(config.vertical.bitrate_kbps, 1000, "uno más bajo se respeta");
+}
+
+#[test]
+fn wizard_resizes_horizontal_sources_without_changing_vertical_layout() {
+    use crate::config::{Layout, Source};
+    use crate::setup::recommend::{Activities, Hardware, recommend};
+    let mut config = Config::default();
+    config.video.width = 1920;
+    config.video.height = 1080;
+    let mut source = Source::new("Juego", SourceKind::Color { rgb: 0 }, (1920, 1080));
+    source.x = 30.0;
+    source.y = -60.0;
+    source.vertical = Some(Layout { x: 50.0, y: 70.0, w: 500.0, h: 900.0, crop: Crop::default(), visible: true });
+    let vertical = source.vertical;
+    config.scenes[0].sources.push(source);
+    let mut rec = recommend(&Hardware::default(), None, &[], 160, Activities { game: false, music: false });
+    rec.width = 1280;
+    rec.height = 720;
+
+    super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
+    let result = &config.scenes[0].sources[0];
+    assert_eq!((result.x, result.y, result.w, result.h), (20.0, -40.0, 1280.0, 720.0));
+    assert_eq!(result.vertical, vertical);
+}
+
+#[gpui_kit::test]
+fn starlink_on_a_modest_laptop_is_explained_and_lightened(cx: &mut TestAppContext) {
+    use crate::setup::recommend::{Link, Speed, Stability};
+    let (main, wizard, mut cx) = open_wizard(cx);
+    let modest = crate::setup::system::SystemInfo {
+        cores: 4,
+        threads: 4,
+        ram_gb: 8.0,
+        gpus: Vec::new(),
+        encoder: None,
+        on_battery: true,
+        ..wizard_system()
+    };
+    let mut secs = vec![8.0; 40];
+    secs[12] = 0.0;
+    secs[13] = 0.5;
+    let starlink = Speed {
+        link: Link::Wireless,
+        asn: Some(14593),
+        stability: Some(Stability {
+            pace_mbps: 8.0,
+            per_second_mbps: secs,
+            idle_rtt_ms: Some(40.0),
+            loaded_rtt_ms: Some(60.0),
+            lost_pct: 0.0,
+            probe_host: "live.twitch.tv".into(),
+        }),
+        ..wizard_speed()
+    };
+    main.update(&mut cx, |m, _| assert!(!m.config.video.light_mode));
+    wizard.update(&mut cx, |w, cx| {
+        w.fake_system(modest, cx);
+        w.set_step(1, cx);
+        w.on_progress(crate::setup::speed::Progress::Stability { secs: 3, total: 40, mbps: 7.9 }, cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("setup-speed-running").is_some(), "dice que prueba la estabilidad");
+    wizard.update(&mut cx, |w, cx| w.on_progress(crate::setup::speed::Progress::Done(starlink), cx));
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("setup-speed-result").is_some());
+    let rec = wizard.read_with(&cx, |w, cx| w.recommendation(cx));
+    assert!(rec.light_mode && rec.dynamic_bitrate);
+    for word in ["starlink", "wifi", "bajó", "cargador", "modesto"] {
+        assert!(rec.forecast.iter().any(|f| f.to_lowercase().contains(word)), "falta «{word}»: {:?}", rec.forecast);
+    }
+    click(&mut cx, "setup-next");
+    assert!(cx.debug_bounds("setup-forecast").is_some(), "la recomendación dice qué esperar");
+    click(&mut cx, "setup-apply");
+    main.read_with(&cx, |m, _| {
+        assert!(m.config.video.light_mode, "el equipo modesto se activa");
+        assert!(m.config.output.dynamic_bitrate);
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Las líneas largas del resultado (servidor con nombre largo, retardo…) se
+/// parten dentro de su caja en vez de salirse por la derecha.
+#[gpui_kit::test]
+fn the_speed_result_wraps_inside_its_box(cx: &mut TestAppContext) {
+    use crate::setup::recommend::{Link, Speed, Stability};
+    let (main, wizard, mut cx) = open_wizard(cx);
+    let speed = Speed {
+        down_mbps: 206.6,
+        up_mbps: 20.5,
+        link: Link::Wired,
+        asn: Some(14593),
+        stability: Some(Stability {
+            pace_mbps: 12.0,
+            per_second_mbps: vec![12.0; 40],
+            idle_rtt_ms: Some(96.0),
+            loaded_rtt_ms: Some(100.0),
+            lost_pct: 0.0,
+            probe_host: "ingest-un-servidor-con-nombre-largo.live.twitch.tv".into(),
+        }),
+        ..wizard_speed()
+    };
+    wizard.update(&mut cx, |w, cx| {
+        w.set_step(1, cx);
+        w.on_progress(crate::setup::speed::Progress::Done(speed), cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    let boxed = cx.debug_bounds("setup-speed-result").expect("resultado");
+    let text = cx.debug_bounds("setup-speed-result-text").expect("texto del resultado");
+    assert!(text.right() <= boxed.right() + gpui_kit::px(0.5), "el texto se sale: {text:?} de {boxed:?}");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// El asistente, con un resultado largo y muchas predicciones, cabe en la
+/// ventana más pequeña permitida y en una grande, con el zoom mínimo y máximo:
+/// el texto no se sale de sus cajas y los botones se ven.
+#[gpui_kit::test]
+fn the_wizard_fits_every_window_size_and_zoom(cx: &mut TestAppContext) {
+    use crate::setup::recommend::{Link, Speed, Stability};
+    use gpui_kit::{Bounds, WindowBounds, point, px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut secs = vec![12.0; 40];
+    (secs[5], secs[6], secs[20]) = (0.0, 0.0, 3.0);
+    let speed = Speed {
+        down_mbps: 206.6,
+        up_mbps: 20.5,
+        link: Link::Wireless,
+        asn: Some(14593),
+        stability: Some(Stability {
+            pace_mbps: 12.0,
+            per_second_mbps: secs,
+            idle_rtt_ms: Some(96.0),
+            loaded_rtt_ms: Some(400.0),
+            lost_pct: 10.0,
+            probe_host: "ingest-un-servidor-con-nombre-largo.live.twitch.tv".into(),
+        }),
+        ..wizard_speed()
+    };
+    let modest = crate::setup::system::SystemInfo { cores: 4, encoder: None, gpus: Vec::new(), on_battery: true, ..wizard_system() };
+    for ((width, height), zoom) in [((1040., 640.), 1.0), ((1040., 640.), 1.5), ((1366., 768.), 1.25), ((1920., 1080.), 0.8), ((1920., 1080.), 1.5)] {
+        let mut config = test_config();
+        config.ui.zoom = zoom;
+        let twitch = config.destinations.iter_mut().find(|d| d.platform == Platform::Twitch).unwrap();
+        twitch.server = "rtmp://127.0.0.1:9/live".into();
+        twitch.key = "test".into();
+        twitch.enabled = true;
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(width), px(height)) })),
+            ..WindowOptions::default()
+        };
+        let (handle, shell) = cx
+            .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+            .expect("open window");
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let wizard = cx
+            .update_window(handle.into(), |_, window, cx| {
+                let wizard = super::setup_wizard::open(main.downgrade(), window, cx);
+                wizard.update(cx, |w, cx| {
+                    w.fake_system(modest.clone(), cx);
+                    w.set_step(1, cx);
+                    w.on_progress(crate::setup::speed::Progress::Done(speed.clone()), cx);
+                });
+                frame(window, cx);
+                wizard
+            })
+            .unwrap();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        let at = format!("{width}×{height} zoom {zoom}");
+        let applied = vcx.update(|window, _| window.ui_zoom());
+        assert!(applied <= zoom && (applied == zoom || width * 1.0 / applied >= 1039.), "zoom {applied} ({at})");
+        let view = vcx.update(|window, _| window.viewport_size());
+        let inside = |b: Bounds<gpui_kit::Pixels>, what: &str| {
+            assert!(b.right() <= view.width + px(0.5) && b.bottom() <= view.height + px(0.5), "{what} se sale de la ventana ({at}): {b:?} en {view:?}");
+        };
+        // La ventana principal: el botón de emitir, la barra de estado y el mezclador.
+        for selector in ["toggle-stream", "status-bar", "mixer-layout", "transition"] {
+            inside(vcx.debug_bounds(selector).unwrap_or_else(|| panic!("falta {selector} ({at})")), selector);
+        }
+        let boxed = vcx.debug_bounds("setup-speed-result").expect("resultado");
+        let text = vcx.debug_bounds("setup-speed-result-text").expect("texto");
+        assert!(text.right() <= boxed.right() + px(0.5), "el texto se sale de su caja ({at})");
+        assert!(boxed.right() <= view.width, "el resultado se sale por el lado ({at})");
+        inside(vcx.debug_bounds("setup-next").expect("siguiente"), "«Ver la recomendación»");
+        wizard.update(&mut vcx, |w, cx| w.set_step(2, cx));
+        vcx.update(|window, cx| frame(window, cx));
+        // Las predicciones pueden seguir con el scroll, pero no salirse por el lado.
+        let forecast = vcx.debug_bounds("setup-forecast").expect("predicciones");
+        assert!(forecast.right() <= view.width, "las predicciones se salen por el lado ({at})");
+        inside(vcx.debug_bounds("setup-apply").expect("aplicar"), "«Aplicar»");
+        // Las novedades (todas las versiones) y Ajustes, en cada sección.
+        vcx.update(|window, cx| {
+            window.close_dialog(cx);
+            super::whats_new::open(Some("0.0.0"), window, cx);
+            frame(window, cx);
+        });
+        let news = vcx.debug_bounds("whats-new-body").expect("novedades");
+        // Debajo va el pie con «Entendido» (unos 56 px).
+        inside(Bounds { size: size(news.size.width, news.size.height + px(56.)), ..news }, "las novedades con su botón");
+        for tab in 0..6 {
+            vcx.update(|window, cx| {
+                window.close_dialog(cx);
+                main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
+                frame(window, cx);
+            });
+            inside(vcx.debug_bounds("settings-dialog").expect("ajustes"), "los ajustes");
+        }
+        main.update(&mut vcx, |m, _| m.engine.shutdown());
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_speed_test_says_so_and_lets_you_go_on(cx: &mut TestAppContext) {
+    let (main, wizard, mut cx) = open_wizard(cx);
+    wizard.update(&mut cx, |w, cx| {
+        w.set_step(1, cx);
+        w.on_progress(crate::setup::speed::Progress::Failed("No se pudo conectar con el servidor de la prueba".into()), cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("setup-speed-error").is_some());
+    assert!(cx.debug_bounds("setup-speed-start").is_some(), "se puede volver a intentar");
+    click(&mut cx, "setup-next");
+    assert!(cx.debug_bounds("setup-step-2").is_some(), "y seguir sin medir");
+    let rec = wizard.read_with(&cx, |w, cx| w.recommendation(cx));
+    assert!(rec.upload_budget_mbps.is_none());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn fresh_install_opens_the_wizard_not_the_news(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.fresh = true;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("setup-step-0").is_some(), "el asistente, en la primera instalación");
+    main.read_with(&vcx, |m, _| assert_eq!(m.config.ui.seen_version, env!("CARGO_PKG_VERSION")));
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn existing_config_does_not_open_the_wizard(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("setup-step-0").is_none());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn settings_has_a_setup_wizard_button(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    click(&mut vcx, "settings-setup-wizard");
+    assert!(vcx.debug_bounds("setup-step-0").is_some());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[test]
+fn apply_never_turns_dynamic_bitrate_off() {
+    use crate::setup::recommend::{Activities, Hardware, recommend};
+    let rec = recommend(
+        &Hardware { hardware_encoder: Some("NVENC".into()), cores: 8, ram_gb: 16.0, ..Default::default() },
+        Some(&crate::setup::recommend::Speed { down_mbps: 300.0, up_mbps: 300.0, ping_ms: 5.0, jitter_ms: 1.0, ..Default::default() }),
+        &[Platform::Twitch],
+        160,
+        Activities { game: false, music: false },
+    );
+    assert!(!rec.dynamic_bitrate, "con mucha subida no hace falta recomendarlo");
+    let mut config = Config::default();
+    config.output.dynamic_bitrate = true;
+    super::setup_wizard::apply_recommendation(&mut config, &rec, false).unwrap();
+    assert!(config.output.dynamic_bitrate, "pero no se apaga la red de seguridad");
+    assert_eq!(config.network.upload_kbps, Some(300_000), "la subida medida queda para la calidad automática");
+}
+
+/// Con una subida guardada que no da para 1080p60 a dos destinos, el directo
+/// sale a lo que cabe y el chat dice por qué y dónde se desactiva.
+#[gpui_kit::test]
+fn automatic_quality_streams_what_the_upload_holds(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.video.width = 1920;
+    config.video.height = 1080;
+    config.video.fps = 60;
+    config.output.video_bitrate_kbps = 5600;
+    config.network.upload_kbps = Some(3500);
+    for dest in &mut config.destinations {
+        dest.enabled = matches!(dest.platform, Platform::Twitch | Platform::Kick);
+        dest.server = "rtmp://127.0.0.1:9/live".into();
+        dest.key = "test".into();
+    }
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.start_stream(window, cx))).unwrap();
+    let size = main.read_with(cx, |m, _| m.engine.stream_size(crate::config::Canvas::Main));
+    assert_eq!(size, Some((854, 480, 30)), "lo que cabe en ~3,5 Mbps para dos destinos");
+    let notes: Vec<String> = main.read_with(cx, |m, cx| {
+        m.chat.read(cx).lines().iter().filter_map(|l| match &l.line {
+            super::chat::Line::Notice(n) if n.contains("Calidad automática") => Some(n.clone()),
+            _ => None,
+        }).collect()
+    });
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("480p30"), "{notes:?}");
+    // El interruptor está en el grupo «Red» de la pestaña «Salida».
+    assert!(notes[0].contains("Ajustes → Salida → Red"), "{notes:?}");
+    main.update(cx, |m, _| {
+        m.engine.stop_stream();
+        m.engine.shutdown();
+    });
+}
+
+/// En Linux, si el sistema usa cubic pero tiene BBR, Ajustes → Salida → Red
+/// dice cómo activarlo: con servidores lejanos y pérdidas aguanta mucho más.
+#[test]
+fn bbr_is_suggested_only_when_installed_and_off() {
+    let hint = settings::bbr_hint(Some("cubic"), true).expect("cubic con BBR instalado");
+    assert!(hint.contains("BBR") && hint.contains("cubic"), "{hint}");
+    assert!(hint.contains("net.ipv4.tcp_congestion_control=bbr"), "{hint}");
+    assert_eq!(settings::bbr_hint(Some("bbr"), true), None, "ya lo usa");
+    assert_eq!(settings::bbr_hint(Some("cubic"), false), None, "sin BBR en el sistema");
+    assert_eq!(settings::bbr_hint(None, true), None, "no se sabe (Windows, macOS)");
+}
+
+/// Ajustes → Salida → Red dice qué subida tiene guardada la calidad
+/// automática y cómo medirla otra vez si se quedó corta.
+#[test]
+fn the_saved_upload_is_shown_with_how_to_measure_it() {
+    let saved = settings::upload_note(Some(954));
+    assert!(saved.contains("1.0 Mbps"), "{saved}");
+    assert!(saved.contains("«Medir»"), "{saved}");
+    let none = settings::upload_note(None);
+    assert!(none.contains("«Medir»") && !none.contains("Mbps"), "{none}");
+}
+
+#[gpui_kit::test]
+fn apply_waits_for_the_hardware_check(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let wizard = cx
+        .update_window(handle, |_, window, cx| {
+            let wizard = super::setup_wizard::open(main.downgrade(), window, cx);
+            wizard.update(cx, |w, cx| w.set_step(2, cx));
+            frame(window, cx);
+            wizard
+        })
+        .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("setup-apply").is_none(), "sin saber qué GPU hay, no se aplica");
+    assert!(vcx.debug_bounds("setup-checking").is_some());
+    // Si la detección falla, se sigue con lo prudente y se dice.
+    wizard.update(&mut vcx, |w, cx| w.on_detected(Err("sin acceso".into()), cx));
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(vcx.debug_bounds("setup-apply").is_some());
+    assert!(vcx.debug_bounds("setup-checking").is_none());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn no_speed_test_while_live(cx: &mut TestAppContext) {
+    let (main, wizard, mut cx) = open_wizard(cx);
+    wizard.update(&mut cx, |w, cx| {
+        w.fake_live(true);
+        w.set_step(1, cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("setup-speed-live").is_some(), "explica por qué no se mide");
+    wizard.update(&mut cx, |w, cx| w.start_test(cx));
+    assert!(!wizard.read_with(&cx, |w, _| w.measuring()), "y no arranca");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn going_on_without_measuring_stops_the_test(cx: &mut TestAppContext) {
+    let (main, wizard, mut cx) = open_wizard(cx);
+    wizard.update(&mut cx, |w, cx| {
+        w.set_step(1, cx);
+        w.start_test(cx);
+    });
+    assert!(wizard.read_with(&cx, |w, _| w.measuring()));
+    cx.update(|window, cx| frame(window, cx));
+    click(&mut cx, "setup-next");
+    assert!(!wizard.read_with(&cx, |w, _| w.measuring()), "«Seguir sin medir» para la prueba");
+    // Un resultado nuevo quita el «aplicado» de una recomendación anterior.
+    click(&mut cx, "setup-apply");
+    assert!(cx.debug_bounds("setup-applied").is_some());
+    wizard.update(&mut cx, |w, cx| w.on_progress(crate::setup::speed::Progress::Done(wizard_speed()), cx));
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("setup-applied").is_none());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+// ----- claves de un solo directo (Instagram, TikTok) -----
+
+#[gpui_kit::test]
+fn a_used_instagram_key_asks_for_a_new_one_before_streaming(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let id = main.update(cx, |m, _| {
+        let d = m.config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+        d.key = "vieja".into();
+        d.enabled = true;
+        let id = d.id;
+        m.config.mark_session_keys_used();
+        id
+    });
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| m.toggle_stream(window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("session-keys").is_some(), "pide la clave nueva");
+    assert!(!main.read_with(&vcx, |m, _| m.engine.is_streaming()), "y aún no emite");
+    let targets = main.read_with(&vcx, |m, _| super::session_keys::targets(&m.config, &[id]));
+    let keys = vcx.update(|window, cx| super::session_keys::open(main.downgrade(), targets, window, cx));
+    vcx.update(|window, cx| keys.update(cx, |k, cx| k.fill_for_test("nueva", window, cx)));
+    let keys = main.read_with(&vcx, |m, _| m.config.destinations.iter().find(|d| d.id == id).unwrap().key.clone());
+    assert_eq!(keys, "nueva");
+    assert!(main.read_with(&vcx, |m, _| m.config.stale_session_keys().is_empty()));
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn a_fresh_instagram_key_does_not_ask(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    main.update(cx, |m, _| {
+        let d = m.config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+        d.key = "recien".into();
+        d.enabled = true;
+    });
+    assert!(main.read_with(cx, |m, _| m.config.stale_session_keys().is_empty()));
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("session-keys").is_none());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn going_live_spends_the_instagram_key(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+    dest.server = "rtmp://127.0.0.1:9/live".into();
+    dest.key = "test".into();
+    dest.enabled = true;
+    let (window, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(window, |_, window, cx| main.update(cx, |m, cx| m.start_stream(window, cx))).unwrap();
+    main.read_with(cx, |m, _| {
+        assert!(m.engine.is_streaming());
+        // La conexión al puerto 9 falla y el destino puede desactivarse solo:
+        // lo que importa es que la clave queda gastada.
+        let ig = m.config.destinations.iter().find(|d| d.platform == Platform::Instagram).unwrap();
+        assert!(ig.key_used, "la próxima vez pedirá otra");
+        assert!(m.is_dirty(), "y se guarda");
+    });
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// «Clip» se mantiene pulsado para empezar y otra vez para parar; un clic no
+/// hace nada. Lo guardado va desde que se empezó.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn holding_clip_starts_a_take_and_holding_again_saves_it(cx: &mut TestAppContext) {
+    use super::main_view::HOLD_TO_TOGGLE;
+    use crate::engine::clip::ClipKind;
+    use gpui_kit::{Modifiers, MouseButton};
+    let (port, _received) = crate::engine::core::fake_server();
+    let files = tempfile::tempdir().unwrap();
+    let mut config = local_stream_config(port, false);
+    config.output.record_dir = files.path().to_string_lossy().into_owned();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    start_live(handle, &main, cx);
+    assert!(wait_clip_ready(&main, 0, cx));
+    refresh(handle, &main, cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let hold = |vcx: &mut gpui_kit::VisualTestContext, held| {
+        let at = vcx.debug_bounds("save-clip").expect("botón «Clip»").center();
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        vcx.executor().advance_clock(held);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+    };
+    let taking = |vcx: &mut gpui_kit::VisualTestContext| main.read_with(vcx, |m, _| m.taking(ClipKind::Clip));
+
+    hold(&mut vcx, HOLD_TO_TOGGLE / 2);
+    assert!(!taking(&mut vcx), "soltar antes de tiempo no empieza nada");
+    hold(&mut vcx, HOLD_TO_TOGGLE);
+    assert!(taking(&mut vcx), "mantener pulsado empieza el clip");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    vcx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    hold(&mut vcx, HOLD_TO_TOGGLE);
+    assert!(!taking(&mut vcx), "mantener otra vez lo para");
+    let file = wait_clip_file(files.path(), cx, |n| n.ends_with(".mp4"));
+    main.update(cx, |m, _| m.engine.shutdown());
+    let file = file.expect("al parar se guarda el clip");
+    assert!(file.starts_with("Clip "), "{file}");
+}
+
+#[gpui_kit::test]
+fn a_take_stops_and_saves_itself_after_three_minutes(cx: &mut TestAppContext) {
+    use crate::engine::clip::{ClipKind, TAKE_SECONDS};
+    let (port, _received) = crate::engine::core::fake_server();
+    let files = tempfile::tempdir().unwrap();
+    let mut config = local_stream_config(port, false);
+    config.output.record_dir = files.path().to_string_lossy().into_owned();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    start_live(handle, &main, cx);
+    assert!(wait_clip_ready(&main, 0, cx));
+    main.update(cx, |m, cx| m.toggle_take(ClipKind::Clip, cx));
+    assert!(main.read_with(cx, |m, _| m.taking(ClipKind::Clip)));
+    cx.executor().advance_clock(std::time::Duration::from_secs(u64::from(TAKE_SECONDS) - 2));
+    cx.run_until_parked();
+    assert!(main.read_with(cx, |m, _| m.taking(ClipKind::Clip)), "antes del tope sigue");
+    cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(!main.read_with(cx, |m, _| m.taking(ClipKind::Clip)), "al tope se para solo");
+    let file = wait_clip_file(files.path(), cx, |n| n.ends_with(".mp4"));
+    main.update(cx, |m, _| m.engine.shutdown());
+    assert!(file.is_some(), "y se guarda");
+}
+
+#[gpui_kit::test]
+fn deleting_a_scene_while_live_asks_first(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+    dest.server = "rtmp://127.0.0.1:9/live".into();
+    dest.key = "test".into();
+    dest.enabled = true;
+    let (window, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let (live, other) = main.update(cx, |m, cx| {
+        m.add_scene(cx);
+        m.engine.start_stream(&m.config).unwrap();
+        (m.config.active_scene, m.config.scenes[0].id)
+    });
+    // Una escena que no está en directo tampoco se borra sin preguntar.
+    cx.update_window(window, |_, window, cx| main.update(cx, |m, cx| m.delete_scene(other, window, cx))).unwrap();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancelar");
+    cx.run_until_parked();
+    main.read_with(cx, |m, _| assert_eq!(m.config.scenes.len(), 2));
+    cx.update_window(window, |_, window, cx| main.update(cx, |m, cx| m.delete_scene(other, window, cx))).unwrap();
+    cx.simulate_prompt_answer("Eliminar");
+    cx.run_until_parked();
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.scenes.len(), 1);
+        assert_eq!(m.config.active_scene, live, "la escena en directo no cambia");
+    });
+    main.update(cx, |m, _| {
+        m.engine.stop_stream();
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
+fn deleting_the_active_scene_goes_to_the_next(cx: &mut TestAppContext) {
+    let (window, main) = open(cx);
+    let (first, second) = main.update(cx, |m, cx| {
+        m.add_scene(cx);
+        m.add_scene(cx);
+        (m.config.scenes[0].id, m.config.scenes[1].id)
+    });
+    main.update(cx, |m, _| m.config.active_scene = first);
+    cx.update_window(window, |_, window, cx| main.update(cx, |m, cx| m.delete_scene(first, window, cx))).unwrap();
+    assert!(!cx.has_pending_prompt(), "sin directo no pregunta");
+    main.read_with(cx, |m, _| assert_eq!(m.config.active_scene, second));
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+
+/// Ajustes → Salida, junto a la calidad automática, deja decir qué se emite
+/// (juegos, pantalla o charla) y la calidad rebajada lo sigue.
+#[gpui_kit::test]
+fn the_output_tab_asks_what_you_stream(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("stream-content").is_some(), "falta el selector de contenido");
+    main.update(&mut vcx, |m, _| {
+        m.config.network.upload_kbps = Some(9000);
+        (m.config.video.width, m.config.video.height, m.config.video.fps) = (1920, 1080, 60);
+        m.config.output.video_bitrate_kbps = 5600;
+        for d in m.config.destinations.iter_mut().filter(|d| matches!(d.platform, Platform::Twitch | Platform::Kick)) {
+            d.server = "rtmp://127.0.0.1:9/app".into();
+            d.key = "test".into();
+            d.enabled = true;
+        }
+        m.config.output.content = crate::config::Content::Game;
+        let game = m.config.stream_plan();
+        m.config.output.content = crate::config::Content::Screen;
+        let screen = m.config.stream_plan();
+        assert!(game.lowered && screen.lowered, "{game:?} {screen:?}");
+        assert!(game.fps > screen.fps && game.height < screen.height, "{game:?} {screen:?}");
+        m.engine.shutdown();
+    });
+}
+
+/// Ajustes → Grabación deja elegir el formato y dice cuál está puesto.
+#[gpui_kit::test]
+fn the_recording_tab_offers_mkv(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.output.record_format = crate::config::RecordFormat::Mkv;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 4, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("record-format").is_some(), "falta el selector de formato");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Ajustes → General → Atajos: «Cambiar» espera las teclas, que se guardan sin
+/// hacer lo que hacían; una ya usada se rechaza y lo dice.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn a_shortcut_is_changed_by_pressing_it(cx: &mut TestAppContext) {
+    use crate::shortcuts::ShortcutAction;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update(|cx| super::bind_keys(cx, &Default::default()));
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 5, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let muted = main.read_with(&vcx, |m, _| m.config.audio.mic_muted);
+    let change = vcx.debug_bounds("shortcut-change-toggle-mic").expect("botón para cambiar el atajo del micro");
+    vcx.simulate_click(change.center(), gpui_kit::Modifiers::none());
+    vcx.simulate_keystrokes("ctrl-shift-s");
+    vcx.run_until_parked();
+    assert!(!main.read_with(&vcx, |m, _| m.engine.is_streaming()), "mientras espera, las teclas no hacen nada");
+    let get = |vcx: &gpui_kit::VisualTestContext| main.read_with(vcx, |m, _| m.config.ui.shortcuts.get(ShortcutAction::ToggleMic));
+    assert_eq!(get(&vcx).as_deref(), Some("ctrl-shift-m"), "ya lo usa emitir: no cambia");
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("shortcut-error").is_some(), "dice por qué no");
+    let change = vcx.debug_bounds("shortcut-change-toggle-mic").unwrap();
+    vcx.simulate_click(change.center(), gpui_kit::Modifiers::none());
+    vcx.simulate_keystrokes("alt-k");
+    vcx.run_until_parked();
+    assert_eq!(get(&vcx).as_deref(), Some("alt-k"));
+    assert_eq!(main.read_with(&vcx, |m, _| m.config.audio.mic_muted), muted, "guardarlo no silencia");
+    // El interruptor de los atajos globales está (al final, bajo la lista);
+    // en los tests no se registran en el sistema.
+    assert_eq!(vcx.debug_bounds("shortcuts-global").is_some(), cfg!(not(target_os = "macos")));
+    main.update(&mut vcx, |m, cx| m.set_global_shortcuts(true, cx));
+    assert!(main.read_with(&vcx, |m, _| m.config.ui.shortcuts.global && m.global_shortcuts_error.is_none()));
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// Modo estudio: elegir otra escena la prepara en el preview sin sacarla en
+/// directo; «Pasar a directo» la lleva al programa. Al salir se queda la que
+/// está en directo.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn studio_mode_prepares_a_scene_before_it_goes_live(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.scenes.push(crate::config::Scene::new("Segunda"));
+    let (first, second) = (config.scenes[0].id, config.scenes[1].id);
+    config.active_scene = first;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("studio-go-live").is_none(), "sin modo estudio no hay botón");
+    let toggle = vcx.debug_bounds("studio-toggle").expect("botón de modo estudio");
+    vcx.simulate_click(toggle.center(), gpui_kit::Modifiers::none());
+    main.update(&mut vcx, |m, cx| m.focus_scene(second, cx));
+    let program = |vcx: &gpui_kit::VisualTestContext| main.read_with(vcx, |m, _| m.engine.program_scene());
+    assert_eq!(program(&vcx), first, "la elegida no sale en directo");
+    assert_eq!(main.read_with(&vcx, |m, _| m.config.active_scene), second, "se edita la elegida");
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let go = vcx.debug_bounds("studio-go-live").expect("botón para pasarla a directo");
+    vcx.simulate_click(go.center(), gpui_kit::Modifiers::none());
+    assert_eq!(program(&vcx), second, "ahora sí");
+    // El atajo de «Pasar a directo» hace lo mismo.
+    cx.update(|cx| super::bind_keys(cx, &Default::default()));
+    main.update(&mut vcx, |m, cx| m.focus_scene(first, cx));
+    assert_eq!(program(&vcx), second);
+    vcx.simulate_keystrokes("ctrl-shift-t");
+    assert_eq!(program(&vcx), first, "con Ctrl+Mayús+T");
+    main.update(&mut vcx, |m, cx| m.focus_scene(second, cx));
+    main.update(&mut vcx, |m, cx| m.toggle_studio(cx));
+    assert_eq!(main.read_with(&vcx, |m, _| (m.studio_program, m.config.active_scene)), (None, first), "al salir se queda la de directo");
+    assert_eq!(program(&vcx), first);
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// En columnas, los canales que no caben quedan detrás del scroll del
+/// mezclador y su nivel no se pinta: antes, el recorte vacío se redondeaba a un
+/// píxel y el máster dejaba dos líneas encima de Destinos.
+#[gpui_kit::test]
+fn meters_scrolled_out_of_the_mixer_are_not_painted(cx: &mut TestAppContext) {
+    use super::main_view::meter_clip;
+    // Como en la captura: zoom 1,2, sus anchos de columna y un canal de Chrome
+    // que aparece y empuja el máster fuera de la vista.
+    let mut config = test_config();
+    config.ui.mixer_vertical = true;
+    config.ui.zoom = 1.2;
+    config.ui.dock_columns = vec![157., 201., 226., 206., 200.];
+    config.ui.dock_height = 295.;
+    let (handle, shell) = open_shell_sized(cx, config, Some((1300., 1200.)));
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let (track, visible) = shell.read_with(cx, |shell, _| shell.meter_slots())[4].expect("máster");
+    assert!(meter_clip(track, visible).is_some(), "antes cabe");
+    main.update(cx, |m, cx| m.add_app_audio("chrome".into(), "Google Chrome".into(), cx));
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let area = vcx.debug_bounds("mixer-columns").expect("columnas");
+    let slots = shell.read_with(&vcx, |shell, _| shell.meter_slots());
+    for ix in [4, 5] {
+        let (track, visible) = slots[ix].expect("máster");
+        assert!(track.origin.x >= area.right(), "el máster ya no cabe: {track:?} vs {area:?}");
+        assert_eq!(meter_clip(track, visible), None, "barra {ix}");
+    }
+    // Los que se ven, sí.
+    for ix in [0, 1, 6, 7] {
+        let (track, visible) = slots[ix].expect("canal a la vista");
+        assert!(meter_clip(track, visible).is_some_and(|clip| clip.size.width > gpui_kit::px(4.)), "barra {ix}");
+    }
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// Ajustes → Salida → Red: «Medir subida» guarda sólo la subida sostenida
+/// (sin tocar resolución, fps ni bitrate) y no se puede usar en directo.
+#[gpui_kit::test]
+fn measuring_the_upload_only_saves_the_upload(cx: &mut TestAppContext) {
+    use super::main_view::UploadTest;
+    use crate::setup::recommend::{Speed, Stability};
+    use crate::setup::speed::Progress;
+    let (handle, main) = open(cx);
+    let before = main.read_with(cx, |m, _| m.config.output.clone());
+    main.update(cx, |m, cx| m.measure_upload(cx));
+    assert!(main.read_with(cx, |m, _| matches!(m.upload_test(), UploadTest::Running(_))));
+    // Las ráfagas dan 19 Mbps, pero a ritmo de directo sólo se sostienen ~6.
+    let stability = Stability { pace_mbps: 12.0, per_second_mbps: vec![6.0; 40], ..Default::default() };
+    let speed = Speed { up_mbps: 19.0, down_mbps: 100.0, stability: Some(stability), ..Default::default() };
+    main.update(cx, |m, cx| m.on_upload_progress(Progress::Done(speed), cx));
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.network.upload_kbps, Some(6000));
+        assert_eq!(m.config.output, before, "no toca la calidad");
+        assert!(matches!(m.upload_test(), UploadTest::Done(6000)));
+    });
+    // Un fallo se dice y no borra lo guardado.
+    main.update(cx, |m, cx| {
+        m.measure_upload(cx);
+        m.on_upload_progress(Progress::Failed("sin red".into()), cx);
+    });
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.network.upload_kbps, Some(6000));
+        assert!(matches!(m.upload_test(), UploadTest::Failed(e) if e == "sin red"));
+    });
+    // Se ve en Ajustes → Salida.
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx))).unwrap();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("measure-upload").is_some(), "botón «Medir subida»");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+/// Lo que se aprende cada segundo de directo baja lo guardado como mucho a la
+/// mitad de lo que había al empezar: antes se encadenaba (9000 → 4500 → 2623
+/// en un segundo) y el siguiente directo salió a 480p.
+#[test]
+fn a_stream_lowers_the_saved_upload_at_most_by_half() {
+    use super::main_view::upload_to_save;
+    use crate::engine::LinkEstimate;
+    let at_start = Some(9000);
+    let mut saved = at_start;
+    for kbps in [4000, 2600, 1500] {
+        if let Some(next) = upload_to_save(LinkEstimate::Measured(kbps), at_start, saved) {
+            saved = Some(next);
+        }
+    }
+    assert_eq!(saved, Some(4500));
+    // Un cambio de menos del 10 % no se guarda.
+    assert_eq!(upload_to_save(LinkEstimate::Measured(4600), at_start, Some(4500)), None);
+}
+
+/// «Subir calidad» y «Bajar calidad»: cuándo se ofrecen. Subir va un
+/// escalón cada vez (con dos destinos, saltar a lo elegido duplica de golpe
+/// lo que se sube y puede atascar).
+#[test]
+fn quality_changes_are_offered_only_when_they_help() {
+    use super::main_view::{QualityChange, quality_change};
+    use crate::setup::recommend::StreamPlan;
+    let plan = |height, fps, video_kbps, lowered| StreamPlan { width: height * 16 / 9, height, fps, video_kbps, lowered };
+    let full = plan(1080, 60, 5600, false);
+    let mid = plan(720, 60, 3100, true);
+    let low = plan(480, 30, 1500, true);
+    let ladder = |u: Option<u32>| match u {
+        None => full,
+        Some(u) if u >= 12_000 => full,
+        Some(u) if u >= 7_000 => mid,
+        Some(_) => low,
+    };
+    // Salió bajo y el enlace va holgado: subir al escalón siguiente, no a lo elegido.
+    assert_eq!(quality_change(low, Some(5789), true, ladder), Some(QualityChange::Up { plan: mid, upload: Some(7_000) }));
+    assert_eq!(quality_change(mid, Some(7_000), true, ladder), Some(QualityChange::Up { plan: full, upload: Some(12_000) }));
+    // Sin subida guardada (se borró a mano en pleno directo): directamente lo elegido.
+    assert_eq!(quality_change(low, None, true, ladder), Some(QualityChange::Up { plan: full, upload: None }));
+    // Sin un minuto de calma no se sabe si aguanta más.
+    assert_eq!(quality_change(low, Some(5789), false, ladder), None);
+    // Ya sale a lo elegido: nada que subir.
+    assert_eq!(quality_change(full, Some(12_000), true, ladder), None);
+    // Lo aprendido en directo no da para lo que sale: bajar a lo que cabe.
+    assert_eq!(quality_change(full, Some(4_200), false, ladder), Some(QualityChange::Down(low)));
+    // Un poco menos de bitrate no merece un corte.
+    let near = plan(1080, 60, 5000, true);
+    assert_eq!(quality_change(full, Some(11_000), false, |_| near), None);
+}
+
+/// Al pulsarlos, el directo se reconecta con la calidad nueva sin parar la
+/// grabación; subir olvida la subida guardada (se vuelve a aprender).
+#[gpui_kit::test]
+fn changing_quality_reconnects_at_the_new_plan(cx: &mut TestAppContext) {
+    use super::main_view::QualityChange;
+    let mut config = test_config();
+    config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
+    config.network.upload_kbps = Some(2623);
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap();
+    dest.server = "rtmp://127.0.0.1:9/app".into();
+    dest.key = "test".into();
+    dest.enabled = true;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| {
+        m.start_stream(window, cx);
+        m.toggle_record(window, cx);
+    }))
+    .unwrap();
+    let low = main.read_with(cx, |m, _| m.live_plan().expect("en directo"));
+    assert!(low.lowered && low.height < 1080, "{low:?}");
+    let full = main.read_with(cx, |m, _| m.config.stream_plan_with(None));
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Up { plan: full, upload: None }, window, cx)))
+        .unwrap();
+    // Reconecta cuando la publicación anterior ha cerrado.
+    cx.run_until_parked();
+    main.read_with(cx, |m, _| {
+        assert!(m.engine.is_streaming() && m.engine.is_recording());
+        assert_eq!(m.live_plan(), Some(full));
+        assert_eq!(m.config.network.upload_kbps, None, "se vuelve a aprender");
+    });
+    // Bajar: con lo aprendido, a lo que cabe.
+    main.update(cx, |m, _| m.config.network.upload_kbps = Some(4200));
+    let fits = main.read_with(cx, |m, _| m.config.stream_plan());
+    assert!(fits.height * fits.fps < full.height * full.fps);
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.change_quality(QualityChange::Down(fits), window, cx)))
+        .unwrap();
+    // Reconecta cuando la publicación anterior ha cerrado.
+    cx.run_until_parked();
+    main.read_with(cx, |m, _| {
+        assert!(m.engine.is_streaming() && m.engine.is_recording());
+        assert_eq!(m.live_plan(), Some(fits));
+        assert_eq!(m.config.network.upload_kbps, Some(4200));
+    });
+    main.update(cx, |m, _| {
+        m.engine.stop_stream();
+        m.engine.stop_record();
+        m.engine.shutdown();
+    });
+}
+
+/// Las preguntas de confirmación usan el tema de la app (no la blanca de
+/// GPUI): Escape cancela e Intro elige el botón principal.
+#[gpui_kit::test]
+fn the_confirmation_prompt_follows_the_theme_and_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    cx.update(super::prompt::install);
+    let ask = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.prompt(gpui_kit::PromptLevel::Warning, "¿Emitir?", Some("Micrófono apagado"), &["Emitir igualmente", "Cancelar"], cx)
+        })
+        .unwrap()
+    };
+    let mut answer = ask(cx);
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(vcx.debug_bounds("prompt").is_some(), "la pregunta se dibuja con la app");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(answer.try_recv().ok().flatten(), Some(1), "Escape es Cancelar");
+    let mut answer = ask(cx);
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(answer.try_recv().ok().flatten(), Some(0), "Intro es el botón principal");
+    let main = shell.read_with(&vcx, |s, _| s.main().clone());
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
 }

@@ -8,6 +8,7 @@ use crate::config::{Destination, Platform, TwitchAccount, TwitchAlertEvent};
 use crate::i18n::tr;
 use crate::twitch::chat::{ChatEvent, ChatMessage, ChatStatus, NoticeKind};
 use crate::twitch::commands::{self, Command};
+use crate::twitch::eventsub::{EventSub, EventSubStatus};
 use crate::twitch::{self, api, chat};
 use anyhow::{anyhow, bail};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -117,6 +118,12 @@ pub struct Twitch {
     /// La sesión guardada dejó de valer: hay que volver a conectar.
     pub expired: bool,
     irc: Option<chat::ChatHandle>,
+    /// Avisos de nuevos seguidores.
+    eventsub: Option<EventSub>,
+    /// Quién ha seguido en esta sesión: dejar de seguir y volver no repite la alerta.
+    followed: HashSet<String>,
+    /// Ya se pidió reconectar para ver los seguidores.
+    follow_scope_asked: bool,
     pub chat_status: ChatStatus,
     /// Chat combinado donde se añaden los mensajes.
     chat: Entity<Chat>,
@@ -149,6 +156,9 @@ impl Twitch {
             login_attempt: 0,
             expired: false,
             irc: None,
+            eventsub: None,
+            followed: HashSet::new(),
+            follow_scope_asked: false,
             chat_status: ChatStatus::Connecting,
             chat,
             me: None,
@@ -165,12 +175,24 @@ impl Twitch {
         }
     }
 
+    fn client_id(&self, cx: &App) -> Option<String> {
+        twitch::client_id(&self.main.upgrade()?.read(cx).config.twitch_client_id)
+    }
+
+    /// Si Ajustes debe pedir el Client ID. Con la sesión abierta no: sus tokens
+    /// sólo valen con la app que los creó.
+    pub fn asks_client(&self) -> bool {
+        twitch::built_in().is_none()
+            && (self.user.is_none() || self.expired)
+            && matches!(self.login, Login::Idle | Login::Failed(_))
+    }
+
     /// Al abrir la ventana: retoma la sesión guardada, si la hay.
     pub fn start(&mut self, account: Option<TwitchAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
         let Some(account) = account else { return };
         let user = api::User { id: account.user_id, login: account.login, display_name: account.display_name };
-        let Some(client_id) = twitch::client_id() else {
+        let Some(client_id) = self.client_id(cx) else {
             // Sin Client ID no se puede usar la sesión guardada: se ofrece volver a conectar.
             self.user = Some(user);
             self.expired = true;
@@ -358,9 +380,9 @@ impl Twitch {
     // ----- inicio de sesión -----
 
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
-        let Some(client_id) = twitch::client_id() else {
+        let Some(client_id) = self.client_id(cx) else {
             self.login = Login::Failed(
-                tr("Falta el Client ID de Twitch (MIDULIVE_TWITCH_CLIENT_ID).", "Twitch Client ID missing (MIDULIVE_TWITCH_CLIENT_ID).")
+                tr("Falta el Client ID de Twitch: pégalo en Ajustes → Emisión.", "Twitch Client ID missing: paste it in Settings → Stream.")
                     .into(),
             );
             cx.notify();
@@ -429,6 +451,7 @@ impl Twitch {
         self.login_attempt += 1;
         self.login = Login::Idle;
         self.irc = None;
+        self.eventsub = None;
         if let Some(client) = self.client.take() {
             let (access, _) = client.tokens();
             let client_id = client.client_id.clone();
@@ -482,6 +505,7 @@ impl Twitch {
             if !self.expired {
                 self.expired = true;
                 self.irc = None;
+                self.eventsub = None;
                 self.chat_status = ChatStatus::Disconnected(error.to_string());
                 self.toast(Notification::warning(error.to_string()).title("Twitch"), cx);
             }
@@ -503,9 +527,10 @@ impl Twitch {
     fn start_chat(&mut self, cx: &mut Context<Self>) {
         let (Some(client), Some(user)) = (self.client.clone(), self.user.clone()) else { return };
         let (tx, rx) = combined::events();
-        self.irc = Some(chat::connect(client, user.login, tx));
+        self.irc = Some(chat::connect(client.clone(), user.login, tx));
         self.chat_status = ChatStatus::Connecting;
         let session = self.session;
+        self.start_eventsub(client, user.id, cx);
         cx.spawn(async move |this, cx| {
             let mut batch = Vec::with_capacity(combined::EVENT_BATCH);
             while let Ok(first) = rx.recv().await {
@@ -531,6 +556,68 @@ impl Twitch {
             }
         })
         .detach();
+    }
+
+    fn start_eventsub(&mut self, client: Arc<api::Client>, user_id: String, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded(64);
+        self.eventsub = Some(EventSub::start(client, user_id, tx));
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            while let Ok(status) = rx.recv().await {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.session != session {
+                            return false;
+                        }
+                        this.on_eventsub(status, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn on_eventsub(&mut self, status: EventSubStatus, cx: &mut Context<Self>) {
+        match status {
+            EventSubStatus::Follow { login, name } => {
+                if !self.followed.insert(login.to_lowercase()) {
+                    return;
+                }
+                let name = if name.trim().is_empty() { login.clone() } else { name };
+                self.push(Line::Notice(trf!("💜 {name} te sigue", "💜 {name} started following")), cx);
+                let message = combined::Message {
+                    platform: Platform::Twitch,
+                    id: String::new(),
+                    author: login,
+                    name,
+                    color: Some(0xBF94FF),
+                    text: String::new(),
+                    action: false,
+                    badges: Vec::new(),
+                    label: Some(combined::Label {
+                        icon: AppIcon::Users,
+                        text: tr("¡Nuevo seguidor!", "New follower!").into(),
+                        color: 0xBF94FF,
+                    }),
+                    super_chat: None,
+                    emotes: Vec::new(),
+                    avatar: None,
+                };
+                self.chat.update(cx, |c, cx| c.queue_twitch_alerts(vec![(TwitchAlertEvent::Follow, message)], cx));
+            }
+            EventSubStatus::MissingScope => {
+                if !self.follow_scope_asked {
+                    self.follow_scope_asked = true;
+                    self.push(Line::Notice(api::MissingFollowScope.to_string()), cx);
+                }
+            }
+            EventSubStatus::Expired => self.api_error(api::NeedsLogin.into(), cx),
+            EventSubStatus::Error(error) => log::debug!("EventSub: {error}"),
+        }
     }
 
     #[cfg(test)]
@@ -1016,17 +1103,17 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
     let muted = theme.muted_foreground;
     let act = |f: fn(&mut Twitch, &mut Context<Twitch>)| {
         let twitch = twitch.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| twitch.update(cx, |t, cx| f(t, cx))
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| twitch.update(cx, f)
     };
-    if twitch::client_id().is_none() {
+    if twitch::client_id(&main.read(cx).config.twitch_client_id).is_none() {
         return div()
             .text_xs()
             .text_color(muted)
             .child(tr(
-                "Para iniciar sesión con Twitch hace falta el Client ID de una aplicación registrada en \
-                 dev.twitch.tv/console (tipo de cliente «Público»), en MIDULIVE_TWITCH_CLIENT_ID o, al compilar, en .env.local.",
-                "Signing in with Twitch requires the Client ID of an app registered at \
-                 dev.twitch.tv/console (client type “Public”), in MIDULIVE_TWITCH_CLIENT_ID or, at build time, in .env.local.",
+                "Para conectar con Twitch, registra una aplicación en dev.twitch.tv/console (categoría «Broadcasting Suite», \
+                 tipo de cliente «Público», redirección http://localhost) y pega aquí su Client ID.",
+                "To connect with Twitch, register an app at dev.twitch.tv/console (category “Broadcasting Suite”, \
+                 client type “Public”, redirect http://localhost) and paste its Client ID here.",
             ))
             .into_any_element();
     }
@@ -1044,8 +1131,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 palette::warn(),
                 trf!("Conectado como {}", "Connected as {}", user.display_name),
                 tr(
-                    "Vuelve a conectar para conceder los permisos de los comandos del chat (/ban, /slow, /raid…).",
-                    "Reconnect to grant the permissions for chat commands (/ban, /slow, /raid…).",
+                    "Vuelve a conectar para conceder los permisos de los seguidores y de los comandos del chat (/ban, /slow, /raid…).",
+                    "Reconnect to grant the permissions for new followers and chat commands (/ban, /slow, /raid…).",
                 ),
             )
         } else {
@@ -1107,7 +1194,9 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
         return v_flex().gap_2().child(status).child(badges).into_any_element();
     }
     let connect = |label: &'static str| {
-        Button::new("twitch-login").primary().small().icon(AppIcon::LogIn.icon()).label(label).on_click(act(Twitch::begin_login))
+        div().debug_selector(|| "twitch-login".into()).child(
+            Button::new("twitch-login").primary().small().icon(AppIcon::LogIn.icon()).label(label).on_click(act(Twitch::begin_login)),
+        )
     };
     match &t.login {
         Login::Idle | Login::Failed(_) => v_flex()
@@ -1148,8 +1237,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
                 .child(div().text_sm().child(tr(
-                    "Autoriza Midulive en la pestaña que se ha abierto en tu navegador.",
-                    "Authorize Midulive in the tab that opened in your browser.",
+                    concat!("Autoriza ", app_name!(), " en la pestaña que se ha abierto en tu navegador."),
+                    concat!("Authorize ", app_name!(), " in the tab that opened in your browser."),
                 )))
                 .child(
                     h_flex()
@@ -1174,7 +1263,7 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 .into_any_element()
         }
         Login::Finishing => status_box(palette::accent(), cx)
-            .child(div().text_sm().child(tr(
+            .child(div().flex_1().min_w_0().text_sm().child(tr(
                 "Autorizado. Obteniendo tu canal y la clave de emisión…",
                 "Authorized. Getting your channel and stream key…",
             )))

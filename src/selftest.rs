@@ -5,6 +5,15 @@
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
+//! [--system-audio] mezcla también el audio del sistema (sin capturar la pantalla).
+//! [--app NOMBRE] canal propio para el audio de una app («chrome», «pw-play»…).
+//! Con cualquiera de los dos no se mezcla el tono de prueba.
+//! [--video-full] el vídeo de --video llena el lienzo (ver scripts/bench-network.sh).
+//! [--twitch-test] emite a tu Twitch en modo prueba (`bandwidthtest`: no sale en
+//!     directo) con la clave guardada, para medir la red. [--kbps N] el bitrate.
+//! [--fixed-bitrate] sin bitrate dinámico, para comparar.
+//! [--perf] banco de rendimiento: al final, percentiles de cada imagen, CPU,
+//!     memoria y CPU por hilo (Linux), sin los 5 primeros segundos.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
 use crate::engine::Engine;
@@ -34,6 +43,12 @@ pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--software") {
         config.output.encoder = EncoderKind::H264Software;
     }
+    // --upload <kbps>: la subida guardada, para que la calidad automática
+    // rebaje el directo como en casa (p. ej. 9000 con dos destinos: 720p60).
+    if let Some(kbps) = args.iter().position(|a| a == "--upload").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()) {
+        config.network.upload_kbps = Some(kbps);
+        config.output.auto_quality = true;
+    }
     let secs: u64 = args
         .iter()
         .position(|a| a == "--secs")
@@ -48,7 +63,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut bar = Source::new("Barra", SourceKind::Color { rgb: 0xFF0000 }, canvas);
     (bar.x, bar.y, bar.w, bar.h) = (0.0, 0.0, 200.0, 200.0);
     scene.sources.push(bar);
-    let text = SourceKind::Text { text: "Midulive selftest".into(), size: 96.0, rgb: 0xFFFFFF };
+    let text = SourceKind::Text { text: concat!(app_name!(), " selftest").into(), size: 96.0, rgb: 0xFFFFFF };
     scene.sources.push(Source::new("Texto", text, canvas));
     if args.iter().any(|a| a == "--demo-config") {
         // Genera un perfil de demostración en MIDULIVE_CONFIG_DIR (para capturas y pruebas de UI).
@@ -59,7 +74,7 @@ pub fn run(args: &[String]) -> i32 {
         scene.sources.push(Source::new("Fondo", SourceKind::Color { rgb: 0x141B3A }, canvas));
         let mut title = Source::new(
             "Título",
-            SourceKind::Text { text: "Midulive en directo".into(), size: 120.0, rgb: 0xFFFFFF },
+            SourceKind::Text { text: concat!(app_name!(), " en directo").into(), size: 120.0, rgb: 0xFFFFFF },
             canvas,
         );
         (title.x, title.y, title.w, title.h) = (120.0, 120.0, 1200.0, 160.0);
@@ -100,6 +115,13 @@ pub fn run(args: &[String]) -> i32 {
         println!("contenido: {:#?}", devices::list_shareable());
         println!("cámaras: {:?}", devices::list_cameras());
         println!("micrófonos: {:?}", devices::list_microphones());
+        #[cfg(not(target_os = "macos"))]
+        {
+            println!("hardware de vídeo:");
+            for line in platform::hw::report_blocking().summary() {
+                println!("  {line}");
+            }
+        }
         return 0;
     }
     if args.iter().any(|a| a == "--display") {
@@ -129,7 +151,11 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(path) = value_of("--video") {
         // Vídeo en bucle en el cuadrante inferior derecho; su audio sustituye al tono de prueba.
         let mut src = Source::new("Vídeo", SourceKind::Video { path, looping: true, muted: false }, canvas);
-        (src.x, src.y, src.w, src.h) = (640.0, 360.0, 640.0, 360.0);
+        let (w, h) = (canvas.0 as f32, canvas.1 as f32);
+        // --video-full: llena el lienzo (el banco de red necesita un vídeo que
+        // ocupe todo el bitrate; una escena de colores planos casi no ocupa).
+        (src.x, src.y, src.w, src.h) =
+            if args.iter().any(|a| a == "--video-full") { (0.0, 0.0, w, h) } else { (w / 2.0, h / 2.0, w / 2.0, h / 2.0) };
         scene.sources.push(src);
     }
     if args.iter().any(|a| a == "--countdown") {
@@ -166,6 +192,14 @@ pub fn run(args: &[String]) -> i32 {
         }
         source.effects.remove_background = args.iter().any(|a| a == "--remove-bg");
     }
+    if args.iter().any(|a| a == "--system-audio") {
+        config.audio.system_enabled = true;
+    }
+    if let Some(app) = value_of("--app") {
+        config.audio.system_enabled = true;
+        config.audio.apps.push(crate::config::AppAudio { id: 1, name: app.clone(), app, ..Default::default() });
+    }
+    let captures_output = args.iter().any(|a| a == "--system-audio" || a == "--app");
     if args.iter().any(|a| a == "--mic") {
         config.audio.mic_enabled = true;
         config.audio.mic_device = value_of("--mic-id");
@@ -193,10 +227,30 @@ pub fn run(args: &[String]) -> i32 {
         }
         config.destinations.push(dest);
     }
+    if args.iter().any(|a| a == "--twitch-test") {
+        match twitch_test_destination(&Config::load()) {
+            Some(dest) => config.destinations = vec![dest],
+            None => {
+                eprintln!("FALLO: no hay un Twitch con clave en la configuración");
+                return 1;
+            }
+        }
+    }
+    if let Some(kbps) = value_of("--kbps").and_then(|v| v.parse().ok()) {
+        config.output.video_bitrate_kbps = kbps;
+    }
+    if args.iter().any(|a| a == "--fixed-bitrate") {
+        config.output.dynamic_bitrate = false;
+    }
     let snapshot = value_of("--snapshot");
     let preview_canvas =
         if config.vertical.enabled && args.iter().any(|a| a == "--preview-vertical") { crate::config::Canvas::Vertical } else { crate::config::Canvas::Main };
 
+    // --perf: banco de rendimiento (tiempos de cada imagen, CPU y memoria).
+    let perf = args.iter().any(|a| a == "--perf");
+    if perf {
+        crate::engine::perf::collect();
+    }
     let (engine, _preview_rx) = Engine::new(&config);
     engine.set_transition(config.transition);
     engine.set_preview_canvases(&[preview_canvas]);
@@ -221,7 +275,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     // Señal de audio de prueba: tono de 440 Hz.
     let mic = engine.mixer().mic.clone();
-    let tone = !config.audio.mic_enabled && value_of("--video").is_none();
+    let tone = !config.audio.mic_enabled && value_of("--video").is_none() && !captures_output;
     std::thread::spawn(move || {
         if !tone {
             return;
@@ -258,14 +312,14 @@ pub fn run(args: &[String]) -> i32 {
         config.destinations.last_mut().unwrap().enabled = false;
         println!("destino tardío: {}", dest.name);
     }
-    if !config.destinations.is_empty() {
-        if let Err(e) = engine.start_stream(&config) {
+    if !config.destinations.is_empty()
+        && let Err(e) = engine.start_stream(&config) {
             eprintln!("FALLO start_stream: {e:#}");
             return 1;
         }
-    }
     let resync = args.iter().any(|a| a == "--resync");
     let transition = args.iter().any(|a| a == "--transition");
+    let mut bench = PerfRun::default();
     for i in 0..secs {
         for _ in 0..10 {
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
@@ -339,6 +393,12 @@ pub fn run(args: &[String]) -> i32 {
         if late_dest.is_some() {
             println!("t={}s lienzos={:?}", i + 1, s.bitrates.iter().map(|b| b.canvas).collect::<Vec<_>>());
         }
+        if perf {
+            bench.second(i + 1, &s);
+        }
+    }
+    if perf {
+        bench.report(&engine.stats());
     }
     let preview = engine.preview_frame(preview_canvas).map(|p| (p.width(), p.height()));
     println!("preview={preview:?} bitrates={:?}", engine.stats().bitrates);
@@ -359,18 +419,179 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+/// Los primeros segundos (abrir codificadores, decodificar, conectar) no cuentan.
+const PERF_WARMUP_SECS: u64 = 5;
+
+/// Lo que acumula `--perf` segundo a segundo tras el arranque.
+#[derive(Default)]
+struct PerfRun {
+    cpu: Vec<f32>,
+    mem_max_mb: f32,
+    lagged_at_start: u64,
+    threads_at_start: Vec<(String, u64)>,
+    started: Option<std::time::Instant>,
+}
+
+impl PerfRun {
+    fn second(&mut self, t: u64, s: &crate::engine::Stats) {
+        if t == PERF_WARMUP_SECS {
+            crate::engine::perf::take();
+            self.lagged_at_start = s.frames_lagged;
+            self.threads_at_start = thread_cpu_ticks();
+            self.started = Some(std::time::Instant::now());
+        } else if t > PERF_WARMUP_SECS {
+            self.cpu.push(s.cpu_percent);
+            self.mem_max_mb = self.mem_max_mb.max(s.mem_mb);
+        }
+    }
+
+    /// Una línea que se puede comparar entre versiones (y entre sistemas).
+    fn report(&self, s: &crate::engine::Stats) {
+        let Some(started) = self.started else {
+            println!("RENDIMIENTO sin datos: hacen falta más de {PERF_WARMUP_SECS} s (--secs)");
+            return;
+        };
+        let frames = crate::engine::perf::take();
+        let mut cpu = self.cpu.clone();
+        cpu.sort_by(f32::total_cmp);
+        let cpu_avg = cpu.iter().sum::<f32>() / cpu.len().max(1) as f32;
+        let cpu_p95 = cpu.get((cpu.len() * 95).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0.0);
+        let encoders: Vec<String> = s
+            .encoders
+            .iter()
+            .map(|e| format!("{:?}{}", e.kind, match e.hardware { Some(true) => "/gpu", Some(false) => "/cpu", None => "" }))
+            .collect();
+        match crate::engine::perf::summarize(&frames) {
+            Some(f) => println!(
+                "RENDIMIENTO codificadores={encoders:?} imágenes={} vuelta_p50={:.2} p95={:.2} p99={:.2} max={:.2} ms programa_p95={:.2} ms tarde={:.2}% retrasados={} cpu_media={cpu_avg:.1}% cpu_p95={cpu_p95:.1}% mem_max={:.0}MB",
+                f.frames,
+                f.p50_ms,
+                f.p95_ms,
+                f.p99_ms,
+                f.max_ms,
+                f.program_p95_ms,
+                f.late_percent,
+                s.frames_lagged.saturating_sub(self.lagged_at_start),
+                self.mem_max_mb,
+            ),
+            None => println!("RENDIMIENTO sin imágenes compuestas"),
+        }
+        // CPU de cada hilo (% de un núcleo), de más a menos.
+        let secs = started.elapsed().as_secs_f32().max(0.001);
+        let mut threads: Vec<(String, f32)> = thread_cpu_ticks()
+            .into_iter()
+            .map(|(name, ticks)| {
+                let before = self.threads_at_start.iter().find(|(n, _)| *n == name).map_or(0, |(_, t)| *t);
+                (name, ticks.saturating_sub(before) as f32 / CLOCK_TICKS / secs * 100.0)
+            })
+            .filter(|(_, pct)| *pct >= 0.5)
+            .collect();
+        threads.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if threads.is_empty() {
+            println!("RENDIMIENTO por hilo: no disponible en este sistema");
+        } else {
+            let list: Vec<String> = threads.iter().take(10).map(|(n, p)| format!("{n}={p:.1}%")).collect();
+            println!("RENDIMIENTO por hilo: {}", list.join(" "));
+        }
+    }
+}
+
+/// Ticks de reloj del núcleo por segundo (`USER_HZ`: 100 en todo Linux de escritorio).
+const CLOCK_TICKS: f32 = 100.0;
+
+/// CPU usada por cada nombre de hilo de este proceso (los del mismo nombre se suman).
+#[cfg(target_os = "linux")]
+fn thread_cpu_ticks() -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return out };
+    for task in tasks.flatten() {
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else { continue };
+        if let Some((name, ticks)) = parse_thread_stat(&stat) {
+            match out.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, total)) => *total += ticks,
+                None => out.push((name, ticks)),
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu_ticks() -> Vec<(String, u64)> {
+    Vec::new()
+}
+
+/// Nombre y utime+stime de una línea de `/proc/<pid>/task/<tid>/stat`. El
+/// nombre va entre paréntesis y puede llevar espacios o paréntesis.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_thread_stat(stat: &str) -> Option<(String, u64)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let name = stat.get(open + 1..close)?.to_string();
+    // Tras el nombre: estado (campo 3) … utime (14) y stime (15).
+    let fields: Vec<&str> = stat.get(close + 2..)?.split(' ').collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some((name, utime + stime))
+}
+
+#[cfg(test)]
+mod perf_tests {
+    #[test]
+    fn a_thread_stat_line_gives_its_name_and_cpu() {
+        let line = "4242 (midulive (gpu)) S 1 2 3 4 5 6 7 8 9 10 150 25 0 0 20 0 1 0 100 0 0";
+        assert_eq!(super::parse_thread_stat(line), Some(("midulive (gpu)".into(), 175)));
+        assert_eq!(super::parse_thread_stat("sin paréntesis"), None);
+    }
+}
+
 /// Guarda un frame (NV12 o BGRA) como PNG.
 fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
     let Some(frame) = frame else {
         eprintln!("sin frame para {path}");
         return;
     };
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         match platform::ci::write_png(&frame, path) {
             Ok(()) => println!("PNG {path}"),
             Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
         }
     });
+}
+
+/// El Twitch guardado, forzado a modo prueba: nunca sale en directo. `None` si
+/// no hay clave o si la marca de prueba no llegaría a Twitch.
+fn twitch_test_destination(saved: &Config) -> Option<Destination> {
+    let mut dest = saved.destinations.iter().find(|d| d.platform == Platform::Twitch && d.is_configured())?.clone();
+    dest.name = "Twitch (prueba)".into();
+    dest.enabled = true;
+    dest.enhanced = false;
+    dest.enhanced_vertical = false;
+    dest.canvas = crate::config::Canvas::Main;
+    dest.bandwidth_test = true;
+    dest.for_stream().key.split(['?', '&']).any(|p| p == "bandwidthtest=true").then_some(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_twitch_test_never_goes_live() {
+        let mut saved = Config::default();
+        saved.destinations.clear();
+        assert!(twitch_test_destination(&saved).is_none(), "sin Twitch");
+        let mut twitch = Destination::new(Platform::Twitch);
+        twitch.enhanced = true;
+        saved.destinations.push(twitch);
+        assert!(twitch_test_destination(&saved).is_none(), "sin clave");
+        for (key, ok) in [("live_x", true), ("live_x?a=1", true), ("live_x?bandwidthtest=false", false)] {
+            saved.destinations[0].key = key.into();
+            let dest = twitch_test_destination(&saved);
+            assert_eq!(dest.is_some(), ok, "{key}");
+            assert!(dest.is_none_or(|d| d.test_mode() && !d.enhanced && d.for_stream().key.ends_with("bandwidthtest=true")));
+        }
+    }
 }
 
 fn value_of_arg(args: &[String], flag: &str) -> Option<String> {
