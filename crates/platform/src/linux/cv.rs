@@ -35,6 +35,8 @@ struct Frame {
     recycle: Option<Weak<Spare>>,
     /// La misma imagen ya reducida en la GPU para un codificador más pequeño.
     rendition: std::sync::OnceLock<PixelBuffer>,
+    /// La vista previa D3D11 puede tener menos píxeles que la ventana.
+    native: Option<(u32, u32)>,
 }
 
 /// Memoria de frames ya soltados, lista para el siguiente.
@@ -70,7 +72,7 @@ impl Frame {
             }
             _ => return None,
         };
-        Some(Self { width, height, pixel_format, matrix, planes, recycle: None, rendition: std::sync::OnceLock::new() })
+        Some(Self { width, height, pixel_format, matrix, planes, recycle: None, rendition: std::sync::OnceLock::new(), native: None })
     }
 }
 
@@ -78,6 +80,15 @@ impl Frame {
 /// falta un `PixelBufferMut`, que es la única referencia.
 #[derive(Clone, Debug)]
 pub struct PixelBuffer(Arc<Frame>);
+
+/// Mantiene única la dirección del Arc, pero permite reciclar los planos.
+pub struct FrameIdentity(Weak<Frame>);
+
+impl FrameIdentity {
+    pub fn matches(&self, frame: &PixelBuffer) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&frame.0)
+    }
+}
 
 impl PartialEq for PixelBuffer {
     /// Como en macOS: el mismo buffer, no el mismo contenido.
@@ -89,10 +100,32 @@ impl PartialEq for PixelBuffer {
 impl Eq for PixelBuffer {}
 
 impl PixelBuffer {
+    #[cfg(windows)]
+    pub(crate) fn set_native_size(&mut self, size: (u32, u32)) {
+        if let Some(frame) = Arc::get_mut(&mut self.0) {
+            frame.native = Some(size);
+        }
+    }
+
+    pub fn native_size(&self) -> (u32, u32) {
+        self.0.native.unwrap_or((self.width() as u32, self.height() as u32))
+    }
+
+    /// Sólo la reducción BGRA de la rama D3D11 sigue sin encajar en el lienzo.
+    /// Un cuadro ya compuesto debe ocupar todo el rectángulo de la interfaz.
+    #[cfg(windows)]
+    pub fn window_preview_size(&self) -> Option<(u32, u32)> {
+        self.0.native.filter(|&(w, h)| w > 0 && h > 0 && self.pixel_format() == format::BGRA)
+    }
+
     /// Identidad del buffer (la misma mientras viva alguna copia): sirve de
     /// clave para no subir dos veces la misma imagen a la GPU.
     pub fn id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+
+    pub fn identity(&self) -> FrameIdentity {
+        FrameIdentity(Arc::downgrade(&self.0))
     }
 
     pub fn width(&self) -> usize {
@@ -253,6 +286,7 @@ impl BufferPool {
                 planes,
                 recycle: None,
                 rendition: std::sync::OnceLock::new(),
+                native: None,
             },
             None => Frame::new(self.width as usize, self.height as usize, self.pixel_format, self.matrix)?,
         };
@@ -269,6 +303,30 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_identity_does_not_keep_pixels_or_match_recycled_frames() {
+        let pool = BufferPool::new(16, 10, format::BGRA, ColorMatrix::Bt709).unwrap();
+        let frame = pool.next().unwrap();
+        let id = frame.identity();
+        assert!(id.matches(&frame.clone()));
+        drop(frame);
+        assert_eq!(pool.spare_count(), 1);
+        assert!(!id.matches(&pool.next().unwrap()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_preview_requires_bgra_and_explicit_native_size() {
+        let frame = |format| BufferPool::new(16, 10, format, ColorMatrix::Bt709).unwrap().next().unwrap();
+        let mut bgra = frame(format::BGRA);
+        assert_eq!(bgra.window_preview_size(), None);
+        bgra.set_native_size((1920, 1200));
+        assert_eq!(bgra.clone().window_preview_size(), Some((1920, 1200)));
+        let mut nv12 = frame(format::NV12_VIDEO);
+        nv12.set_native_size((1920, 1200));
+        assert_eq!(nv12.window_preview_size(), None);
+    }
 
     #[test]
     fn nv12_has_half_size_chroma() {

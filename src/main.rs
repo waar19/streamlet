@@ -78,10 +78,15 @@ fn main() {
     config::adopt_original_settings();
     #[cfg(not(target_os = "macos"))]
     platform::audio_capture::set_client_name(APP_NAME);
+    let args: Vec<String> = std::env::args().collect();
+    // Esta prueba arranca el sondeo en su propia fase, antes de crear el motor.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--selftest") && args.iter().any(|a| a == "--window-phases") {
+        exit_now(selftest::window_phases(&args));
+    }
     // GPUs y códecs por hardware: en segundo plano, el panel de GPU lo muestra al terminar.
     #[cfg(not(target_os = "macos"))]
     platform::hw::start();
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--import-obs") {
         std::process::exit(obs_import::cli(&args));
     }

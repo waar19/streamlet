@@ -4,6 +4,23 @@ La revisión de la ruta de captura, composición, codificación, audio y RTMP en
 Windows, junto con las medidas y el experimento pendiente, está en
 [WINDOWS-PERFORMANCE.md](WINDOWS-PERFORMANCE.md).
 
+**Windows · 19 de diciembre de 2026.** Probada la compilación local con
+Fortnite, DLSS Calidad y NVENC P4. El MP4 mantuvo 60 FPS durante 59,4 s
+con un máximo de 17 ms entre cuadros. La RTX promedió 88,13 °C y llegó
+a 89 °C. En la comparación de dos minutos, limitar el juego a 60 FPS
+dio 81,24 °C sin captura y 86,67 °C al grabar. Desactivar sombras y
+reflejos dio 86,19 °C de media y 59,891 FPS grabados. Sigue pendiente
+sostener menos de 85 °C durante la grabación. Se restauró el límite
+original de 120 FPS, que dio 60 FPS de vídeo sin intervalos de más de
+25 ms en esta serie.
+Conservar el intervalo de WGC en 0 ms. Los ensayos con 4 y 8 ms aumentaron
+la variación entre entregas.
+
+Revisar las pruebas de escalado, memoria y estimaciones de subida.
+Comparar GPU y RAM con `--scaled-480p`, comprobar el relevo con
+`--ram-fallback` y repetir en 1080p60. Validar también las categorías
+de Twitch en la nueva portátil sin abrir dos copias con la misma sesión.
+
 Lo que falta para dar el producto por terminado, en orden de prioridad.
 Estado al 12 de diciembre de 2026. 0.6.0 está en commit (16589fd).
 **Lo de 0.7.0 (páginas web y quitar el fondo en Linux y Windows) no está

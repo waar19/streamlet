@@ -69,6 +69,9 @@ const MAX_SCHEDULED: usize = 12;
 /// composición cuando nada ha cambiado.
 #[derive(Default)]
 pub struct FrameSlot {
+    /// En Windows se consulta antes de descargar la textura de una ventana.
+    #[cfg(windows)]
+    pub(crate) background_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
     frame: Mutex<Option<PixelBuffer>>,
     scheduled: Mutex<VecDeque<(Instant, PixelBuffer)>>,
     generation: AtomicU64,

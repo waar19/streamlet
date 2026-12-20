@@ -74,8 +74,8 @@ pub fn apply_recommendation(config: &mut Config, rec: &Recommendation, live: boo
     // vertical no puede pasar de ese bitrate sin salirse de la subida medida.
     config.vertical.bitrate_kbps = config.vertical.bitrate_kbps.min(rec.video_kbps);
     config.output.encoder = rec.encoder;
-    if rec.measured_upload_kbps.is_some() {
-        config.network.upload_kbps = rec.measured_upload_kbps;
+    if let Some(kbps) = rec.measured_upload_kbps {
+        config.network.record_test(kbps);
     }
     // Se recomienda activarlo con poco margen, pero nunca se apaga: es la red
     // de seguridad si la conexión empeora.
@@ -92,7 +92,6 @@ impl SetupWizard {
                 .filter(|d| d.enabled && d.is_configured())
                 .map(|d| d.id).collect()
         }).unwrap_or_default();
-        let record_only = selected_destinations.is_empty();
         // Las pruebas no prueban la GPU de verdad: usan `fake_system`.
         #[cfg(not(test))]
         cx.spawn(async move |this, cx| {
@@ -109,7 +108,7 @@ impl SetupWizard {
             test: TestState::Idle,
             stop: None,
             activities: Activities { game: true, music: true },
-            record_only,
+            record_only: false,
             selected_destinations,
             applied: None,
             run: 0,
@@ -201,7 +200,7 @@ impl SetupWizard {
         self.main
             .upgrade()
             .map(|m| m.read(cx).config.destinations.iter()
-                .filter(|d| d.is_configured() && self.selected_destinations.contains(&d.id))
+                .filter(|d| self.selected_destinations.contains(&d.id))
                 .map(|d| d.platform).collect())
             .unwrap_or_default()
     }
@@ -215,14 +214,16 @@ impl SetupWizard {
         config
             .destinations
             .iter()
-            .filter(|d| d.is_configured() && self.selected_destinations.contains(&d.id))
+            .filter(|d| self.selected_destinations.contains(&d.id))
             .find_map(|d| crate::engine::rtmp::parse_url(d.server.trim()).ok())
             .map(|url| (url.host, url.port))
     }
 
     pub fn recommendation(&self, cx: &App) -> Recommendation {
         let audio = self.main.upgrade().map_or(160, |m| m.read(cx).config.output.audio_bitrate_kbps);
-        let saved = self.main.upgrade().and_then(|m| m.read(cx).config.network.upload_kbps);
+        let mut ids: Vec<_> = self.selected_destinations.iter().copied().collect();
+        ids.sort_unstable();
+        let saved = self.main.upgrade().and_then(|m| m.read(cx).config.network.budget(&ids));
         recommend_with_saved_upload(&self.hardware(), if self.record_only { None } else { self.speed() }, if self.record_only { None } else { saved }, &self.destinations(cx), audio, self.activities)
     }
 
@@ -295,8 +296,6 @@ impl SetupWizard {
                 }
                 for d in &mut m.config.destinations { d.enabled = false; }
                 Ok(())
-            } else if selected.is_empty() {
-                Err(tr("Elige al menos un destino conectado.", "Choose at least one connected destination.").into())
             } else {
                 let result = apply_recommendation(&mut m.config, &rec, false);
                 if result.is_ok() {
@@ -313,7 +312,7 @@ impl SetupWizard {
                     before.0, before.1, before.2,
                     m.config.video.width, m.config.video.height, m.config.video.fps,
                     m.config.output.video_bitrate_kbps,
-                    m.config.network.upload_kbps.unwrap_or(0),
+                    m.config.saved_upload().unwrap_or(0),
                 );
                 m.video_changed(cx);
                 if before.0 != m.config.video.width || before.1 != m.config.video.height {
@@ -342,6 +341,13 @@ fn row(label: &'static str, value: impl Into<SharedString>, cx: &App) -> Div {
         .items_start()
         .child(div().w(px(150.)).flex_none().text_sm().text_color(cx.theme().muted_foreground).child(label))
         .child(div().flex_1().min_w_0().text_sm().child(value.into()))
+}
+
+fn explained_row(label: &'static str, value: impl Into<SharedString>, help: &'static str, cx: &App) -> Div {
+    v_flex()
+        .gap_0p5()
+        .child(row(label, value, cx))
+        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(help))
 }
 
 /// El resultado de la prueba en pocas líneas: velocidad, cómo se conecta y
@@ -402,9 +408,9 @@ impl SetupWizard {
             trf!("{} · {} núcleos", "{} · {} cores", info.cpu, info.cores)
         };
         let encoder = info.encoder.clone().unwrap_or_else(|| tr("Procesador (x264): no hay codificador por hardware", "Processor (x264): no hardware encoder").into());
-        let connected: Vec<_> = self.main.upgrade().map(|m| m.read(cx).config.destinations.iter()
-            .filter(|d| d.is_configured())
-            .map(|d| (d.id, d.name.clone(), d.platform))
+        let destinations: Vec<_> = self.main.upgrade().map(|m| m.read(cx).config.destinations.iter()
+            .filter(|d| d.platform != Platform::Custom || d.is_configured())
+            .map(|d| (d.id, d.name.clone(), d.platform, d.is_configured()))
             .collect()).unwrap_or_default();
         v_flex()
             .gap_2()
@@ -424,29 +430,32 @@ impl SetupWizard {
                     this.stop_test();
                     this.test = TestState::Idle;
                     this.applied = None;
-                    this.record_only = *on || this.selected_destinations.is_empty();
+                    this.record_only = *on;
                     cx.notify();
                 })))
-            .child(div().text_sm().font_medium().child(tr("Destinos conectados", "Connected destinations")))
-            .children(connected.into_iter().map(|(id, name, platform)| {
-                Switch::new(format!("setup-destination-{id}"))
-                    .small()
-                    .label(format!("{} · {name}", platform.label()))
-                    .checked(!self.record_only && self.selected_destinations.contains(&id))
-                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                        this.stop_test();
-                        this.test = TestState::Idle;
-                        this.applied = None;
-                        if *on { this.selected_destinations.insert(id); } else { this.selected_destinations.remove(&id); }
-                        this.record_only = this.selected_destinations.is_empty();
-                        cx.notify();
+            .when(!self.record_only, |el| {
+                el.child(div().text_sm().font_medium().child(tr("¿Dónde quieres emitir?", "Where do you want to stream?")))
+                    .child(div().text_xs().text_color(muted).child(tr(
+                        "Puedes elegir plataformas antes de conectarlas. Si no eliges ninguna, se calcula la calidad para un solo destino.",
+                        "Choose platforms before connecting them. If you leave them unselected, the recommendation assumes one destination.",
+                    )))
+                    .children(destinations.into_iter().map(|(id, name, platform, configured)| {
+                        let label = if name == platform.label() { name } else { format!("{} · {name}", platform.label()) };
+                        let label = if configured { label } else {
+                            format!("{label} · {}", tr("Por configurar", "Setup pending"))
+                        };
+                        Switch::new(format!("setup-destination-{id}"))
+                            .small()
+                            .label(label)
+                            .checked(self.selected_destinations.contains(&id))
+                            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                this.stop_test();
+                                this.test = TestState::Idle;
+                                this.applied = None;
+                                if *on { this.selected_destinations.insert(id); } else { this.selected_destinations.remove(&id); }
+                                cx.notify();
+                            }))
                     }))
-            }))
-            .when(self.main.upgrade().is_none_or(|m| !m.read(cx).config.destinations.iter().any(|d| d.is_configured())), |el| {
-                el.child(div().text_xs().text_color(muted).child(tr(
-                    "Conecta Twitch o Kick en Ajustes → Emisión para incluirlos aquí.",
-                    "Connect Twitch or Kick in Settings → Stream to include them here.",
-                )))
             })
     }
 
@@ -491,8 +500,8 @@ impl SetupWizard {
         v_flex()
             .gap_3()
             .child(div().text_sm().text_color(muted).child(tr(
-                "Mide tu subida y tu bajada con los servidores de Cloudflare (speed.cloudflare.com) y después sube 40 s a ritmo de directo para ver si la conexión aguanta, midiendo el retardo con el servidor de tu plataforma. Tarda alrededor de un minuto y sólo envía datos de relleno.",
-                "Measures your upload and download with Cloudflare's servers (speed.cloudflare.com), then uploads for 40 s at stream pace to see whether the connection holds, measuring the delay to your platform's server. It takes about a minute and only sends filler data.",
+                "Mide tu subida y bajada con Cloudflare y comprueba la estabilidad durante 40 s de subida sostenida. Si elegiste un destino con servidor, también mide la latencia hasta allí. La prueba tarda alrededor de un minuto y funciona sin escenas ni claves de emisión.",
+                "Measures upload and download with Cloudflare and checks stability during 40 seconds of sustained upload. If you selected a destination with a server, it also checks latency to that server. The test takes about a minute and works without scenes or stream keys.",
             )))
             .child(
                 v_flex()
@@ -532,8 +541,8 @@ impl SetupWizard {
             })
             .when(!running && !matches!(self.test, TestState::Done(_)), |el| {
                 el.child(div().text_xs().text_color(muted).child(tr(
-                    "Puedes seguir sin medir: la recomendación tendrá en cuenta sólo tu equipo.",
-                    "You can go on without measuring: the recommendation will only consider your computer.",
+                    "Puedes seguir sin medir. Si tienes una subida guardada, se usará para estimar la calidad.",
+                    "You can continue without measuring. If a saved upload speed is available, it will be used to estimate quality.",
                 )))
             })
     }
@@ -548,15 +557,27 @@ impl SetupWizard {
             );
         }
         let rec = self.recommendation(cx);
-        let (current, current_kbps, current_encoder) = self.main.upgrade().map_or_else(Default::default, |m| {
+        let (current, current_kbps, current_encoder, dynamic_bitrate, light_mode) = self.main.upgrade().map_or_else(Default::default, |m| {
             let c = &m.read(cx).config;
             (
                 resolution(c.video.width, c.video.height, c.video.fps),
                 c.output.video_bitrate_kbps,
                 c.output.encoder.label().to_string(),
+                c.output.dynamic_bitrate,
+                c.video.light_mode,
             )
         });
-        let dests = self.destinations(cx).len();
+        let destinations = self.destinations(cx);
+        let dests = destinations.len();
+        let pending = if self.record_only {
+            None
+        } else {
+            self.main.upgrade().and_then(|m| {
+                m.read(cx).config.destinations.iter()
+                    .find(|d| self.selected_destinations.contains(&d.id) && !d.is_configured())
+                    .map(|d| d.id)
+            })
+        };
         let change = |now: String, then: String| if now == then { then } else { format!("{now}  →  {then}") };
         let usage = match rec.upload_budget_mbps {
             Some(budget) => trf!(
@@ -576,26 +597,54 @@ impl SetupWizard {
         let applied = self.applied.clone();
         v_flex()
             .gap_2()
-            .child(row(tr("Uso", "Use"), if self.record_only { tr("Solo grabar", "Record only").into() } else { self.destinations(cx).iter().map(|p| p.label()).collect::<Vec<_>>().join(" + ") }, cx))
-            .child(row(tr("Resolución", "Resolution"), change(current, resolution(rec.width, rec.height, rec.fps)), cx))
+            .child(row(tr("Uso", "Use"), if self.record_only {
+                tr("Solo grabar", "Record only").into()
+            } else if destinations.is_empty() {
+                tr("Emitir a un destino", "Stream to one destination").into()
+            } else {
+                destinations.iter().map(|p| p.label()).collect::<Vec<_>>().join(" + ")
+            }, cx))
+            .when(pending.is_some(), |el| el.child(div().text_xs().text_color(muted).child(tr(
+                "Completa la conexión o añade la clave en Ajustes → Emisión antes de salir en directo.",
+                "Connect your account or add the stream key in Settings → Stream before going live.",
+            ))))
+            .child(explained_row(
+                tr("Resolución y fluidez", "Resolution and frame rate"),
+                change(current, resolution(rec.width, rec.height, rec.fps)),
+                tr(
+                    "La resolución determina cuánto detalle se ve. Los fps indican cuántas imágenes se muestran por segundo. 60 fps hace más fluido el movimiento y exige más al equipo.",
+                    "Resolution determines how much detail you see. FPS means frames per second. At 60 fps motion is smoother and your computer does more work.",
+                ), cx,
+            ))
             .when(self.record_only, |el| el.child(row(tr("Calidad de grabación", "Recording quality"), self.main.upgrade().map_or(RecordQuality::High, |m| {
                 let quality = m.read(cx).config.output.record_quality;
                 if quality == RecordQuality::SameAsStream { RecordQuality::High } else { quality }
             }).label().to_string(), cx)))
-            .when(!self.record_only, |el| el.child(row(
+            .when(!self.record_only, |el| el.child(explained_row(
                 tr("Bitrate de vídeo", "Video bitrate"),
                 change(format!("{current_kbps} kbps"), format!("{} kbps", rec.video_kbps)),
+                tr(
+                    "Es la cantidad de datos de vídeo que envías por segundo a cada destino. Más datos pueden mejorar la imagen y necesitan más velocidad de subida.",
+                    "This is how much video data you send each second to each destination. More data can improve the picture and needs more upload speed.",
+                ),
                 cx,
             )))
-            .when(!self.record_only, |el| el.child(row(tr("Codificador", "Encoder"), change(current_encoder, rec.encoder.label().to_string()), cx)))
-            .when(!self.record_only, |el| el.child(row(
+            .when(!self.record_only, |el| el.child(explained_row(
+                tr("Codificador", "Encoder"),
+                change(current_encoder, rec.encoder.label().to_string()),
+                super::settings::encoder_help(),
+                cx,
+            )))
+            .when(!self.record_only, |el| el.child(explained_row(
                 tr("Bitrate dinámico", "Dynamic bitrate"),
-                if rec.dynamic_bitrate { tr("Activado", "On") } else { tr("Desactivado", "Off") },
+                if dynamic_bitrate || rec.dynamic_bitrate { tr("Activado", "On") } else { tr("Desactivado", "Off") },
+                super::settings::dynamic_bitrate_help(),
                 cx,
             )))
-            .child(row(
+            .child(explained_row(
                 tr("Equipo modesto", "Modest computer"),
-                if rec.light_mode { tr("Activado", "On") } else { tr("No hace falta", "Not needed") },
+                if light_mode || (!self.record_only && rec.light_mode) { tr("Activado", "On") } else { tr("Desactivado", "Off") },
+                super::settings::light_mode_help(),
                 cx,
             ))
             .when(!self.record_only, |el| el.child(div().pt_1().text_sm().text_color(muted).child(usage)))
@@ -611,11 +660,18 @@ impl SetupWizard {
                 )
             })
             .when_some(applied, |el, result| match result {
-                Ok(()) => el.child(
-                    status_box(palette::ok(), cx)
-                        .debug_selector(|| "setup-applied".into())
-                        .child(div().flex_1().min_w_0().text_sm().child(tr("Listo: ajustes aplicados.", "Done: settings applied."))),
-                ),
+                Ok(()) => el
+                    .child(status_box(palette::ok(), cx).debug_selector(|| "setup-applied".into())
+                        .child(div().flex_1().min_w_0().text_sm().child(tr("Listo: ajustes aplicados.", "Done: settings applied."))))
+                    .when_some(pending, |el, id| el.child(
+                        Button::new("setup-configure-destination").outline().small()
+                            .label(tr("Configurar destino", "Set up destination"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let Some(main) = this.main.upgrade() else { return };
+                                window.close_dialog(cx);
+                                main.update(cx, |m, cx| super::settings::open_destination(m, id, window, cx));
+                            })),
+                    )),
                 Err(error) => el.child(status_box(palette::live(), cx).debug_selector(|| "setup-apply-error".into()).child(div().flex_1().min_w_0().text_sm().child(error))),
             })
     }

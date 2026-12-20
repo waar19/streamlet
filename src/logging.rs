@@ -21,7 +21,27 @@ const QUEUE_LINES: usize = 4096;
 
 struct Logger {
     tx: Option<Sender<String>>,
+    #[cfg(windows)]
+    console: Option<Sender<String>>,
     dropped: AtomicU64,
+}
+
+// En Windows una consola redirigida puede bloquear durante varios cuadros.
+// No compartir su cola con el archivo: si el consumidor deja de leer, el
+// registro de disco y la entrega de vídeo deben seguir funcionando.
+#[cfg(windows)]
+fn console_writer() -> Option<Sender<String>> {
+    let (tx, rx) = bounded::<String>(256);
+    std::thread::Builder::new().name("streamlet-stderr".into()).spawn(move || {
+        platform::process::set_thread_qos(platform::process::ThreadQos::Utility);
+        let mut stderr = std::io::stderr();
+        while let Ok(line) = rx.recv() {
+            if stderr.write_all(line.as_bytes()).is_err() {
+                break;
+            }
+        }
+    }).ok()?;
+    Some(tx)
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
@@ -41,9 +61,16 @@ impl log::Log for Logger {
         }
         // `eprintln!` hace un pánico si stderr es una tubería ya cerrada (p. ej.
         // lanzada desde una terminal con `| tee` que se cierra antes).
-        let _ = writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args());
+        let message = format!("[{}] {}\n", record.level(), record.args());
+        #[cfg(not(windows))]
+        let _ = std::io::stderr().write_all(message.as_bytes());
+        #[cfg(windows)]
+        if let Some(console) = &self.console {
+            // La copia de consola es opcional. Nunca esperar si se llena.
+            let _ = console.try_send(message.clone());
+        }
         let Some(tx) = &self.tx else { return };
-        let line = format!("{} [{}] {}\n", timestamp(), record.level(), record.args());
+        let line = format!("{} {message}", timestamp());
         if let Err(TrySendError::Full(_)) = tx.try_send(line) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -147,11 +174,33 @@ pub fn init() {
         }
         None => None,
     };
-    let logger = LOGGER.get_or_init(|| Logger { tx, dropped: AtomicU64::new(0) });
+    let logger = LOGGER.get_or_init(|| Logger {
+        tx,
+        #[cfg(windows)]
+        console: console_writer(),
+        dropped: AtomicU64::new(0),
+    });
     if log::set_logger(logger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
     install_panic_hook();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn stalled_console_does_not_block_file_logging() {
+    use log::Log;
+    let (tx, rx) = bounded(1);
+    let (console, stalled) = bounded(1);
+    console.try_send(String::from("pendiente")).unwrap();
+    let logger = Logger { tx: Some(tx), console: Some(console), dropped: AtomicU64::new(0) };
+    let worker = std::thread::spawn(move || {
+        logger.log(&log::Record::builder().level(log::Level::Warn).args(format_args!("prueba")).build());
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(line.ends_with(" [WARN] prueba\n"));
+    assert_eq!(stalled.try_recv().unwrap(), "pendiente");
+    worker.join().unwrap();
 }
 
 /// Deja escrito dónde y por qué ocurrió un pánico antes de capturar la traza

@@ -258,6 +258,11 @@ type CaptureSlots = HashMap<CaptureKey, CaptureSlot>;
 /// Sesión de una captura que se está reabriendo (ver `Inner::reopen_capture`).
 struct Reopening;
 
+/// En esta entrada publica la rama de vista previa de NVENC. Se conserva
+/// el FrameSlot para los lectores y para el primer tick de vuelta por RAM.
+#[cfg(windows)]
+struct SharedWindow;
+
 struct CaptureEntry {
     slot: Arc<FrameSlot>,
     /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
@@ -319,6 +324,11 @@ pub struct CanvasBitrate {
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub render_fps: f32,
+    /// Primera pista del lienzo principal, o del vertical si es el único.
+    /// No se suman los FPS de varias calidades o destinos.
+    pub encoded_fps: Option<f32>,
+    /// Paquetes de audio o vídeo perdidos en la cola de la grabación.
+    pub record_dropped: u64,
     pub streaming: bool,
     pub recording: bool,
     pub stream_secs: u64,
@@ -382,6 +392,63 @@ pub enum FrameHealth {
 struct RenderSession {
     encoders: enhanced_session::CanvasEncoders,
     started: Instant,
+    rate: Mutex<OutputRate>,
+}
+
+#[derive(Default)]
+struct OutputRate {
+    previous: Option<(Instant, u64)>,
+    fps: Option<f32>,
+}
+
+impl OutputRate {
+    fn sample(&mut self, now: Instant, count: u64) -> Option<f32> {
+        if let Some((at, before)) = self.previous && count >= before {
+            let dt = now.saturating_duration_since(at);
+            // Las consultas extra de la interfaz no acortan la ventana.
+            if dt < Duration::from_millis(750) {
+                return self.fps;
+            }
+            self.fps = Some((count - before) as f32 / dt.as_secs_f32());
+        } else {
+            self.fps = None;
+        }
+        self.previous = Some((now, count));
+        self.fps
+    }
+}
+
+impl RenderSession {
+    fn encoded_fps(&self) -> Option<f32> {
+        let (encoder, _, _) = self.encoders.iter().flatten().find_map(|(tracks, _)| tracks.first())?;
+        self.rate.lock().sample(Instant::now(), encoder.frames_encoded())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn output_fps_counts_one_track_and_detects_a_stall() {
+    let mut rate = OutputRate::default();
+    let start = Instant::now();
+    let mut at = |ms, frames| rate.sample(start + Duration::from_millis(ms), frames);
+    assert_eq!(at(0, 120), None);
+    assert_eq!(at(100, 121), None);
+    assert_eq!(at(1000, 150), Some(30.0));
+    assert_eq!(at(1001, 151), Some(30.0));
+    assert_eq!(at(2000, 210), Some(60.0));
+    assert_eq!(at(3000, 210), Some(0.0));
+    assert_eq!(at(4000, 0), None);
+}
+
+#[cfg(windows)]
+struct WindowCaptureTrace {
+    at: Instant,
+    streaming: bool,
+    recording: bool,
+    encoded: u64,
+    lagged: u64,
+    dropped: u64,
+    windows: HashMap<u32, u64>,
 }
 
 struct Inner {
@@ -403,8 +470,11 @@ struct Inner {
     /// Alguien usa los frames (preview visible, emisión o grabación).
     consuming: Arc<AtomicBool>,
     captures: Mutex<HashMap<CaptureKey, CaptureEntry>>,
-    /// Diagnóstico de capturas de ventana durante un directo: generación por HWND.
-    capture_trace: Mutex<Option<(Instant, u64, HashMap<u32, u64>)>>,
+    /// Diagnóstico de capturas de ventana durante una emisión o grabación.
+    #[cfg(windows)]
+    capture_trace: Mutex<Option<WindowCaptureTrace>>,
+    #[cfg(windows)]
+    trace_audio_pending: AtomicBool,
     /// Pantallas, ventanas y cámaras visibles en las demás escenas. En directo
     /// (o grabando) siguen abiertas: al cambiar de escena ya tienen imagen.
     standby: Mutex<Vec<CaptureKey>>,
@@ -444,7 +514,8 @@ struct Inner {
     render_session: Mutex<Option<Arc<RenderSession>>>,
     /// Hubs que reciben la mezcla de la grabación (grabador y búfer de clips).
     /// Aparte de `Inner`: lo guarda el sink del mezclador, que vive en `Inner`.
-    record_audio_hubs: Arc<RwLock<Vec<std::sync::Weak<Hub>>>>,
+    record_routes: Arc<Mutex<RecordRoutes>>,
+    audio_close: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Pistas separadas de la mezcla de la grabación en marcha (`None`: parada).
     record_audio: Mutex<Option<Vec<u8>>>,
     /// Su bitrate, para rehacerla al parar el directo o la grabación (sin `Config`).
@@ -485,6 +556,12 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+#[derive(Default)]
+struct RecordRoutes {
+    hubs: Vec<Weak<Hub>>,
+    tail: Option<super::recorder::AudioTail>,
+}
+
 /// ¿Se ve la fuente en algún lienzo activo?
 /// ¿Toca refrescar el preview en este tick? Con el modo ahorro, en directo,
 /// como mucho 30 veces por segundo (sin emitir, el lienzo ya va a 30).
@@ -510,13 +587,63 @@ fn gpu_scale_enabled() -> bool {
 
 /// Ritmo del preview en directo: a 30 fps en el modo ahorro y a 15 con la
 /// ventana en segundo plano en modo juego (`background`).
+#[cfg(test)]
 fn preview_due_in(live: bool, eco: bool, background: bool, fps: u32, frame_index: u64) -> bool {
+    preview_tick(live, eco, background, false, fps, frame_index)
+}
+
+#[test]
+fn pressure_only_limits_background_game_preview() {
+    let count = |live, background| (0..60).filter(|i| preview_tick(live, false, background, true, 60, *i)).count();
+    assert_eq!(count(true, true), 5);
+    assert_eq!(count(true, false), 60);
+    assert_eq!(count(false, true), 60);
+}
+
+fn preview_tick(live: bool, eco: bool, background: bool, pressure: bool, fps: u32, frame_index: u64) -> bool {
     let cap = match (live, background, eco) {
+        (true, true, _) if pressure => 5,
         (true, true, _) => 15,
         (true, false, true) => 30,
         _ => return true,
     };
     frame_index.is_multiple_of(u64::from(fps.div_ceil(cap).max(1)))
+}
+
+/// Sólo afecta a las descargas de la ventana compartida, no a la salida ni
+/// a la edición en primer plano. La ruta común conserva su propio reloj.
+#[cfg(windows)]
+fn preview_saving(setting: Option<bool>, pressure: bool) -> bool {
+    setting.unwrap_or(pressure)
+}
+
+#[cfg(windows)]
+fn direct_preview_due(due: bool, background: bool, saving: bool, pressure: bool, fps: u32, frame_index: u64) -> bool {
+    if !saving || !background {
+        return due;
+    }
+    // Bajo presión basta el mismo pulso de respaldo que con la previa
+    // oculta. Cada petición supone conversión, descarga y composición.
+    let cap = if pressure { 1 } else { 5 };
+    frame_index.is_multiple_of(u64::from(fps.div_ceil(cap).max(1)))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn direct_preview_budget_only_affects_background_downloads() {
+    assert!(!preview_saving(None, false));
+    assert!(preview_saving(None, true));
+    assert!(!preview_saving(Some(false), true));
+    assert!(preview_saving(Some(true), false));
+    for fps in [30, 60] {
+        let count = |pressure| (0..u64::from(fps)).filter(|i| direct_preview_due(true, true, true, pressure, fps, *i)).count();
+        assert_eq!(count(false), 5);
+        assert_eq!(count(true), 1);
+    }
+    for due in [true, false] {
+        assert_eq!(direct_preview_due(due, false, true, true, 60, 1), due);
+        assert_eq!(direct_preview_due(due, true, false, true, 60, 1), due);
+    }
 }
 
 #[cfg(test)]
@@ -564,12 +691,13 @@ fn standby_captures(scenes: &[Scene], vertical: bool) -> Vec<CaptureKey> {
 impl Inner {
     /// Llamar con el cerrojo de sesión tomado para publicar los cambios en orden.
     fn publish_encoders(&self, session: Option<&Session>) {
-        *self.record_audio_hubs.write() = session
+        self.record_routes.lock().hubs = session
             .map(|s| s.pipelines.iter().chain(std::iter::once(&s.recording)).flatten().map(|p| Arc::downgrade(&p.hub)).collect())
             .unwrap_or_default();
         let next = session.filter(|s| !s.is_empty()).map(|s| Arc::new(RenderSession {
             encoders: s.canvas_encoders(),
             started: s.started,
+            rate: Mutex::default(),
         }));
         let previous = std::mem::replace(&mut *self.render_session.lock(), next);
         // El último Arc puede drenar VideoToolbox al soltarse, fuera del cerrojo de render.
@@ -610,6 +738,32 @@ impl Inner {
         }
         for entry in self.captures.lock().values() {
             entry.shown.store(consuming && entry.in_scene, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(windows)]
+    fn switch_window_capture(&self, previous: Option<u32>, next: Option<u32>, video: &VideoSettings) {
+        let mut captures = self.captures.lock();
+        if let Some(id) = previous.filter(|id| Some(*id) != next) {
+            let key = CaptureKey::Window(id);
+            if let Some(entry) = captures.get_mut(&key)
+                && entry._session.is::<SharedWindow>()
+            {
+                // En Windows start_capture abre WGC en un hilo normal.
+                entry._session = super::start_capture(&key, entry.slot.clone(), video, None, &self.consuming, &entry.shown);
+                log::info!("Ventana {id}: se reabre la captura común");
+            }
+        }
+        if let Some(id) = next
+            && let Some(entry) = captures.get_mut(&CaptureKey::Window(id))
+            && !entry._session.is::<SharedWindow>()
+        {
+            let old = std::mem::replace(&mut entry._session, Arc::new(SharedWindow));
+            drop(captures);
+            platform::process::spawn_detached("midulive-close-capture", move || {
+                drop(old);
+                log::info!("Ventana {id}: captura compartida por NVENC y la vista previa");
+            });
         }
     }
 
@@ -740,7 +894,10 @@ impl Engine {
             preview_canvases: Mutex::new([true, false]),
             consuming: Arc::new(AtomicBool::new(true)),
             captures: Mutex::new(HashMap::new()),
+            #[cfg(windows)]
             capture_trace: Mutex::new(None),
+            #[cfg(windows)]
+            trace_audio_pending: AtomicBool::new(false),
             standby: Mutex::new(standby_captures(&config.scenes, vertical.is_some())),
             capture_slots: Mutex::default(),
             audio_sessions: Mutex::new(AudioSessions::default()),
@@ -761,7 +918,8 @@ impl Engine {
             pipeline_init: Mutex::new(()),
             session: Mutex::new(None),
             render_session: Mutex::new(None),
-            record_audio_hubs: Arc::default(),
+            record_routes: Arc::default(),
+            audio_close: Mutex::default(),
             record_audio: Mutex::new(None),
             record_audio_kbps: AtomicU32::new(160),
             clips: Mutex::default(),
@@ -1088,39 +1246,65 @@ impl Engine {
     /// esta cifra es diagnóstico, no motivo para reiniciar su captura.
     #[cfg(windows)]
     fn trace_window_captures(&self) {
-        if !self.is_streaming() {
+        let streaming = self.is_streaming();
+        let recording = self.is_recording();
+        if !streaming && !recording {
             *self.inner.capture_trace.lock() = None;
+            self.inner.trace_audio_pending.store(false, Ordering::Relaxed);
             return;
         }
         let now = Instant::now();
-        if self.inner.capture_trace.lock().as_ref().is_some_and(|(start, _, _)| now.duration_since(*start) < Duration::from_secs(10)) {
+        if self.inner.capture_trace.lock().as_ref().is_some_and(|t| {
+            t.streaming == streaming && t.recording == recording && now.duration_since(t.at) < Duration::from_secs(10)
+        }) {
             return;
         }
         let stats = self.stats();
-        let encoded = stats.frames_encoded;
-        let windows: HashMap<u32, u64> = self.inner.captures.lock().iter().filter_map(|(key, entry)| {
-            if let CaptureKey::Window(id) = key && entry.in_scene {
-                Some((*id, entry.slot.generation()))
-            } else {
-                None
-            }
-        }).collect();
+        let gpu: Vec<_> = stats.gpu.devices.iter()
+            .map(|d| (&d.pci, d.utilization, d.encoder, d.temperature, d.clock_mhz, d.thermal, d.power_w, d.process)).collect();
+        let dests: Vec<_> = stats.dests.iter().map(|d| (d.id, d.kbps, d.dropped_frames)).collect();
+        let private = platform::process::private_bytes().map(|bytes| bytes / 1_048_576);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // Los medidores consumen sus picos. Reutilizar su próxima lectura.
+        self.inner.trace_audio_pending.store(true, Ordering::Relaxed);
+        log::info!(
+            "Recursos Windows CPU_total={:.2}% RAM_residente={:.1}MiB privada_MiB={private:?} GPU(id,3D,ENC,°C,MHz,térmica,W_totales,Streamlet)={gpu:?} presión={} salida_fps={:?} destinos(id,kbps,descartes)={dests:?}",
+            stats.cpu_percent / threads as f32, stats.mem_mb, platform::gpu_monitor::under_pressure(),
+            stats.encoded_fps
+        );
+        let current = WindowCaptureTrace {
+            at: now,
+            streaming,
+            recording,
+            encoded: stats.frames_encoded,
+            lagged: stats.frames_lagged,
+            dropped: stats.frames_dropped,
+            windows: self.inner.captures.lock().iter().filter_map(|(key, entry)| {
+                if let CaptureKey::Window(id) = key && entry.in_scene {
+                    Some((*id, entry.slot.generation()))
+                } else {
+                    None
+                }
+            }).collect(),
+        };
         let mut trace = self.inner.capture_trace.lock();
-        if let Some((start, previous_encoded, previous_windows)) = trace.as_ref()
-            && now.duration_since(*start) >= Duration::from_secs(10)
-        {
-            let elapsed = now.duration_since(*start).as_secs_f32();
-            let deltas = windows.iter().map(|(id, generation)| {
-                format!("{id}:{}", generation.saturating_sub(*previous_windows.get(id).unwrap_or(generation)))
+        if let Some(previous) = trace.as_ref().filter(|t| {
+            t.streaming == streaming && t.recording == recording
+                && now.saturating_duration_since(t.at) >= Duration::from_secs(10)
+                && !current.windows.is_empty()
+        }) {
+            let elapsed = now.duration_since(previous.at).as_secs_f32();
+            let deltas = current.windows.iter().filter_map(|(id, generation)| {
+                let before = previous.windows.get(id)?;
+                Some(format!("{id}:{}", generation.saturating_sub(*before)))
             }).collect::<Vec<_>>().join(",");
             log::info!(
-                "Diagnóstico vídeo: captura ventana (id:imágenes en {:.1}s) [{}], codificadas {}, compositor {:.1} fps",
-                elapsed, deltas, encoded.saturating_sub(*previous_encoded), stats.render_fps,
+                "Diagnóstico vídeo: directo={}, grabación={}, ventana para el compositor (id:imágenes en {:.1}s) [{}], codificadas {}, retrasos de composición {}, descartes del codificador {}, compositor {:.1} fps",
+                streaming, recording, elapsed, deltas, current.encoded.saturating_sub(previous.encoded),
+                current.lagged.saturating_sub(previous.lagged), current.dropped.saturating_sub(previous.dropped), stats.render_fps,
             );
-            *trace = Some((now, encoded, windows));
-        } else if trace.is_none() {
-            *trace = Some((now, encoded, windows));
         }
+        *trace = Some(current);
     }
 
     /// El audio del sistema se cortó o no llegó a abrirse: se vuelve a abrir,
@@ -1213,6 +1397,13 @@ impl Engine {
         super::sys::now_ns().saturating_sub(self.inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS
     }
 
+    #[cfg(windows)]
+    pub(crate) fn window_sample(&self, id: u32) -> Option<(bool, u64)> {
+        let captures = self.inner.captures.lock();
+        let entry = captures.get(&CaptureKey::Window(id))?;
+        Some((entry._session.is::<SharedWindow>(), entry.slot.generation()))
+    }
+
     /// Dónde está el mensaje del chat en un lienzo (x, y, ancho, alto), si se ve.
     pub fn chat_rect(&self, canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
         self.inner.chat_rects.lock()[ix(canvas)]
@@ -1227,6 +1418,8 @@ impl Engine {
     /// La sesión de codificación (audio incluido), creándola si hace falta.
     fn ensure_session<'a>(&self, guard: &'a mut Option<Session>, config: &Config) -> Result<&'a mut Session> {
         if guard.is_none() {
+            // Un reloj nuevo no debe reutilizar el AAC de la sesión anterior.
+            self.wait_audio_close();
             let audio = Arc::new(AudioFanout::default());
             let sink = audio.clone();
             let started = self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| sink.push(pkt)))?;
@@ -1287,9 +1480,9 @@ impl Engine {
                 let plan = config.stream_plan();
                 if plan.lowered {
                     log::info!(
-                        "Calidad automática: {}×{}@{} a {} kbps (subida guardada: {} kbps)",
+                        "Calidad automática: {}×{}@{} a {} kbps (presupuesto de subida: {} kbps)",
                         plan.width, plan.height, plan.fps, plan.video_kbps,
-                        config.network.upload_kbps.unwrap_or(0),
+                        config.saved_upload().unwrap_or(0),
                     );
                 }
                 (plan.width, plan.height, plan.fps, plan.video_kbps)
@@ -1952,6 +2145,7 @@ impl Engine {
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);
         }
+        self.wait_audio_close();
         let (hub, info, requester) = self.ensure_recording_pipeline(config)?;
         let headers = hub.headers.lock().clone();
         let (names, _) = self.record_tracks(config);
@@ -2018,17 +2212,61 @@ impl Engine {
                 s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect()
             }).unwrap_or_default()
         };
-        for hub in hubs {
-            if let Some(r) = hub.recorder.write().take() {
-                // Al cerrarse el canal, el grabador drena la cola y finaliza el archivo.
-                path = Some(r.path);
+        let mut pending = None;
+        {
+            // El cambio de destino es atómico respecto al hilo de mezcla.
+            // El vídeo deja de entrar ahora, aunque el AAC salga más tarde.
+            let mut routes = self.inner.record_routes.lock();
+            for hub in hubs {
+                if let Some(r) = hub.recorder.write().take() {
+                    path = Some(r.path.clone());
+                    if let Some((tail, rx)) = r.into_audio_tail() {
+                        routes.tail = Some(tail);
+                        pending = Some(rx);
+                    }
+                    break;
+                }
             }
         }
         *self.inner.record_started.lock() = None;
-        self.sync_record_audio(None);
+        if let Some(rx) = pending {
+            let engine = self.clone();
+            let worker = std::thread::Builder::new().name("midulive-record-tail".into()).spawn(move || {
+                // El mezclador y AAC suelen tardar unos 120 ms. Una pista
+                // averiada o ausente nunca debe impedir finalizar el archivo.
+                if rx.recv_timeout(Duration::from_millis(350)).is_err() {
+                    log::warn!("Se agotó la espera del audio final de la grabación");
+                }
+                engine.finish_record_audio();
+            });
+            match worker {
+                Ok(worker) => *self.inner.audio_close.lock() = Some(worker),
+                Err(e) => {
+                    log::warn!("No se pudo esperar el audio final: {e}");
+                    self.finish_record_audio();
+                }
+            }
+        } else {
+            self.sync_record_audio(None);
+        }
         self.end_idle_pipelines();
         self.inner.sync_captures();
         path
+    }
+
+    fn finish_record_audio(&self) {
+        // Soltar el último emisor deja que el escritor vacíe la cola e indexe el MP4.
+        self.inner.record_routes.lock().tail.take();
+        self.sync_record_audio(None);
+    }
+
+    fn wait_audio_close(&self) {
+        if let Some(worker) = self.inner.audio_close.lock().take()
+            && worker.join().is_err()
+        {
+            log::warn!("Falló el cierre del audio de grabación");
+            self.finish_record_audio();
+        }
     }
 
     /// La mezcla de la grabación funciona mientras haya directo (para los
@@ -2036,8 +2274,11 @@ impl Engine {
     /// pistas cambian, se rehace; sin directo ni grabación, se para. Sin
     /// `config` (al parar algo), una grabación conserva sus pistas.
     fn sync_record_audio(&self, config: Option<&Config>) {
-        let recording = self.is_recording();
         let mut current = self.inner.record_audio.lock();
+        if self.inner.record_routes.lock().tail.is_some() {
+            return;
+        }
+        let recording = self.is_recording();
         if !self.is_streaming() && !recording {
             if current.take().is_some() {
                 self.inner.mixer.stop_record_audio();
@@ -2055,10 +2296,14 @@ impl Engine {
         if let Some(config) = config {
             self.inner.record_audio_kbps.store(config.output.audio_bitrate_kbps, Ordering::Relaxed);
         }
-        let hubs = self.inner.record_audio_hubs.clone();
+        let routes = self.inner.record_routes.clone();
         let sink: super::audio::RecordSinkFn = Arc::new(move |track, pkt| {
-            for hub in hubs.read().iter().filter_map(std::sync::Weak::upgrade) {
+            let mut routes = routes.lock();
+            for hub in routes.hubs.iter().filter_map(Weak::upgrade) {
                 hub.push_record_audio(track, &pkt);
+            }
+            if let Some(tail) = routes.tail.as_mut() {
+                tail.push(track, &pkt);
             }
         });
         match self.inner.mixer.start_record_audio(self.inner.record_audio_kbps.load(Ordering::Relaxed), &stems, sink) {
@@ -2076,7 +2321,7 @@ impl Engine {
         let (apps, app_system) = self.inner.app_audio.levels();
         // Con canales de app, «Audio del sistema» lo arman ellos (ver `app_audio`).
         let (system, system_live) = app_system.unwrap_or_else(|| (mixer.system.take_peak(), mixer.system.is_live()));
-        Levels {
+        let levels = Levels {
             mic: mixer.mic.take_peak(),
             system,
             master: mixer.take_master_peak(),
@@ -2086,7 +2331,14 @@ impl Engine {
             apps,
             record: mixer.take_record_peak(),
             loudness: mixer.loudness(),
+        };
+        #[cfg(windows)]
+        if self.inner.trace_audio_pending.swap(false, Ordering::Relaxed) {
+            let apps: Vec<_> = levels.apps.iter().map(|a| (a.id, a.live, a.peak)).collect();
+            log::info!("Niveles Windows mezcla={:?} sistema={:?} mic={:?} apps(id,activa,pico)={apps:?}",
+                levels.master, levels.system, levels.mic);
         }
+        levels
     }
 
     pub fn stats(&self) -> Stats {
@@ -2108,6 +2360,7 @@ impl Engine {
         let mut ready = [false; 2];
         self.enhanced_stats(session.as_ref(), &mut stats);
         if let Some(session) = session.as_ref() {
+            stats.encoded_fps = inner.render_session.lock().as_ref().and_then(|s| s.encoded_fps());
             for (canvas, pipeline) in Canvas::ALL.into_iter().zip(&session.pipelines) {
                 let Some(pipeline) = pipeline else { continue };
                 if pipeline.hub.clip.lock().as_ref().is_some_and(|c| c.ready()) {
@@ -2142,6 +2395,7 @@ impl Engine {
                 }
                 if let Some(r) = pipeline.hub.recorder.read().as_ref() {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                    stats.record_dropped = r.dropped.load(Ordering::Relaxed);
                 }
             }
             if let Some(recording) = &session.recording {
@@ -2158,6 +2412,7 @@ impl Engine {
                 });
                 if let Some(r) = recording.hub.recorder.read().as_ref() {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                    stats.record_dropped = r.dropped.load(Ordering::Relaxed);
                 }
             }
         }
@@ -2183,18 +2438,22 @@ impl Engine {
         Some((pipeline.info.width, pipeline.info.height, pipeline.info.fps))
     }
 
-    /// Lo aprendido de la subida en el directo en curso (o el último).
-    pub fn link_estimate(&self) -> Option<link::LinkEstimate> {
-        self.inner.link.lock().estimate()
+    /// No extrapola el tráfico parcial de una reconexión al resto de destinos.
+    pub fn link_for(&self, ids: &[u64]) -> Option<link::LinkEstimate> {
+        let link = self.inner.link.lock();
+        if link.destinations() != ids { return None; }
+        link.estimate()
     }
 
     pub fn wait_for_outputs(&self) {
+        self.wait_audio_close();
         self.inner.output_workers.wait();
     }
 
     pub fn shutdown(&self) {
         self.stop_stream();
         self.stop_record();
+        self.wait_audio_close();
         self.inner.running.store(false, Ordering::Relaxed);
         self.inner.mixer.shutdown();
         self.inner.captures.lock().clear();
@@ -2217,10 +2476,13 @@ struct Governor {
     calm_since: Option<Instant>,
     previous: HashMap<u64, QueueSample>,
     /// Memoria del enlace: el bitrate que no aguantó la última vez. Se sube
-    /// hasta el 90 % y se espera ahí antes de volver a probarlo (una conexión
-    /// por satélite o wifi falla a ratos; volver de golpe la corta otra vez).
+    /// hasta el 90 % y se espera ahí antes de volver a probarlo.
     failed_at: Option<u32>,
-    /// Veces seguidas que falló tras recuperarse: cada una dobla la calma pedida.
+    /// Una pérdida real impide adelantar el sondeo del último 10 %.
+    lost_since_cut: bool,
+    /// Inicio y bytes de vídeo del tramo estable en el 90 % del objetivo.
+    probe_start: Option<(Instant, u64)>,
+    /// Fallos tras subir de nuevo. Desactivan el sondeo anticipado.
     repeats: u32,
     raised_since_cut: bool,
     last_cut: Option<Instant>,
@@ -2232,8 +2494,8 @@ struct Governor {
     /// Se bajó en el arranque sin perder nada: TCP aún cogía ritmo, no es un
     /// fallo del enlace. En cuanto se vacía la cola se vuelve al objetivo.
     slow_start: bool,
-    /// Vídeo enviado a cada destino en los últimos `MEASURE`.
-    history: HashMap<u64, VecDeque<(Instant, u64)>>,
+    /// Vídeo enviado y ocupación de cola por destino en los últimos `MEASURE`.
+    history: HashMap<u64, VecDeque<(Instant, QueueSample)>>,
     /// Última vez que la app estuvo parada (ver `FREEZE`).
     frozen: Option<Instant>,
     /// Lo que se vio en la última muestra, para explicar una bajada.
@@ -2271,6 +2533,9 @@ const CLIMB_CALM: Duration = Duration::from_secs(10);
 const SLOW_START_CALM: Duration = Duration::from_secs(2);
 /// Lo que se espera justo por debajo del nivel que falló antes de probarlo.
 const HOLD_BELOW_FAILURE: Duration = Duration::from_secs(60);
+/// Primer episodio sin descartes: sondear la mitad del margen tras 15 s
+/// estables, sólo si el destino está recibiendo vídeo al ritmo previsto.
+const PROBE_CALM: Duration = Duration::from_secs(15);
 /// Sin cortes durante este tiempo, el enlace se da por sano otra vez.
 const FORGET_FAILURES: Duration = Duration::from_secs(300);
 /// Un bitrate que aguantó esto sin cortes era sostenible: si cae por un
@@ -2288,6 +2553,8 @@ impl Governor {
             calm_since: None,
             previous: HashMap::new(),
             failed_at: None,
+            lost_since_cut: false,
+            probe_start: None,
             repeats: 0,
             raised_since_cut: false,
             last_cut: None,
@@ -2316,12 +2583,19 @@ impl Governor {
         let warming = now.saturating_duration_since(*self.started.get_or_insert(now)) < WARMUP;
         let mut next: Option<u32> = None;
         let mut calm = false;
+        let mut can_probe = false;
         let mut lost = false;
+        if samples.len() != self.previous.len() || samples.iter().any(|s| !self.previous.contains_key(&s.id)) {
+            self.calm_since = None;
+            self.probe_start = None;
+        }
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
         self.history.retain(|id, _| samples.iter().any(|s| s.id == *id));
         if interval.is_some_and(|dt| dt > FREEZE) {
             self.frozen = Some(now);
             self.history.clear();
+            self.calm_since = None;
+            self.probe_start = None;
         }
         // Hasta poder medir otra vez, sólo se baja si se pierden imágenes.
         let unmeasured = self.frozen.is_some_and(|t| now.saturating_duration_since(t) < MEASURE);
@@ -2331,19 +2605,40 @@ impl Governor {
             lost |= full;
             calm |= !full && sample.fill <= 0.05;
             let draining = previous.is_some_and(|p| sample.fill + 0.02 < p.fill);
-            let sustained = sample.fill >= 0.16 && previous.is_some_and(|p| p.fill >= 0.10);
             let rate = |bytes: u64, dt: Duration| (bytes as f64 * 8.0 * 0.90 / (1000.0 * dt.as_secs_f64())) as u32;
             // Lo último que salió: sirve para ver un parón, no para medir la subida.
             let instant = previous.zip(interval).filter(|(_, dt)| !dt.is_zero())
                 .map(|(p, dt)| rate(sample.video_bytes.saturating_sub(p.video_bytes), dt));
             let history = self.history.entry(sample.id).or_default();
             history.retain(|(t, _)| now.saturating_duration_since(*t) <= MEASURE);
+            // Un pico pequeño aislado puede ser un GOP grande. Pedir una
+            // tercera muestra reciente sólo si la cola aún tiene margen.
+            let sustained = sample.fill >= 0.16 && previous.is_some_and(|p| p.fill >= 0.10)
+                && (sample.fill >= 0.25 || history.iter().rev().skip(1).any(|(_, s)| s.fill >= 0.10));
             let throughput = history.front().filter(|(t, _)| *t < now)
-                .map(|(t, bytes)| rate(sample.video_bytes.saturating_sub(*bytes), now.saturating_duration_since(*t)))
+                .map(|(t, old)| rate(sample.video_bytes.saturating_sub(old.video_bytes), now.saturating_duration_since(*t)))
                 .or(instant);
-            history.push_back((now, sample.video_bytes));
+            history.push_back((now, sample));
             // `throughput` ya lleva el 10 % de margen: aquí, lo que salió de verdad.
             let seen = Seen { fill: sample.fill, sent_kbps: throughput.map(|kbps| kbps * 10 / 9), lost: full };
+            // Conservar la espera normal con varios destinos, sin caudal o
+            // durante una pausa de la aplicación.
+            if samples.len() == 1 && !unmeasured && !full && sample.fill <= 0.05
+                && self.failed_at == Some(self.target) && current >= self.target * 9 / 10
+                && self.repeats == 0 && !self.lost_since_cut
+                && seen.sent_kbps.is_some_and(|sent| sent > 0)
+                && previous.is_some_and(|p| sample.video_bytes >= p.video_bytes)
+            {
+                let (since, bytes) = *self.probe_start.get_or_insert((now, sample.video_bytes));
+                let elapsed = now.saturating_duration_since(since);
+                // rate() ya reserva el 10 %. Exigir al menos el 90 % del
+                // bitrate actual de media, sin contar segundos sin señal.
+                can_probe = elapsed >= PROBE_CALM
+                    && rate(sample.video_bytes.saturating_sub(bytes), elapsed) >= current * 81 / 100
+                    && previous.is_some_and(|p| sample.video_bytes > p.video_bytes);
+            } else {
+                self.probe_start = None;
+            }
             // Con varios destinos manda el más sano.
             if sample.id == samples[0].id || seen.fill < self.seen.fill {
                 self.seen = seen;
@@ -2364,7 +2659,8 @@ impl Governor {
                 let measured = throughput.filter(|_| !warming && (surge || previous.is_some_and(|p| p.fill >= 0.10)));
                 // Tras una bajada pueden quedar fotogramas grandes en la cola. Si ya sale
                 // vídeo al ritmo necesario, deja que se vacíe antes de recortar más calidad.
-                if !full && measured.is_some_and(|kbps| kbps >= current * 95 / 100) {
+                // Comparar en las mismas unidades: rate ya descontó el 10 %.
+                if !full && measured.is_some_and(|kbps| kbps >= current * 90 / 100) {
                     break 'proposal current;
                 }
                 let ceiling = current * 3 / 4;
@@ -2380,6 +2676,7 @@ impl Governor {
             next = Some(next.map_or(proposal, |n| n.max(proposal)));
         }
         let mut next = next.unwrap_or(current);
+        self.lost_since_cut |= lost;
         if !calm {
             self.calm_since = None;
         } else {
@@ -2394,6 +2691,7 @@ impl Governor {
                 && since_change >= Duration::from_secs(5) {
                 let ceiling = match self.failed_at {
                     Some(failed) if current < failed * 9 / 10 => failed * 9 / 10,
+                    Some(failed) if can_probe && since_change < HOLD_BELOW_FAILURE => failed * 95 / 100,
                     Some(_) if since_change < HOLD_BELOW_FAILURE => current,
                     _ => self.target,
                 };
@@ -2422,6 +2720,7 @@ impl Governor {
         } else {
             if self.failed_at.is_some_and(|failed| next > failed * 9 / 10) {
                 self.failed_at = None;
+                self.lost_since_cut = false;
             }
             self.raised_since_cut = true;
         }
@@ -2473,9 +2772,7 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
             audio_kbps = pipeline.info.audio_kbps;
         }
     }
-    if !all.is_empty() {
-        inner.link.lock().observe(&all, audio_kbps, now);
-    }
+    inner.link.lock().observe(&all, audio_kbps, now);
     for pipeline in session.pipelines.iter().flatten() {
         let Some(governor) = &pipeline.governor else { continue };
         let broadcaster = pipeline.hub.broadcaster.read();
@@ -2594,6 +2891,69 @@ impl RenderScene {
     }
 }
 
+/// D3D11 ajusta la ventana a la salida. Sólo admite el mismo aspecto
+/// que el lienzo, con el redondeo al par más próximo del plan automático.
+#[cfg(windows)]
+fn direct_size((cw, ch): (u32, u32), (w, h): (u32, u32), scale: bool) -> bool {
+    w >= 2 && h >= 2 && w <= cw && h <= ch && w % 2 == 0 && h % 2 == 0
+        && ((cw, ch) == (w, h) || (scale && (u64::from(w) * u64::from(ch))
+            .abs_diff(u64::from(h) * u64::from(cw)) <= u64::from(cw.min(ch))))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn direct_size_preserves_canvas_geometry() {
+    let canvas = (1920, 1080);
+    assert!(direct_size(canvas, canvas, false));
+    assert!(direct_size(canvas, (854, 480), true));
+    assert!(direct_size(canvas, (1280, 720), true));
+    assert!(!direct_size(canvas, (854, 480), false));
+    assert!(!direct_size(canvas, (640, 480), true));
+    assert!(!direct_size(canvas, (853, 480), true));
+    assert!(!direct_size(canvas, (3840, 2160), true));
+}
+
+/// La salida directa necesita una única ventana que llene el lienzo. El
+/// compositor común conserva los recortes, capas, efectos y transiciones.
+#[cfg(windows)]
+fn direct_window(scene: &Scene, (width, height): (u32, u32)) -> Option<u32> {
+    let mut visible = scene.sources.iter().filter(|source| source.visible);
+    let source = visible.next()?;
+    let SourceKind::Window { window_id, .. } = source.kind else { return None };
+    (visible.next().is_none()
+        && window_id != 0
+        && source.x == 0.0 && source.y == 0.0
+        && source.w == width as f32 && source.h == height as f32
+        && source.opacity == 1.0 && source.crop.is_empty()
+        && source.effects.is_default()).then_some(window_id)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn direct_capture_returns_the_same_slot_to_the_common_path() {
+    let mut cfg = Config::default();
+    cfg.audio.mic_enabled = false;
+    cfg.audio.system_enabled = false;
+    let scene = &mut cfg.scenes[0];
+    let size = (1920, 1080);
+    scene.sources = vec![Source::new("Juego", SourceKind::Window { window_id: 7, title: String::new() }, size)];
+    assert_eq!(direct_window(scene, size), Some(7));
+    scene.sources.push(Source::new("Capa", SourceKind::Color { rgb: 0 }, size));
+    assert_eq!(direct_window(scene, size), None);
+    scene.sources.pop();
+    cfg.active_scene = scene.id;
+    let (engine, _preview) = Engine::new(&cfg);
+    let slot = || engine.inner.captures.lock()[&CaptureKey::Window(7)].slot.clone();
+    let original = slot();
+    engine.inner.switch_window_capture(None, Some(7), &cfg.video);
+    engine.inner.sync_captures();
+    assert_eq!(engine.window_sample(7), Some((true, 0)));
+    engine.inner.switch_window_capture(Some(7), None, &cfg.video);
+    assert_eq!(engine.window_sample(7), Some((false, 0)));
+    assert!(Arc::ptr_eq(&original, &slot()));
+    engine.shutdown();
+}
+
 /// Encola todos los pases del lienzo en Metal (`commit`) sin bloquear la CPU aún.
 fn submit_scene(
     comp: &mut Compositor,
@@ -2659,6 +3019,26 @@ fn requester_for(encoder: &Arc<VideoEncoder>) -> KeyframeRequester {
             encoder.request(need);
         }
     })
+}
+
+/// Diferencia entre límites de cuadro. A 60 fps, sesenta duraciones
+/// suman 1000 ms y no 960. El divisor también cubre las pistas reducidas.
+fn frame_duration_ms(index: u64, fps: u32, divisor: u64) -> u64 {
+    let fps = u64::from(fps.max(1));
+    let phase = index % fps;
+    (phase + divisor) * 1000 / fps - phase * 1000 / fps
+}
+
+#[cfg(test)]
+#[test]
+fn track_durations_cover_the_whole_second() {
+    for (fps, divisor) in [(60, 1), (60, 2), (30, 1), (24, 1), (120, 4)] {
+        let durations = (0..u64::from(fps)).step_by(divisor as usize)
+            .map(|i| frame_duration_ms(i, fps, divisor));
+        assert_eq!(durations.sum::<u64>(), 1000);
+    }
+    assert_eq!(frame_duration_ms(0, 60, 1), 16);
+    assert_eq!(frame_duration_ms(1, 60, 1), 17);
 }
 
 fn lcm(a: u64, b: u64) -> u64 {
@@ -2758,9 +3138,18 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut frame_index = 0u64;
     let mut last_version = 0u64;
     let mut last_slots = Arc::<CaptureSlots>::default();
+    #[cfg(windows)]
+    let mut shared_window = None;
+    #[cfg(windows)]
+    let mut next_hidden_sample = Instant::now();
+    #[cfg(windows)]
+    let reuse_window_preview = !std::env::var_os("STREAMLET_DIRECT_PREVIEW").is_some_and(|v| v == "0");
+    #[cfg(windows)]
+    let mut reusing_preview = false;
     let mut scenes: [Option<RenderScene>; 2] = [None, None];
     let mut outgoing: [Option<RenderScene>; 2] = [None, None];
     let mut was_live = [false; 2];
+    let mut was_direct = [false; 2];
     let mut was_preview = [false; 2];
     let mut last_preview_size = [(0, 0); 2];
     let mut last_poke_ns = 0u64;
@@ -2808,9 +3197,17 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             last_poke_ns = now_ns;
             let _ = inner.preview_tx.try_send(());
         }
+        #[cfg(not(windows))]
         inner.set_consuming(any_live || preview_enabled);
 
         if !any_live && !preview_enabled {
+            #[cfg(windows)]
+            {
+                inner.set_consuming(false);
+                if let Some(id) = shared_window.take() {
+                    inner.switch_window_capture(Some(id), None, &video);
+                }
+            }
             // Nada que renderizar: ventana oculta y sin emisión. Un cambio de
             // escena termina igual, para cerrar las capturas de la anterior.
             if inner.transition_progress().1 {
@@ -2820,6 +3217,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 outputs = [None, None];
                 twitch_outputs = [None, None];
                 *inner.preview.lock() = [None, None];
+                *inner.program_preview.lock() = [None, None];
+                studio = [None, None];
+                studio_scene = [None, None];
+                was_studio = [false; 2];
                 comps[0].clear_images();
                 scenes = [None, None];
                 outgoing = [None, None];
@@ -2830,6 +3231,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             }
             was_preview = [false; 2];
             was_live = [false; 2];
+            was_direct = [false; 2];
             drop(inner);
             std::thread::sleep(Duration::from_millis(100));
             next = Instant::now();
@@ -2877,7 +3279,26 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         let slots = inner.capture_slots.lock().clone();
         let slots_changed = !Arc::ptr_eq(&last_slots, &slots);
         last_slots = slots;
+        let background_preview = inner.background_preview.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        let pressure = platform::gpu_monitor::under_pressure();
+        #[cfg(not(windows))]
+        let pressure = false;
+        #[cfg(windows)]
+        let saving = {
+            static SAVING: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            let setting = *SAVING.get_or_init(|| match std::env::var("STREAMLET_GPU_ECO").as_deref() {
+                Ok("1") => Some(true),
+                Ok("0") => Some(false),
+                _ => None,
+            });
+            preview_saving(setting, pressure)
+        };
         for (key, slot) in last_slots.iter() {
+            #[cfg(windows)]
+            if matches!(key, CaptureKey::Window(_) | CaptureKey::Display { .. }) {
+                slot.raw.background_only.store(saving && !any_live && background_preview, Ordering::Relaxed);
+            }
             if !matches!(key, CaptureKey::Browser(_)) {
                 slot.raw.present_through(tick + interval / 2);
             }
@@ -2889,12 +3310,66 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             preview_target[ix(Canvas::Main)] = true;
         }
         let preview_target = preview_target.map(|wanted| wanted && preview_enabled);
-        let background_preview = inner.background_preview.load(Ordering::Relaxed);
+        let preview_due_now = preview_tick(any_live, video.eco(), background_preview, pressure, fps, frame_index);
         // Modo estudio: cada preview enseña la escena preparada y el del
         // programa va aparte (si es la misma escena, no hay modo estudio).
         let staged = inner.staged.lock().clone().filter(|s| s.id != scene.id);
         let in_studio = preview_target.map(|shown| shown && staged.is_some());
         let is_live = live.each_ref().map(Option::is_some);
+        #[cfg(not(windows))]
+        let direct_targets = [false; 2];
+        #[cfg(windows)]
+        let direct_targets = {
+            let mut next_shared = None;
+            // Una muestra por segundo al ocultarse mantiene una imagen
+            // reciente para el respaldo. El programa sigue a su propia tasa.
+            let due = if preview_target.contains(&true) {
+                direct_preview_due(preview_due_now, background_preview, saving, pressure, fps, frame_index)
+            } else if now >= next_hidden_sample {
+                next_hidden_sample = now + Duration::from_secs(1);
+                true
+            } else {
+                false
+            };
+            let direct: [bool; 2] = std::array::from_fn(|i| {
+                let (Some((encoders, size)), Some(started)) = (&live[i], started) else { return false };
+                let window = match encoders.as_slice() {
+                    // WGC usa los fps del codificador. El divisor del compositor
+                    // sólo se aplica al volver a la ruta común.
+                    [(track, _, false)] if i == ix(Canvas::Main) && live[1].is_none()
+                        && transition.is_none() && staged.is_none()
+                        && direct_size(*size, track.output_size(), gpu_scale_enabled()) =>
+                    {
+                        direct_window(&scene, *size)
+                    }
+                    _ => None,
+                };
+                let mut direct = false;
+                let handoff = shared_window.filter(|&id| {
+                    window != Some(id) && scene.sources.iter().any(|s| s.visible &&
+                        matches!(s.kind, SourceKind::Window { window_id, .. } if window_id == id))
+                }).and_then(|id| last_slots.get(&CaptureKey::Window(id)).map(|slot| (id, &*slot.raw)));
+                for (track, _, _) in encoders {
+                    if track.drive_direct(window, started, handoff) {
+                        direct = true;
+                        if let Some(id) = window
+                            && let Some(slot) = last_slots.get(&CaptureKey::Window(id))
+                            && track.share_preview(&slot.raw, due)
+                        {
+                            next_shared = Some(id);
+                        }
+                    }
+                }
+                direct
+            });
+            inner.set_consuming(preview_enabled || (any_live && !direct[0]));
+            // Una recarga puede sustituir la sesión sin cambiar el HWND.
+            if shared_window != next_shared || (slots_changed && next_shared.is_some()) {
+                inner.switch_window_capture(shared_window, next_shared, &video);
+                shared_window = next_shared;
+            }
+            direct
+        };
         let settings_changed = version != last_version;
         last_version = version;
         comps.iter_mut().for_each(|comp| comp.set_clock(tick));
@@ -2945,10 +3420,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let i = ix(canvas);
                 let encoder = &live[i];
                 let shows_preview = preview_target[i];
-                if was_live[i] != is_live[i] || was_preview[i] != shows_preview {
-                    comps[i].release_unused_pools(is_live[i], shows_preview);
+                let direct = direct_targets[i];
+                if was_live[i] != is_live[i] || was_preview[i] != shows_preview || was_direct[i] != direct {
+                    comps[i].release_unused_pools(is_live[i] && !direct, shows_preview);
                 }
-                if encoder.is_none() && !shows_preview {
+                if (encoder.is_none() || direct) && !shows_preview {
                     outputs[i] = None;
                     twitch_outputs[i] = None;
                     scenes[i] = None;
@@ -2963,6 +3439,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         None => continue,
                     },
                 };
+                if direct {
+                    outputs[i] = None;
+                    twitch_outputs[i] = None;
+                }
                 let comp = &mut comps[i];
                 comp.set_canvas(size.0, size.1);
                 // Un codificador más pequeño que el lienzo (calidad rebajada)
@@ -2970,7 +3450,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 #[cfg(not(target_os = "macos"))]
                 // MIDULIVE_GPU_SCALE=0 reduce en el procesador, como antes (para
                 // comparar en el banco o si un controlador de la gráfica falla).
-                comp.set_rendition(encoder.as_ref().filter(|_| gpu_scale_enabled()).and_then(|(encoders, _)| {
+                comp.set_rendition(encoder.as_ref().filter(|_| !direct && gpu_scale_enabled()).and_then(|(encoders, _)| {
                     encoders.iter().map(|(e, _, _)| e.output_size()).find(|s| *s != (size.0 & !1, size.1 & !1))
                 }));
                 let refresh = slots_changed || scenes[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, &scene));
@@ -2986,15 +3466,47 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     (outgoing[i].as_ref().unwrap(), *t, *kind)
                 });
                 let rerender = inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
-                    || was_live[i] != is_live[i] || (encoder.is_some() && outputs[i].is_none())
+                    || was_live[i] != is_live[i] || (encoder.is_some() && !direct && outputs[i].is_none())
                     || comp.waiting_for_images() || comp.has_fresh_images()
                     || comp.animating() || comp.needs_chat_settle() || feeds_changed[i];
                 let preview_changed = shows_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
                 // En directo, con el modo ahorro, el preview se refresca a 30 fps
                 // aunque el lienzo vaya a 60: la emisión no cambia.
-                let wants_preview = shows_preview && (preview_changed || preview_due_in(any_live, video.eco(), background_preview, fps, frame_index));
+                let wants_preview = shows_preview && (preview_changed || preview_due_now);
+                // La descarga compartida ya se pidió al ritmo de la vista
+                // previa. Al llegar se pinta sin esperar otro turno de 15 Hz.
+                #[cfg(windows)]
+                let wants_preview = if direct && shared_window.is_some() {
+                    shows_preview && (preview_changed || rerender)
+                } else {
+                    wants_preview
+                };
                 if rerender || preview_changed {
-                    if encoder.is_some() {
+                    // La rama D3D11 ya redujo la ventana y descargó BGRA para
+                    // la interfaz. Evitar subirlo a wgpu y leerlo de vuelta.
+                    // Resolver las capas conserva los tamaños del editor.
+                    #[cfg(windows)]
+                    if direct && shared_window.is_some() && wants_preview && reuse_window_preview {
+                        let target = Target::Preview(preview_size[i].0, preview_size[i].1);
+                        comp.take_twitch_layers();
+                        let mut layers = shown.layers(comp, wall_ms);
+                        on_top_in_preview(comp, target, &mut layers);
+                        if let Some(frame) = super::compositor::Layer::window_preview(&layers, size) {
+                            if !reusing_preview {
+                                comp.release_unused_pools(false, false);
+                                log::info!("Previa D3D11 compartida sin recomposición: {}×{}", frame.width(), frame.height());
+                            }
+                            reusing_preview = true;
+                            new_preview[i] = Some(frame);
+                        } else {
+                            reusing_preview = false;
+                            if let Some(pending) = comp.submit_frame(&layers, target, None) {
+                                submitted[i] = Submitted::PreviewOnly(pending);
+                            }
+                        }
+                        continue;
+                    }
+                    if encoder.is_some() && !direct {
                         if rerender {
                             // VT retiene los frames en vuelo. Suelta nuestra referencia antes de
                             // pedir otro IOSurface para que el pool pueda volver a usarlo.
@@ -3020,7 +3532,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                                 submitted[i] = Submitted::PreviewOnly(pending);
                             }
                         }
-                    } else {
+                    } else if !direct || wants_preview {
                         outputs[i] = None;
                         twitch_outputs[i] = None;
                         let target = Target::Preview(preview_size[i].0, preview_size[i].1);
@@ -3116,7 +3628,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             let divisor = (*divisor).max(1) as u64;
                             if frame_index.is_multiple_of(divisor) {
                                 let frame = if *for_twitch { twitch } else { out };
-                                encoder.encode_at(frame, pts, 1000 * divisor / fps as u64, tick);
+                                encoder.encode_at(frame, pts, frame_duration_ms(frame_index, fps, divisor), tick);
                             }
                         }
                     });
@@ -3124,6 +3636,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             }
         });
 
+        #[cfg(windows)]
+        if !direct_targets[0] || shared_window.is_none() || !preview_target[0] {
+            reusing_preview = false;
+        }
         if transition_ended {
             for comp in &comps {
                 comp.finish_transition();
@@ -3183,7 +3699,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 || comp.waiting_for_images() || comp.has_fresh_images() || comp.animating()
                 || comp.needs_chat_settle() || feeds;
             let resized = preview_size[i] != last_preview_size[i];
-            if (studio_dirty[i] && preview_due_in(any_live, video.eco(), background_preview, fps, frame_index)) || resized {
+            if (studio_dirty[i] && preview_due_now) || resized {
                 studio_dirty[i] = false;
                 let (w, h) = preview_size[i];
                 new_preview[i] = platform::autoreleasepool(|| {
@@ -3209,6 +3725,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         last_preview_size = preview_size;
         was_preview = preview_target;
         was_live = is_live;
+        was_direct = direct_targets;
         if transition.is_none() {
             outgoing = [None, None];
         }
@@ -3478,6 +3995,93 @@ mod governor_tests {
     }
 
     /// El registro dice por qué bajó: sin eso no se sabe si hacía falta.
+    #[test]
+    fn probes_the_last_ten_percent_only_with_recent_delivery_and_a_clear_queue() {
+        let start = Instant::now();
+        let mut g = Governor::new(2800, 1);
+        g.failed_at = Some(2800);
+        g.raised_since_cut = true;
+        g.last_change = Some(start);
+        let mut bytes = 0;
+        let mut current = 2520;
+        let mut changes = vec![];
+        for i in 0..=160 {
+            // Quince segundos de cola vacía sin enviar nada, otro atasco
+            // pequeño y al final un periodo estable con caudal suficiente.
+            if i > 60 { bytes += 78_750; }
+            let fill = if i == 72 { 0.08 } else { 0.0 };
+            if let Some(next) = g.step(&[sample(fill, 0, bytes)], current, start + ADAPT_INTERVAL * i) {
+                changes.push((i, next));
+                current = next;
+            }
+        }
+        assert_eq!(changes, [(133, 2660), (153, 2800)]);
+    }
+
+    #[test]
+    fn a_repeated_cut_keeps_the_full_safety_hold() {
+        let start = Instant::now();
+        let mut g = Governor::new(2800, 1);
+        g.failed_at = Some(2800);
+        g.repeats = 1;
+        g.last_change = Some(start);
+        for i in 0..240 {
+            let s = sample(0.0, 0, u64::from(i) * 78_750);
+            assert_eq!(g.step(&[s], 2520, start + ADAPT_INTERVAL * i), None);
+        }
+    }
+
+    #[test]
+    fn the_early_probe_waits_after_a_loss_or_a_destination_change() {
+        for loss in [false, true] {
+            let start = Instant::now();
+            let mut g = Governor::new(2800, 1);
+            g.failed_at = Some(2800);
+            g.last_change = Some(start);
+            let ticks = if loss { 110 } else { 100 };
+            for i in 0..ticks {
+                let mut s = sample(0.0, u64::from(loss && i >= 42), u64::from(i) * 78_750);
+                if !loss && i >= 42 { s.id = 2; }
+                let change = g.step(&[s], 2520, start + ADAPT_INTERVAL * i);
+                if loss && i == 42 {
+                    assert!(change.is_some_and(|v| v < 2520));
+                } else {
+                    assert_eq!(change, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_mild_queue_spikes_do_not_cut_bitrate() {
+        let mut g = Governor::new(1000, 1);
+        let start = Instant::now();
+        for (i, fill) in [0.0, 0.11, 0.18, 0.05, 0.0].into_iter().enumerate() {
+            let sample = sample(fill, 0, i as u64 * 20_000);
+            assert_eq!(g.step(&[sample], 1000, start + ADAPT_INTERVAL * i as u32), None);
+        }
+        for i in 5..=12 {
+            assert_eq!(g.step(&[sample(0.0, 0, i * 20_000)], 1000, start + ADAPT_INTERVAL * i as u32), None);
+        }
+        for i in 13..=15 {
+            let cut = g.step(&[sample(0.20, 0, i * 20_000)], 1000, start + ADAPT_INTERVAL * i as u32);
+            assert_eq!(cut, (i == 15).then_some(750));
+        }
+    }
+
+    #[test]
+    fn a_queue_sending_at_target_does_not_pay_the_margin_twice() {
+        let start = Instant::now() + WARMUP;
+        let mut g = Governor::new(1000, 1);
+        g.started = Some(start - WARMUP);
+        for i in 0..12 {
+            let s = sample(0.30, 0, i * 31_250);
+            assert_eq!(g.step(&[s], 1000, start + ADAPT_INTERVAL * i as u32), None);
+        }
+        let loss = sample(0.30, 1, 12 * 31_250);
+        assert_eq!(g.step(&[loss], 1000, start + ADAPT_INTERVAL * 12), Some(750));
+    }
+
     #[test]
     fn a_cut_tells_what_it_saw() {
         let start = Instant::now() + WARMUP;
@@ -4053,10 +4657,30 @@ fn record_only_audio_matches_video_length() {
     assert_eq!(tracks.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["vide", "soun"], "{tracks:?}");
     let (video, audio) = (tracks[0].2, tracks[1].2);
     assert!(video >= 1500, "{video} ms de vídeo");
-    // El audio se mezcla `INPUT_LATENCY` después de capturarse (para que
-    // llegue entero): al parar, esos últimos ms de audio no entran.
-    let slack = 100 + super::audio::INPUT_LATENCY.as_millis() as u32;
-    assert!(video.abs_diff(audio) <= slack, "vídeo {video} ms, audio {audio} ms");
+    // El último AAC completo acaba a menos de un bloque (1024/48000 s) del corte.
+    assert!(video.abs_diff(audio) <= 22, "vídeo {video} ms, audio {audio} ms");
+}
+
+#[cfg(test)]
+#[test]
+fn record_tail_survives_immediate_restart_and_shutdown() {
+    let files = tempfile::tempdir().unwrap();
+    let mut cfg = record_test_config(&files);
+    cfg.video.fps = 60;
+    let (engine, _preview) = Engine::new(&cfg);
+    let first = engine.start_record(&cfg).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(engine.stop_record(), Some(first.clone()));
+    assert!(!engine.is_recording());
+    let second = engine.start_record(&cfg).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    engine.shutdown();
+    engine.wait_for_outputs();
+    assert_ne!(first, second);
+    for path in [first, second] {
+        let tracks = mp4_tracks(&path);
+        assert!(tracks[0].2 > 500 && tracks[0].2.abs_diff(tracks[1].2) <= 22, "{tracks:?}");
+    }
 }
 
 /// Una grabación MKV de verdad (codificador real) que `ffprobe` lee entera:
@@ -4117,7 +4741,9 @@ fn record_tracks_writes_one_track_per_channel() {
     engine.stop_record();
     engine.wait_for_outputs();
     engine.shutdown();
-    let sound: Vec<String> = mp4_tracks(&path).into_iter().filter(|t| t.0 == "soun").map(|t| t.1).collect();
+    let tracks = mp4_tracks(&path);
+    assert!(tracks[0].2 > 500 && tracks[1..].iter().all(|t| t.2.abs_diff(tracks[0].2) <= 22), "{tracks:?}");
+    let sound: Vec<String> = tracks.into_iter().filter(|t| t.0 == "soun").map(|t| t.1).collect();
     let expected = [tr("Mezcla", "Mix"), tr("Audio del sistema", "System audio"), "Firefox", "Juego"];
     assert_eq!(sound, expected, "la mezcla y cada canal que va a la grabación");
 }
@@ -4135,7 +4761,7 @@ fn stopping_record_keeps_stream_audio() {
     destination.server = format!("rtmp://127.0.0.1:{port}/live");
     cfg.destinations = vec![destination];
     let (engine, _preview) = Engine::new(&cfg);
-    engine.start_record(&cfg).unwrap();
+    let path = engine.start_record(&cfg).unwrap();
     engine.start_stream(&cfg).unwrap();
     let audio = |secs: u64| {
         let deadline = Instant::now() + Duration::from_secs(secs);
@@ -4154,6 +4780,8 @@ fn stopping_record_keeps_stream_audio() {
     engine.wait_for_outputs();
     engine.shutdown();
     assert!(after.len() >= 30, "el directo sigue con audio: {} paquetes", after.len());
+    let tracks = mp4_tracks(&path);
+    assert!(tracks[0].2.abs_diff(tracks[1].2) <= 22, "{tracks:?}");
     ts.extend(after);
     assert!(ts.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 50), "sin saltos: {ts:?}");
 }

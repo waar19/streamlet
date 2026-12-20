@@ -2202,19 +2202,19 @@ impl MainView {
     /// Recuerda con qué calidad salió el directo y, si la calidad automática
     /// la bajó, lo dice en el chat.
     fn started_with_plan(&mut self, cx: &mut Context<Self>) {
-        self.upload_at_start = self.config.network.upload_kbps;
+        self.upload_at_start = self.config.saved_upload();
         let plan = self.config.stream_plan();
         self.live_plan = Some(plan);
         self.link_hint = false;
         if !plan.lowered {
             return;
         }
-        let upload = self.config.network.upload_kbps.unwrap_or(0) as f64 / 1000.0;
+        let upload = self.upload_at_start.unwrap_or(0) as f64 / 1000.0;
         let copies = self.config.destinations.iter().filter(|d| d.enabled && d.is_configured()).count();
         self.chat_notice(
             trf!(
-                "Calidad automática: el directo sale a {}p{} con {} kbps para que quepa en tu subida (unos {:.1} Mbps para {} destino(s)). Para ver la subida guardada o desactivarla: {}.",
-                "Automatic quality: the stream goes out at {}p{} with {} kbps to fit your upload (about {:.1} Mbps for {} destination(s)). To see the saved upload or turn it off: {}.",
+                "La calidad automática eligió {}p{} a {} kbps con un presupuesto de {:.1} Mbps para {} destino(s). Revisa la estimación y la última medición en {}.",
+                "Automatic quality chose {}p{} at {} kbps using a budget of {:.1} Mbps for {} destination(s). Review the estimate and last test in {}.",
                 plan.height, plan.fps, plan.video_kbps, upload, copies, super::settings::auto_quality_place()
             ),
             cx,
@@ -2302,9 +2302,9 @@ impl MainView {
             self.quality_offer = None;
             return;
         };
-        let calm = matches!(self.engine.link_estimate(), Some(crate::engine::LinkEstimate::AtLeast(_)));
+        let calm = matches!(self.engine.link_for(&self.config.upload_destinations()), Some(crate::engine::LinkEstimate::AtLeast(_)));
         let config = &self.config;
-        self.quality_offer = quality_change(live, config.network.upload_kbps, calm, |upload| config.stream_plan_with(upload));
+        self.quality_offer = quality_change(live, config.saved_upload(), calm, |upload| config.stream_plan_with(upload));
     }
 
     /// Reconecta el directo con otra calidad (corte de unos segundos). La
@@ -2322,7 +2322,8 @@ impl MainView {
         }
         self.learn_link(cx);
         if let QualityChange::Up { upload, .. } = change {
-            self.config.network.upload_kbps = upload;
+            let ids = self.config.upload_destinations();
+            self.config.network.set_budget(ids, upload);
             self.dirty = true;
         }
         log::info!("Cambio de calidad en directo: {change:?}");
@@ -2404,7 +2405,7 @@ impl MainView {
             Progress::Done(speed) => {
                 let kbps = crate::setup::recommend::sustained_upload_kbps(&speed);
                 log::info!("Subida medida en Ajustes: {kbps} kbps");
-                self.config.network.upload_kbps = Some(kbps);
+                self.config.network.record_test(kbps);
                 self.dirty = true;
                 self.upload_stop = None;
                 UploadTest::Done(kbps)
@@ -2431,11 +2432,30 @@ impl MainView {
     /// automática habría elegido menos de lo que sale ahora, lo dice una vez:
     /// el siguiente directo ya sale ajustado.
     fn learn_link(&mut self, cx: &mut Context<Self>) {
-        let Some(estimate) = self.engine.link_estimate() else { return };
-        let Some(kbps) = upload_to_save(estimate, self.upload_at_start, self.config.network.upload_kbps) else { return };
-        log::info!("Subida aprendida en directo: {kbps} kbps");
-        self.config.network.upload_kbps = Some(kbps);
+        use crate::engine::LinkEstimate;
+        let ids = self.config.upload_destinations();
+        let Some(estimate) = self.engine.link_for(&ids) else { return };
+        let saved = self.config.network.budget(&ids);
+        let update = upload_to_save(estimate, self.upload_at_start, saved);
+        let route = self.config.network.route(&ids);
+        let (observed, previous) = match estimate {
+            LinkEstimate::Measured(k) => (k, route.and_then(|r| r.congestion)),
+            LinkEstimate::AtLeast(k) => (k, route.and_then(|r| r.carried)),
+        };
+        let at_ms = crate::config::now_ms();
+        if observed < 300 || (update.is_none() && previous.is_some_and(|p| at_ms.saturating_sub(p.at_ms) < 60_000)) {
+            return;
+        }
+        let route = self.config.network.set_budget(ids, update.or(saved));
+        let observation = Some(crate::config::UploadObservation { kbps: observed, at_ms });
+        match estimate {
+            LinkEstimate::Measured(_) => route.congestion = observation,
+            LinkEstimate::AtLeast(_) => route.carried = observation,
+        }
         self.dirty = true;
+        let Some(kbps) = update else { return };
+        log::info!("Red {estimate:?}, presupuesto para la próxima emisión {kbps} kbps");
+        if matches!(estimate, LinkEstimate::AtLeast(_)) { return; }
         let (Some(live), false, true) = (self.live_plan, self.link_hint, self.config.output.auto_quality) else { return };
         let next = self.config.stream_plan();
         let less = next.height * next.fps < live.height * live.fps || next.video_kbps * 10 < live.video_kbps * 8;
@@ -2445,8 +2465,8 @@ impl MainView {
         self.link_hint = true;
         self.chat_notice(
             trf!(
-                "Tu subida real ronda {:.1} Mbps y no da para {}p{} a {} kbps con estos destinos: por eso se ve o se oye a saltos. Pulsa «Bajar calidad» en Controles: el directo se reconecta a {}p{} con {} kbps.",
-                "Your real upload is about {:.1} Mbps, not enough for {}p{} at {} kbps with these destinations: that's why it stutters. Press «Lower quality» in Controls: the stream reconnects at {}p{} with {} kbps.",
+                "Detectamos congestión. Con un presupuesto de {:.1} Mbps podría haber saltos a {}p{} y {} kbps. «Bajar calidad» en Controles reconecta el directo a {}p{} con {} kbps.",
+                "We detected congestion. With an estimated budget of {:.1} Mbps, {}p{} at {} kbps may stutter. “Lower quality” in Controls reconnects at {}p{} with {} kbps.",
                 kbps as f64 / 1000.0, live.height, live.fps, live.video_kbps, next.height, next.fps, next.video_kbps
             ),
             cx,
@@ -3411,7 +3431,7 @@ fn paint_canvas_label(
 }
 
 /// Rectángulo del vídeo dentro del contenedor (ajuste "contain").
-fn video_rect(container: Bounds<Pixels>, canvas: (u32, u32)) -> Bounds<Pixels> {
+pub(super) fn video_rect(container: Bounds<Pixels>, canvas: (u32, u32)) -> Bounds<Pixels> {
     let (cw, ch): (f32, f32) = (container.size.width.into(), container.size.height.into());
     let aspect = canvas.0.max(1) as f32 / canvas.1.max(1) as f32;
     let (w, h) = if cw / ch.max(1.) > aspect { (ch * aspect, ch) } else { (cw, cw / aspect) };
@@ -4028,13 +4048,18 @@ pub enum RouteChannel {
     App(u64),
 }
 
-/// La subida que guardar con lo aprendido en directo, o nada si no cambia
-/// lo bastante (más de un 10 %; se aprende cada segundo). La cota de la mitad
+/// Un 10 % con congestión, un 3 % para recuperar margen tras un minuto
+/// tranquilo. El margen de prueba nunca se usa como medición. La cota de la mitad
 /// es respecto a `at_start`, la guardada al empezar: respecto a la de cada
 /// momento se encadenaba y un mal rato la hundía en un segundo.
 pub fn upload_to_save(estimate: crate::engine::LinkEstimate, at_start: Option<u32>, saved: Option<u32>) -> Option<u32> {
-    let kbps = estimate.learned(at_start)?;
-    if saved.is_some_and(|p| p.abs_diff(kbps) * 10 < p) {
+    use crate::engine::LinkEstimate;
+    let (kbps, threshold) = match estimate {
+        LinkEstimate::Measured(k) if k < 300 => return None,
+        LinkEstimate::Measured(_) => (estimate.learned(at_start)?, 10u64),
+        LinkEstimate::AtLeast(_) => (estimate.learned(saved)?, 3u64),
+    };
+    if saved.is_some_and(|p| p == kbps || u64::from(p.abs_diff(kbps)) * 100 < u64::from(p) * threshold) {
         return None;
     }
     Some(kbps)
@@ -6104,28 +6129,38 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
         .child(item(Some(Icon::new(IconName::MemoryStick)), steady(format!("{:.0} MB", s.mem_mb), "0000 MB"), muted))
 }
 
-/// Fps de la barra de estado: los que da el render y, al hacer clic, un menú
-/// para elegir los del lienzo y el modo ahorro del preview.
+/// Durante una emisión o grabación se muestran las imágenes codificadas
+/// por segundo. Antes de empezar se muestra el ritmo de la vista previa.
 fn fps_status(main: &Entity<MainView>, cx: &App) -> Div {
     let m = main.read(cx);
     let video = m.config.video.clone();
     let live = m.is_live();
-    // Mismo criterio que el bucle de render (`engine::core`): el modo ahorro
-    // deja el preview en 30 fps, también en directo.
-    let eco = video.eco_preview && video.fps > 30;
+    let eco = video.eco() && video.fps > 30;
+    let fps = if live {
+        m.stats.encoded_fps.map_or_else(|| "– fps".to_string(), |fps| format!("{fps:.0} fps"))
+    } else {
+        format!("{:.0} fps", m.stats.render_fps)
+    };
     let tooltip = if eco && !live {
         trf!(
-            "Preview en modo ahorro: 30 fps.\nLa emisión y la grabación van a {} fps. Haz clic para cambiarlo.",
-            "Eco preview: 30 fps.\nThe stream and the recording run at {} fps. Click to change it.",
+            "Vista previa limitada a 30 fps. El lienzo está configurado a {} fps. Haz clic para cambiarlo.",
+            "Preview limited to 30 fps. The canvas is set to {} fps. Click to change it.",
             video.fps
         )
     } else if live {
-        let preview = if eco { tr(" El preview va a 30 fps (modo ahorro).", " The preview runs at 30 fps (eco mode).") } else { "" };
-        trf!(
-            "Lienzo a {} fps. Detén la emisión y la grabación para cambiarlos.{preview}",
-            "Canvas at {} fps. Stop streaming and recording to change it.{preview}",
-            video.fps
-        )
+        let output = m.stats.encoded_fps.map_or_else(
+            || tr("Midiendo la salida de vídeo…", "Measuring video output…").to_string(),
+            |rate| trf!("Primera pista de vídeo codificada a {rate:.1} fps.", "First video track encoded at {rate:.1} fps."),
+        );
+        let mut detail = trf!(
+            "{output}\nEl compositor va a {:.1} fps. El lienzo está configurado a {} fps.\nDetén la emisión y la grabación para cambiarlo.",
+            "{output}\nThe compositor runs at {:.1} fps. The canvas is set to {} fps.\nStop streaming and recording to change it.",
+            m.stats.render_fps, video.fps
+        );
+        if m.stats.record_dropped > 0 {
+            detail.push_str(&trf!("\nEl grabador descartó {} paquetes.", "\nThe recorder dropped {} packets.", m.stats.record_dropped));
+        }
+        detail
     } else {
         trf!("Lienzo a {} fps. Haz clic para cambiarlos.", "Canvas at {} fps. Click to change it.", video.fps)
     };
@@ -6133,8 +6168,8 @@ fn fps_status(main: &Entity<MainView>, cx: &App) -> Div {
     let button = Button::new("fps-status")
         .ghost()
         .xsmall()
-        .child(steady(format!("{:.0} fps", m.stats.render_fps), "00 fps"))
-        .when(eco, |el| el.child(tr("· ahorro", "· eco")))
+        .child(steady(fps, "00 fps"))
+        .when(eco && !live, |el| el.child(tr("· ahorro", "· eco")))
         .text_color(cx.theme().muted_foreground)
         .tooltip(tooltip)
         // La barra está al pie de la ventana: el menú se abre hacia arriba.

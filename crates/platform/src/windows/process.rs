@@ -9,6 +9,24 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess,
 };
 
+/// Para alinear el diagnóstico local con PresentMon. Sólo se consulta si
+/// la ventana elegida tiene el foco y el tiempo desde la última entrada.
+pub fn window_timing(window: u32) -> (i64, bool, Option<u32>) {
+    use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let mut qpc = 0;
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: parámetros de salida inicializados y válidos durante las consultas.
+    unsafe {
+        QueryPerformanceCounter(&mut qpc);
+        let foreground = GetForegroundWindow() as usize as u32 == window;
+        let idle = (GetLastInputInfo(&mut last) != 0).then(|| GetTickCount().wrapping_sub(last.dwTime));
+        (qpc, foreground, idle)
+    }
+}
+
 /// Ejecuta `work` en un hilo propio llamado `name`, con captura de pánicos.
 pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
     let clean: String = name.chars().filter(|&c| c != '\0').collect();
@@ -85,12 +103,33 @@ fn mmcss_register(task: &str) -> bool {
 
 /// Memoria residente del proceso (el *working set*), en bytes.
 pub fn phys_footprint() -> Option<u64> {
+    memory_counters().map(|counters| counters.WorkingSetSize as u64)
+}
+
+/// Memoria privada comprometida, incluso la que Windows ha paginado.
+pub fn private_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX;
+    // SAFETY: EX empieza con PROCESS_MEMORY_COUNTERS y se indica el tamaño completo.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    counters.cb = size;
+    // SAFETY: estructura válida y escribible hasta que regresa la llamada.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), std::ptr::from_mut(&mut counters).cast(), size) };
+    (ok != 0).then_some(counters.PrivateUsage as u64)
+}
+
+/// Máximo de memoria residente desde que arrancó este proceso, en bytes.
+pub fn peak_working_set() -> Option<u64> {
+    memory_counters().map(|counters| counters.PeakWorkingSetSize as u64)
+}
+
+fn memory_counters() -> Option<PROCESS_MEMORY_COUNTERS> {
     // SAFETY: estructura de enteros; se inicializa a cero y el sistema la rellena.
     let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     counters.cb = size;
     // SAFETY: el pseudo-handle del proceso actual y una estructura del tamaño indicado.
-    (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0).then_some(counters.WorkingSetSize as u64)
+    (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0).then_some(counters)
 }
 
 /// Equivalente de los `sysctl` de macOS que consulta la app.

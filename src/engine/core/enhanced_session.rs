@@ -536,6 +536,46 @@ pub(super) mod tests {
         (port, rx)
     }
 
+    /// Receptor del banco local cuando no hay ffmpeg en WSL. Una sola
+    /// publicación de prueba. Nunca imprime el nombre ni los datos recibidos.
+    #[test]
+    #[ignore = "espera al emisor de scripts/bench-windows-network.ps1 en localhost"]
+    fn local_rtmp_receiver() {
+        let listener = TcpListener::bind(("127.0.0.1", 1936)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || serve_publication(&listener, &tx, None, None));
+        let mut video = 0u64;
+        let mut audio = 0u64;
+        let mut previous = None;
+        let mut longest = 0;
+        let mut regressions = 0;
+        let mut bytes = 0u64;
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = Duration::from_secs(150).saturating_sub(start.elapsed());
+            assert!(!remaining.is_zero(), "tiempo de recepción agotado");
+            match rx.recv_timeout(remaining.min(Duration::from_secs(30))) {
+                Ok(msg) if msg.type_id == 9 && msg.payload.get(1) == Some(&1) => {
+                    if let Some(last) = previous {
+                        regressions += u32::from(msg.timestamp < last);
+                        longest = longest.max(msg.timestamp.saturating_sub(last));
+                    }
+                    previous = Some(msg.timestamp);
+                    video += 1;
+                    bytes += msg.payload.len() as u64;
+                }
+                Ok(msg) if msg.type_id == 8 && msg.payload.get(1) == Some(&1) => audio += 1,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("30 s sin paquetes"),
+            }
+        }
+        worker.join().unwrap();
+        println!("RTMP local H264={video} AAC={audio} video_bytes={bytes} ultimo_ms={previous:?} max_ms={longest} retrocesos={regressions}");
+        assert!(video > 0 && audio > 0);
+        assert_eq!(regressions, 0);
+    }
+
     /// Acepta `cuts + 1` publicaciones; las `cuts` primeras se cortan al recibir
     /// la señal del emisor devuelto.
     pub(crate) fn fake_publications(

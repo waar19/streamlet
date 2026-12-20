@@ -686,8 +686,75 @@ impl Default for OutputSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkMemory {
-    /// Subida total que da la conexión (kbps).
+    /// Presupuesto más reciente, compatible con versiones anteriores.
     pub upload_kbps: Option<u32>,
+    pub test: Option<UploadObservation>,
+    routes: Vec<UploadRoute>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadObservation {
+    pub kbps: u32,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UploadRoute {
+    // Sólo identificadores locales, sin direcciones de ingestión.
+    ids: Vec<u64>,
+    pub budget: Option<u32>,
+    pub congestion: Option<UploadObservation>,
+    pub carried: Option<UploadObservation>,
+}
+
+impl NetworkMemory {
+    pub fn record_test(&mut self, kbps: u32) {
+        if kbps == 0 { return; }
+        self.test = Some(UploadObservation { kbps, at_ms: now_ms() });
+        self.upload_kbps = Some(kbps);
+        for route in &mut self.routes {
+            route.budget = Some(kbps);
+        }
+    }
+
+    pub fn route(&self, ids: &[u64]) -> Option<&UploadRoute> {
+        self.routes.iter().find(|r| r.ids == ids)
+    }
+
+    pub fn budget(&self, ids: &[u64]) -> Option<u32> {
+        if self.routes.is_empty() || self.routes.last().is_some_and(|r| r.ids == ids) {
+            return self.upload_kbps;
+        }
+        self.route(ids).map_or_else(|| self.test.map(|t| t.kbps), |r| r.budget)
+    }
+
+    pub fn set_budget(&mut self, ids: Vec<u64>, budget: Option<u32>) -> &mut UploadRoute {
+        let mut route = self.routes.iter().position(|r| r.ids == ids)
+            .map(|i| self.routes.remove(i)).unwrap_or_default();
+        route.ids = ids;
+        route.budget = budget;
+        self.upload_kbps = budget;
+        if self.routes.len() >= 16 { self.routes.remove(0); }
+        self.routes.push(route);
+        self.routes.last_mut().unwrap()
+    }
+}
+
+#[test]
+fn upload_evidence_is_scoped_and_compatible() {
+    let mut n: NetworkMemory = serde_json::from_str(r#"{"upload_kbps":1744}"#).unwrap();
+    assert_eq!(n.budget(&[1]), Some(1744));
+    n.record_test(9000);
+    n.set_budget(vec![1], Some(4500)).congestion = Some(UploadObservation { kbps: 2000, at_ms: 10 });
+    assert_eq!(n.budget(&[2]), Some(9000));
+    assert_eq!(n.budget(&[1, 2]), Some(9000));
+    n.set_budget(vec![2], Some(7300));
+    assert_eq!(n.budget(&[1]), Some(4500));
+    n.record_test(11000);
+    assert_eq!(n.budget(&[1]), Some(11000));
+    assert_eq!(n.route(&[1]).unwrap().congestion.unwrap().kbps, 2000);
+    assert_eq!(serde_json::from_str::<NetworkMemory>(&serde_json::to_string(&n).unwrap()).unwrap(), n);
 }
 
 pub const AUDIO_BITRATES: [u32; 5] = [96, 128, 160, 192, 256];
@@ -2611,11 +2678,21 @@ impl Config {
             .fold(self.canvas_bitrate(canvas), u32::min)
     }
 
+    pub fn upload_destinations(&self) -> Vec<u64> {
+        let mut ids: Vec<_> = self.destinations.iter().filter(|d| d.enabled && d.is_configured()).map(|d| d.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub fn saved_upload(&self) -> Option<u32> {
+        self.network.budget(&self.upload_destinations())
+    }
+
     /// Con qué calidad sale el lienzo principal: la elegida con el tope de sus
     /// destinos y, con la calidad automática, lo que cabe en la subida
     /// guardada repartida entre todas las copias del directo.
     pub fn stream_plan(&self) -> crate::setup::recommend::StreamPlan {
-        let upload = if self.output.auto_quality { self.network.upload_kbps } else { None };
+        let upload = if self.output.auto_quality { self.saved_upload() } else { None };
         self.stream_plan_with(upload)
     }
 

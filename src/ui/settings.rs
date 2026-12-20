@@ -225,8 +225,8 @@ fn network_group() -> &'static str {
 pub fn upload_note(upload_kbps: Option<u32>) -> String {
     match upload_kbps {
         Some(kbps) => trf!(
-            "Subida guardada: {:.1} Mbps. Si tu conexión da más, pulsa «Medir» arriba.",
-            "Saved upload: {:.1} Mbps. If your connection does more, press «Measure» above.",
+            "La calidad automática usa un presupuesto de {:.1} Mbps. Para actualizarlo pulsa «Medir» fuera del directo.",
+            "Automatic quality uses a budget of {:.1} Mbps. Select “Measure” while offline to update it.",
             kbps as f64 / 1000.0
         ),
         None => tr(
@@ -1049,6 +1049,34 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         })
 }
 
+pub(super) fn encoder_help() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr(
+            "El codificador comprime el vídeo. H.264 por hardware usa el chip de vídeo de tu Mac. Por software usa el procesador y deja menos recursos para otras apps. HEVC puede dar mejor imagen al mismo bitrate si el destino lo admite.",
+            "The encoder compresses video. Hardware H.264 uses your Mac's video chip. Software encoding uses the CPU and leaves fewer resources for other apps. HEVC can improve image quality at the same bitrate if the destination supports it.",
+        )
+    } else {
+        tr(
+            "El codificador comprime el vídeo. NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel) y VA-API usan la gráfica. x264 usa el procesador. Para jugar, empieza con H.264 por hardware. Usa HEVC cuando el destino lo admita.",
+            "The encoder compresses video. NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), and VA-API use the GPU. x264 uses the CPU. For gaming, start with hardware H.264. Use HEVC when the destination supports it.",
+        )
+    }
+}
+
+pub(super) fn dynamic_bitrate_help() -> &'static str {
+    tr(
+        "Activado: baja los datos de vídeo cuando se atasca la subida y los vuelve a aumentar cuando se recupera. Desactivado: mantiene el objetivo de bitrate aunque se congestione la red, lo que puede causar tirones.",
+        "On: reduces video data when upload gets congested and raises it again when the connection recovers. Off: holds the bitrate target during congestion, which can cause stuttering.",
+    )
+}
+
+pub(super) fn light_mode_help() -> &'static str {
+    tr(
+        "Activado: aligera la vista previa y limita la cámara a 720p. Si grabas mientras emites, reutiliza el vídeo del directo para ahorrar recursos. Desactivado: permite grabar con más calidad a costa de más carga. La cámara cambia al terminar el directo.",
+        "On: lightens the preview and limits the camera to 720p. When recording while streaming, it reuses the stream video to save resources. Off: allows higher-quality recording at the cost of more processing. The camera switches after the stream.",
+    )
+}
+
 fn notice(text: &'static str, cx: &App) -> Div {
     h_flex()
         .gap_2()
@@ -1381,7 +1409,26 @@ impl SettingsView {
         let main = &self.main;
         let m = main.read(cx);
         let out = m.config.output.clone();
-        let upload = m.config.network.upload_kbps;
+        let upload = m.config.saved_upload();
+        let network = &m.config.network;
+        let route = network.route(&m.config.upload_destinations());
+        let mut notes = vec![upload_note(upload)];
+        let now = crate::config::now_ms();
+        for (name, sample) in [
+            (tr("Última prueba de subida", "Last upload test"), network.test),
+            (tr("Estimación con congestión", "Estimate during congestion"), route.and_then(|r| r.congestion)),
+            (tr("Sin congestión se sostuvo al menos", "Sustained without congestion at least"), route.and_then(|r| r.carried)),
+        ] {
+            if let Some(s) = sample {
+                let minutes = now.saturating_sub(s.at_ms) / 60_000;
+                let age = if minutes < 60 { format!("{minutes} min") } else { format!("{} h", minutes / 60) };
+                notes.push(trf!("{name} · {:.2} Mbps hace {age}.", "{name} · {:.2} Mbps {age} ago.", s.kbps as f64 / 1000.0));
+            }
+        }
+        if upload.is_some() && network.test.is_none_or(|t| now.saturating_sub(t.at_ms) > 86_400_000) {
+            notes.push(tr("Sin prueba en las últimas 24 horas. La capacidad actual puede variar.",
+                "No test in the last 24 hours. Current capacity may differ.").into());
+        }
         let live = m.is_live();
         let cx: &App = cx;
         v_flex()
@@ -1400,10 +1447,7 @@ impl SettingsView {
                 [
                     row(
                         tr("Codificador", "Encoder"),
-                        Some(tr(
-                            "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube y servidores propios que lo admitan).",
-                            "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube and custom servers that support it).",
-                        )),
+                        Some(encoder_help()),
                         choice(
                             "encoder",
                             main,
@@ -1419,7 +1463,10 @@ impl SettingsView {
                     ),
                     row(
                         tr("Control de bitrate", "Rate control"),
-                        Some(tr("CBR es lo que piden las plataformas de directo.", "CBR is what streaming platforms ask for.")),
+                        Some(tr(
+                            "CBR mantiene un ritmo más constante y es la opción habitual para directos. ABR intenta alcanzar el bitrate medio elegido y permite que el ritmo varíe según la escena.",
+                            "CBR keeps a steadier rate and is the usual choice for live streams. ABR aims for your chosen average bitrate and lets the rate vary with the scene.",
+                        )),
                         choice(
                             "rate-control",
                             main,
@@ -1435,13 +1482,23 @@ impl SettingsView {
                     ),
                     row(
                         tr("Bitrate (kbps)", "Bitrate (kbps)"),
-                        Some("1080p30: 4500–6000 · 1080p60: 6000–9000 · 720p30: 2500–4000"),
+                        Some(tr(
+                            "Datos de vídeo por segundo para cada destino. Subirlo puede dar más detalle y exige más velocidad de subida. Si emites a dos sitios, cuenta las dos copias.",
+                            "Video data per second for each destination. A higher value can improve detail and needs more upload speed. If you stream to two sites, count both copies.",
+                        )),
                         with_error(Input::new(&self.bitrate).small().w(px(120.)), &self.errors.bitrate),
                         cx,
                     ),
                     row(
                         tr("Perfil H.264", "H.264 profile"),
-                        out.encoder.is_hevc().then_some(tr("Sólo se aplica con H.264.", "Only applies to H.264.")),
+                        Some(if out.encoder.is_hevc() {
+                            tr("Este perfil se usa al elegir un codificador H.264.", "This profile applies when you choose an H.264 encoder.")
+                        } else {
+                            tr(
+                                "Determina qué herramientas de compresión usa H.264. High favorece la calidad. Baseline puede ayudar con reproductores antiguos.",
+                                "Controls which compression tools H.264 uses. High favors picture quality. Baseline can help with older players.",
+                            )
+                        }),
                         choice(
                             "profile",
                             main,
@@ -1458,8 +1515,8 @@ impl SettingsView {
                     row(
                         tr("Intervalo de keyframes", "Keyframe interval"),
                         Some(tr(
-                            "2 s es el valor recomendado por Twitch, YouTube y Kick.",
-                            "2 s is the value Twitch, YouTube and Kick recommend.",
+                            "Cada fotograma clave permite empezar a decodificar desde ahí. Un intervalo corto ayuda al incorporarse al directo o al recuperar la imagen. Usa 2 s para Twitch, YouTube y Kick.",
+                            "A keyframe lets playback start decoding from that point. A shorter interval helps viewers join or regain the picture sooner. Use 2 seconds for Twitch, YouTube, and Kick.",
                         )),
                         choice(
                             "keyframe",
@@ -1482,8 +1539,8 @@ impl SettingsView {
                 [row(
                     tr("Calidad automática", "Automatic quality"),
                     Some(tr(
-                        "Si tu subida no da para la calidad elegida con todos los destinos, el directo sale con la resolución, los fps y el bitrate que caben (nunca más de lo elegido ni del máximo de cada plataforma). La subida se aprende en cada directo o con el asistente.",
-                        "If your upload can't carry the chosen quality to every destination, the stream goes out with the resolution, fps and bitrate that fit (never above what you chose or each platform's maximum). The upload is learned in each stream or with the assistant.",
+                        "Activada: al arrancar el directo, ajusta resolución, fps y bitrate a la subida conocida y a los destinos activos. Desactivada: parte de los ajustes que elegiste, dentro de los límites de la plataforma.",
+                        "On: when the stream starts, adjusts resolution, frame rate, and bitrate to your known upload speed and active destinations. Off: starts with the settings you chose, within platform limits.",
                     )),
                     Switch::new("auto-quality").checked(out.auto_quality).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.output.auto_quality = *on;
@@ -1510,10 +1567,7 @@ impl SettingsView {
                     cx,
                 ), row(
                     tr("Bitrate dinámico", "Dynamic bitrate"),
-                    Some(tr(
-                        "Si un destino se satura, baja el bitrate de vídeo de su lienzo hasta que la red se recupera. Luego lo sube: de un salto si fue un atasco puntual, poco a poco si se repite.",
-                        "If a destination gets congested, lowers its canvas's video bitrate until the network recovers. Then raises it: at once after a one-off jam, gradually if it keeps happening.",
-                    )),
+                    Some(dynamic_bitrate_help()),
                     Switch::new("dynamic-bitrate").checked(out.dynamic_bitrate).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.output.dynamic_bitrate = *on;
                         m.settings_changed(cx);
@@ -1529,13 +1583,16 @@ impl SettingsView {
                     cx,
                 )],
                 cx,
-            )).child(footnote(upload_note(upload), cx))
+            )).child(footnote(notes.join(" "), cx))
                 .children(bbr_hint_here().map(|hint| footnote(hint, cx))))
             .child(group(
                 "Audio",
                 [row(
                     tr("Bitrate de audio (AAC)", "Audio bitrate (AAC)"),
-                    None,
+                    Some(tr(
+                        "AAC comprime el sonido. Un bitrate mayor puede conservar más detalle en música y usa un poco más de subida por destino.",
+                        "AAC compresses sound. A higher bitrate can preserve more detail in music and uses a little more upload bandwidth per destination.",
+                    )),
                     choice(
                         "audio-bitrate",
                         main,
@@ -1627,8 +1684,8 @@ impl SettingsView {
                     row(
                         tr("Resolución", "Resolution"),
                         Some(tr(
-                            "Es también la resolución de salida. Para TikTok o Instagram a la vez, activa el lienzo vertical.",
-                            "It's also the output resolution. For TikTok or Instagram at the same time, turn on the vertical canvas.",
+                            "Es el tamaño del vídeo en píxeles. Una resolución mayor puede mostrar más detalle y requiere más recursos. Para TikTok o Instagram a la vez, activa el lienzo vertical.",
+                            "Sets the video size in pixels. A higher resolution can show more detail and needs more resources. For TikTok or Instagram at the same time, turn on the vertical canvas.",
                         )),
                         choice("resolution", main, resolutions, (video.width, video.height), live, |m, (w, h), cx| {
                             let changed = m.config.resize_main_canvas(w, h);
@@ -1641,7 +1698,10 @@ impl SettingsView {
                     ),
                     row(
                         tr("Fotogramas por segundo", "Frames per second"),
-                        None,
+                        Some(tr(
+                            "30 fps exige menos al equipo. 60 fps da más fluidez y puede necesitar más bitrate para conservar el mismo detalle.",
+                            "30 fps is easier on your computer. 60 fps makes motion smoother and may need a higher bitrate to preserve the same detail.",
+                        )),
                         choice(
                             "fps",
                             main,
@@ -1664,8 +1724,8 @@ impl SettingsView {
                 [row(
                     tr("Modo ahorro", "Eco mode"),
                     Some(tr(
-                        "Limita el preview a 30 fps (también en directo). La emisión y la grabación no cambian.",
-                        "Limits the preview to 30 fps (while live too). The stream and the recording don't change.",
+                        "Activado: limita a 30 fps sólo la vista previa que ves en Streamlet. Desactivado: la vista previa puede ir más fluida a costa de más carga de la gráfica.",
+                        "On: limits only the preview you see in Streamlet to 30 fps. Off: the preview can be smoother at the cost of more GPU work.",
                     )),
                     Switch::new("eco").checked(video.eco_preview).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.video.eco_preview = *on;
@@ -1679,10 +1739,7 @@ impl SettingsView {
                 tr("Rendimiento", "Performance"),
                 [row(
                     tr("Equipo modesto", "Modest computer"),
-                    Some(tr(
-                        "Para equipos sin codificador en la gráfica o con pocos núcleos: vista previa más pequeña y a 30 fps, cámara a 720p y, si grabas mientras emites, una sola codificación (la grabación sale con la calidad del directo). La calidad del directo no cambia. La cámara cambia al terminar el directo.",
-                        "For computers without a graphics card encoder or with few cores: smaller 30 fps preview, camera at 720p and, if you record while streaming, a single encode (the recording gets the stream's quality). Stream quality doesn't change. The camera switches once the stream ends.",
-                    )),
+                    Some(light_mode_help()),
                     div().debug_selector(|| "settings-light-mode".into()).child(
                         Switch::new("light-mode").checked(video.light_mode).on_change(on(main, |m, on: &bool, _, cx| {
                             m.config.video.light_mode = *on;
@@ -1708,7 +1765,10 @@ impl SettingsView {
                 [
                     row(
                         tr("Usar el micrófono", "Use the microphone"),
-                        None,
+                            Some(tr(
+                                "Activado: añade tu voz al mezclador según sus rutas. Desactivado: Streamlet deja de capturar el micrófono.",
+                                "On: adds your voice to the mixer according to its routing. Off: Streamlet stops capturing the microphone.",
+                            )),
                         Switch::new("mic-enabled").checked(audio.mic_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                             m.config.audio.mic_enabled = *on;
                             m.audio_changed(cx);
@@ -1935,8 +1995,8 @@ impl SettingsView {
                         row(
                             tr("Pistas separadas", "Separate tracks"),
                             Some(tr(
-                                "Guarda cada canal del mezclador en su propia pista (para editar). La primera pista es la mezcla y es la que suena en cualquier reproductor.",
-                                "Saves each mixer channel on its own track (for editing). The first track is the mix, which is what any player plays.",
+                                "Activado: guarda la mezcla y una pista por canal para editar cada sonido por separado. Desactivado: guarda sólo la mezcla.",
+                                "On: saves the mix and one track per channel so you can edit sounds separately. Off: saves only the mix.",
                             )),
                             Switch::new("record-tracks").checked(record_tracks).on_change(on(&main, |m, on: &bool, _, cx| {
                                 m.config.output.record_tracks = *on;

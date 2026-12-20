@@ -193,10 +193,36 @@ impl Twitch {
         let Some(account) = account else { return };
         let user = api::User { id: account.user_id, login: account.login, display_name: account.display_name };
         let Some(client_id) = self.client_id(cx) else {
-            // Sin Client ID no se puede usar la sesión guardada: se ofrece volver a conectar.
-            self.user = Some(user);
+            // Una copia portátil puede carecer del ID integrado en la instalación.
+            self.user = Some(user.clone());
             self.expired = true;
             self.chat_status = ChatStatus::Disconnected(tr("falta el Client ID de Twitch", "Twitch Client ID missing").into());
+            if !cfg!(test) && !account.access_token.is_empty() {
+                let (session, attempt) = (self.session, self.login_attempt);
+                cx.spawn(async move |this, cx| {
+                    let user_id = user.id.clone();
+                    let restored = blocking(move || {
+                        let Some(id) = api::recover_client_id(&account.access_token, &user_id)? else { return Ok(None) };
+                        Ok(Some(api::Client::new(id, account.access_token, account.refresh_token)))
+                    }).await;
+                    let Ok(Some(client)) = restored else { return };
+                    this.update(cx, |this, cx| {
+                        // No reemplazar otra sesión ni una configuración manual.
+                        if this.session != session || this.login_attempt != attempt || this.client_id(cx).is_some() {
+                            return;
+                        }
+                        let Some(main) = this.main.upgrade() else { return };
+                        if !main.read(cx).config.twitch.as_ref().is_some_and(|a| a.user_id == user.id) {
+                            return;
+                        }
+                        this.update_main(cx, |m| {
+                            m.config.twitch_client_id = client.client_id.clone();
+                            true
+                        });
+                        this.begin_session(Arc::new(client), user, false, cx);
+                    }).ok();
+                }).detach();
+            }
             cx.notify();
             return;
         };
@@ -963,6 +989,9 @@ impl Twitch {
         &self,
         query: String,
     ) -> Option<impl Future<Output = anyhow::Result<Vec<api::Category>>> + use<>> {
+        if self.expired {
+            return None;
+        }
         let client = self.client.clone()?;
         Some(blocking(move || client.search_categories(&query)))
     }

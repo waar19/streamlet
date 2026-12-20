@@ -311,8 +311,10 @@ impl LivePanel {
         self.language = if info.broadcaster_language.is_empty() { "other".into() } else { info.broadcaster_language };
         self.category_pick =
             (!info.game_id.is_empty()).then_some(api::Category { id: info.game_id, name: info.game_name });
+        self.search_seq += 1;
         self.results.clear();
         self.searching = false;
+        self.search_error = None;
         self.form_error = None;
     }
 
@@ -416,6 +418,22 @@ impl LivePanel {
         }
     }
 
+    fn category_connection_hint(&self, cx: &App) -> &'static str {
+        let twitch = self.twitch.read(cx);
+        if twitch.user.is_some() && crate::twitch::client_id(&self.main.read(cx).config.twitch_client_id).is_none() {
+            tr(
+                "Esta copia no tiene el Client ID de Twitch. Usa la versión instalada o configura el ID en Ajustes → Emisión.",
+                "This copy is missing the Twitch Client ID. Use the installed version or set the ID in Settings → Stream.",
+            )
+        } else if twitch.expired {
+            tr("Vuelve a conectar Twitch en Ajustes → Emisión.", "Reconnect Twitch in Settings → Stream.")
+        } else if self.kick.read(cx).expired {
+            tr("Vuelve a conectar Kick en Ajustes → Emisión.", "Reconnect Kick in Settings → Stream.")
+        } else {
+            tr("Para buscar categorías, conecta Twitch o Kick en Ajustes → Emisión.", "To search categories, connect Twitch or Kick in Settings → Stream.")
+        }
+    }
+
     fn category_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.category.read(cx).value().trim().to_string();
         if self.category_pick.as_ref().is_some_and(|c| c.name == query) {
@@ -423,12 +441,12 @@ impl LivePanel {
         }
         // Al escribir, la categoría anterior deja de estar elegida.
         self.category_pick = None;
+        self.results.clear();
         self.search_seq += 1;
         let seq = self.search_seq;
         self.searching = !query.is_empty();
         self.search_error = None;
         if query.is_empty() {
-            self.results.clear();
             cx.notify();
             return;
         }
@@ -441,7 +459,7 @@ impl LivePanel {
                         return None;
                     }
                     let search = twitch.read(cx).search_categories(query.clone()).map(|f| Box::pin(f) as CategorySearch);
-                    search.or_else(|| {
+                    let search = search.or_else(|| {
                         // Sin Twitch, se busca en Kick (con su id como texto).
                         let client = this.kick.read(cx).client()?;
                         let future = super::twitch::blocking(move || {
@@ -452,7 +470,15 @@ impl LivePanel {
                                 .collect())
                         });
                         Some(Box::pin(future) as CategorySearch)
-                    })
+                    });
+                    // Una consulta obsoleta no toca la actual. Si ésta sigue vigente
+                    // y no hay cliente, tampoco habrá una respuesta que quite el aviso.
+                    if search.is_none() {
+                        this.searching = false;
+                        this.search_error = Some(this.category_connection_hint(cx).into());
+                        cx.notify();
+                    }
+                    search
                 })
                 .ok()
                 .flatten();
@@ -479,6 +505,7 @@ impl LivePanel {
     fn pick(&mut self, category: api::Category, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq += 1;
         self.searching = false;
+        self.search_error = None;
         self.results.clear();
         let name = category.name.clone();
         self.category_pick = Some(category);
@@ -1188,6 +1215,25 @@ impl LivePanel {
                 v_flex()
                     .gap_1p5()
                     .child(label(tr("APLICAR EN", "APPLY TO")))
+                    .when(targets.is_empty(), |el| {
+                        let hint = if !twitch_on && !self.kick.read(cx).connected(cx) && self.youtube.read(cx).channel.is_some() {
+                            tr("YouTube necesita un directo activo para actualizar el título.", "YouTube needs an active broadcast to update the title.")
+                        } else {
+                            self.category_connection_hint(cx)
+                        };
+                        el.when(self.search_error.as_deref() != Some(hint), |el| {
+                            el.child(div().text_xs().text_color(palette::warn()).child(hint))
+                        })
+                        .child(h_flex().child(
+                            Button::new("stream-info-settings")
+                                .small()
+                                .outline()
+                                .label(tr("Ajustes de emisión", "Stream settings"))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.main.update(cx, |m, cx| super::settings::open_tab(m, 0, window, cx));
+                                })),
+                        ))
+                    })
                     .child(h_flex().flex_wrap().gap_x_4().gap_y_1().children(targets.iter().map(|(platform, on)| {
                         let platform = *platform;
                         Switch::new(SharedString::from(format!("info-apply-{}", platform.label())))
@@ -1733,6 +1779,39 @@ mod tests {
         assert_eq!(info_targets(&[Twitch, Kick, YouTube], &[Kick], true), vec![(Twitch, false), (Kick, true), (YouTube, false)]);
         assert_eq!(info_targets(&[Twitch, YouTube], &[], false), vec![(Twitch, true)], "YouTube sin directo no sale");
         assert_eq!(info_targets(&[YouTube, Kick], &[], true), vec![(Kick, true), (YouTube, true)], "orden fijo");
+    }
+
+    #[gpui_kit::test]
+    fn category_search_without_a_client_stops_and_explains_how_to_reconnect(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut config = config_with_accounts();
+        config.youtube = None;
+        let (handle, shell) = cx
+            .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+            .unwrap();
+        let (main, panel) = shell.read_with(cx, |s, _| (s.main().clone(), s.chat_panel().cloned().unwrap()));
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_tab(1, cx);
+                assert!(p.info_platforms(cx).is_empty());
+                p.category.update(cx, |s, cx| s.set_value("Fortnite", window, cx));
+                p.category_changed(window, cx);
+            });
+            frame(window, cx);
+        }).unwrap();
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        panel.read_with(&cx, |p, cx| {
+            assert!(!p.searching, "sin cliente se quedó buscando");
+            assert!(p.search_error.as_deref().is_some_and(|e| e.contains("Twitch")));
+            assert_eq!(p.category.read(cx).value().as_ref(), "Fortnite");
+        });
+        main.update(&mut cx, |m, _| m.engine.shutdown());
     }
 
     #[gpui_kit::test]

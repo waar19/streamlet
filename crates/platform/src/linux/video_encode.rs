@@ -15,6 +15,17 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(windows)]
+#[path = "../windows/direct_video.rs"]
+mod direct_video;
+#[cfg(windows)]
+pub use direct_video::DirectVideo;
+#[cfg(windows)]
+#[path = "../windows/video_timing.rs"]
+mod video_timing;
+#[cfg(windows)]
+pub use video_timing::{Cadence, FrameTrace};
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Codec {
     H264,
@@ -137,11 +148,17 @@ const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 /// frames de verdad) y se recuerda: un elemento instalado no basta, el
 /// controlador puede no admitir el códec.
 pub fn works(backend: Backend, codec: Codec) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<(Backend, Codec), bool>>> = OnceLock::new();
+    // El sondeo de arranque y la primera grabación pueden pedir lo mismo
+    // simultáneamente. Comparten la prueba sin bloquear otros códecs.
+    type Probes = HashMap<(Backend, Codec), Arc<OnceLock<bool>>>;
+    static CACHE: OnceLock<Mutex<Probes>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(&ok) = cache.lock().ok().and_then(|c| c.get(&(backend, codec)).copied()).as_ref() {
-        return ok;
-    }
+    let result = cache.lock().unwrap_or_else(|e| e.into_inner()).entry((backend, codec)).or_default().clone();
+    *result.get_or_init(|| probe_with_deadline(backend, codec))
+}
+
+fn probe_with_deadline(backend: Backend, codec: Codec) -> bool {
+    let started = std::time::Instant::now();
     // En un hilo propio (normal: ver `gst_util::on_plain_thread`) y con plazo.
     // Un driver puede quedarse atascado dentro de la prueba (AMF HEVC, al
     // arrancar a la vez que la ventana): no se espera para siempre y cuenta
@@ -158,10 +175,7 @@ pub fn works(backend: Backend, codec: Codec) -> bool {
         }
         Err(_) => false,
     };
-    log::info!("Codificador {} {codec:?}: {}", backend.label(), if ok { "disponible" } else { "no disponible" });
-    if let Ok(mut c) = cache.lock() {
-        c.insert((backend, codec), ok);
-    }
+    log::info!("Codificador {} {codec:?}: {} ({} ms)", backend.label(), if ok { "disponible" } else { "no disponible" }, started.elapsed().as_millis());
     ok
 }
 
@@ -216,6 +230,7 @@ pub struct VideoEncoder {
     src: gst::Pad,
     encoder: gst::Element,
     backend: Backend,
+    fps: u32,
     info: Mutex<Option<gst_video::VideoInfo>>,
     failed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -294,6 +309,9 @@ impl VideoEncoder {
         let output_seen = last_output_ms.clone();
         let sink = gst_app::AppSink::builder().sync(false).build();
         sink.set_property("async", false);
+        sink.set_property("enable-last-sample", false);
+        #[cfg(windows)]
+        let mut cadence = Cadence::default();
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -310,6 +328,8 @@ impl VideoEncoder {
                         _ => 0,
                     };
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    #[cfg(windows)]
+                    cadence.observe("RAM", pts_ms, keyframe);
                     output_seen.store(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
                     on_packet(Packet { data: &map, pts_ms, keyframe });
                     Ok(gst::FlowSuccess::Ok)
@@ -345,6 +365,7 @@ impl VideoEncoder {
             src,
             encoder,
             backend,
+            fps: s.fps.max(1),
             info: Mutex::new(None),
             failed,
             stop,
@@ -390,7 +411,9 @@ impl VideoEncoder {
                     gst_video::VideoTransferFunction::Bt709,
                     gst_video::VideoColorPrimaries::Bt709,
                 ))
-                .fps(gst::Fraction::new(1000, duration_ms.max(1) as i32))
+                // La duración en ms alterna entre 16 y 17 a 60 fps. Invertir
+                // la primera duración anunciaría 62,5 o 58,8 fps para toda la sesión.
+                .fps(gst::Fraction::new(self.fps as i32, 1))
                 .build()
             else {
                 return false;

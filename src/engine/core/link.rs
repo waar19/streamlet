@@ -38,7 +38,7 @@ impl LinkEstimate {
         match self {
             Self::Measured(kbps) if kbps < BELIEVABLE_KBPS => previous,
             Self::Measured(kbps) => Some(previous.map_or(kbps, |p| kbps.max(p / 2))),
-            Self::AtLeast(kbps) => previous.map(|p| p.max(kbps * 3 / 2)),
+            Self::AtLeast(kbps) => previous.map(|p| p.max(kbps.saturating_add(kbps / 2))),
         }
     }
 }
@@ -49,6 +49,9 @@ pub struct LinkMeter {
     last: Option<Instant>,
     saturated: Vec<u32>,
     calm: Vec<u32>,
+    calm_run: usize,
+    /// Cuánto lleva cada destino con cola, incluso si los demás van bien.
+    backlog: HashMap<u64, usize>,
 }
 
 /// El valor que deja por debajo `num`/`den` de las muestras.
@@ -89,19 +92,38 @@ impl LinkMeter {
         let dt = self.last.replace(now).map(|t| now.saturating_duration_since(t).as_secs_f64());
         let previous = std::mem::take(&mut self.previous);
         self.previous = samples.iter().map(|s| (s.id, *s)).collect();
-        let Some(dt) = dt.filter(|dt| *dt > 0.0) else { return };
-        if samples.is_empty() || samples.iter().any(|s| !previous.contains_key(&s.id)) {
+        if samples.is_empty() || previous.len() != samples.len()
+            || samples.iter().any(|s| previous.get(&s.id).is_none_or(|p| p.video_bytes > s.video_bytes))
+            || !dt.is_some_and(|s| s > 0.0 && s <= super::FREEZE.as_secs_f64())
+        {
+            self.saturated.clear();
+            self.calm.clear();
+            self.calm_run = 0;
+            self.backlog.clear();
             return;
         }
+        let dt = dt.unwrap();
         let mut video = 0.0;
         let (mut all_full, mut all_calm) = (true, true);
         for s in samples {
             let p = previous[&s.id];
             video += s.video_bytes.saturating_sub(p.video_bytes) as f64 * 8.0 / 1000.0 / dt;
-            all_full &= s.fill >= 0.10 && p.fill >= 0.10;
+            let full = s.fill >= 0.10 && p.fill >= 0.10;
+            let ticks = self.backlog.entry(s.id).or_default();
+            *ticks = if full { *ticks + 1 } else { 0 };
+            if *ticks == SATURATED_SAMPLES {
+                log::warn!("Cola sostenida del destino id={} durante {SATURATED_SAMPLES} muestras", s.id);
+            }
+            all_full &= full;
             all_calm &= s.fill <= 0.05 && s.overflows == p.overflows;
         }
         let total = ((video + (audio_kbps as usize * samples.len()) as f64) * OVERHEAD) as u32;
+        self.calm_run = if all_calm { self.calm_run + 1 } else { 0 };
+        // Sólo vale un atasco continuo de todos los destinos. Incluso una
+        // cola intermedia rompe la racha sin borrar lo que salió con holgura.
+        if !all_full {
+            self.saturated.clear();
+        }
         // Lo reciente manda (unos diez minutos de cada tipo).
         let (list, keep) = if all_full {
             (&mut self.saturated, 2400)
@@ -116,14 +138,26 @@ impl LinkMeter {
         }
     }
 
+    pub fn destinations(&self) -> Vec<u64> {
+        let mut ids: Vec<_> = self.previous.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub fn estimate(&self) -> Option<LinkEstimate> {
+        if self.calm_run >= CALM_SAMPLES {
+            // Una congestión antigua no bloquea la recuperación toda la sesión.
+            let recent = &self.calm[self.calm.len() - CALM_SAMPLES..];
+            let kbps = percentile(recent, 1, 2);
+            return (kbps >= BELIEVABLE_KBPS).then_some(LinkEstimate::AtLeast(kbps));
+        }
+        // Una lectura antigua no debe adquirir una fecha nueva mientras la
+        // conexión está volviendo a la normalidad o sólo un destino se atasca.
         if self.saturated.len() >= SATURATED_SAMPLES {
             // Lo que llevó un buen rato sin cola también lo da: unos atascos
             // de segundos (pérdidas en la ruta) no la dejan por debajo.
             let carried = (self.calm.len() >= CALM_SAMPLES).then(|| percentile(&self.calm, 1, 2));
             Some(LinkEstimate::Measured(sustained(&self.saturated).max(carried.unwrap_or(0))))
-        } else if self.calm.len() >= CALM_SAMPLES {
-            Some(LinkEstimate::AtLeast(percentile(&self.calm, 1, 2)))
         } else {
             None
         }
@@ -139,6 +173,22 @@ mod tests {
 
     fn q(id: u64, fill: f32, video_bytes: u64) -> QueueSample {
         QueueSample { id, fill, overflows: 0, video_bytes }
+    }
+
+    #[test]
+    fn calm_recovers_and_changing_destinations_resets_evidence() {
+        let mut m = LinkMeter::default();
+        let start = Instant::now();
+        for i in 0..310u32 {
+            let fill = if i < 60 { 0.5 } else { 0.0 };
+            m.observe(&[q(1, fill, u64::from(i) * 31_250)], 160, start + TICK * i);
+            if i == 58 { assert!(matches!(m.estimate(), Some(LinkEstimate::Measured(_)))); }
+            if i == 62 { assert_eq!(m.estimate(), None); }
+        }
+        assert!(matches!(m.estimate(), Some(LinkEstimate::AtLeast(_))));
+        m.observe(&[q(2, 0.0, 10)], 160, start + TICK * 310);
+        assert_eq!(m.estimate(), None);
+        assert_eq!(m.destinations(), vec![2]);
     }
 
     /// Dos destinos con la cola llena sacando 1600 kbps de vídeo cada uno:
@@ -180,9 +230,29 @@ mod tests {
                 push(&mut m, 0.6, 1200);
             }
         }
+        assert_eq!(m.estimate(), None, "tres atascos separados no son diez segundos seguidos");
+        for _ in 0..24 {
+            push(&mut m, 0.6, 1200);
+        }
         let Some(LinkEstimate::Measured(kbps)) = m.estimate() else { panic!("{:?}", m.estimate()) };
         let carried = ((5600 + 160) as f64 * OVERHEAD) as u32;
         assert!(kbps >= carried * 95 / 100, "{kbps} < {carried}");
+    }
+
+    #[test]
+    fn separate_backlogs_do_not_accumulate_or_refresh_a_measurement() {
+        let start = Instant::now();
+        let mut m = LinkMeter::default();
+        for i in 0..126u32 {
+            // Incluso una cola intermedia corta la racha. Luego diez segundos completos.
+            let fill = if (i < 84 && i % 21 == 20) || i == 125 { 0.08 } else { 0.20 };
+            m.observe(&[q(1, fill, u64::from(i) * 31_250)], 160, start + TICK * i);
+            if i == 124 {
+                assert!(matches!(m.estimate(), Some(LinkEstimate::Measured(_))));
+            } else {
+                assert_eq!(m.estimate(), None, "muestra {i}");
+            }
+        }
     }
 
     /// Con un servidor lejano y pérdidas (Kick a 110 ms), TCP sale a

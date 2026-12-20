@@ -1696,6 +1696,38 @@ fn wizard_walks_the_three_steps(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn wizard_measures_and_applies_on_an_empty_install(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let wizard = cx.update_window(handle, |_, window, cx| {
+        let wizard = super::setup_wizard::open(main.downgrade(), window, cx);
+        wizard.update(cx, |w, cx| w.fake_system(wizard_system(), cx));
+        frame(window, cx);
+        wizard
+    }).unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    main.read_with(&cx, |m, _| {
+        assert!(m.config.scenes.iter().all(|s| s.sources.is_empty()));
+        assert!(m.config.destinations.iter().all(|d| !d.is_configured()));
+    });
+    click(&mut cx, "setup-next");
+    click(&mut cx, "setup-speed-start");
+    assert!(wizard.read_with(&cx, |w, _| w.measuring()));
+    wizard.update(&mut cx, |w, cx| {
+        w.on_progress(crate::setup::speed::Progress::Done(wizard_speed()), cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    click(&mut cx, "setup-next");
+    click(&mut cx, "setup-apply");
+    assert!(cx.debug_bounds("setup-applied").is_some());
+    main.read_with(&cx, |m, _| {
+        assert!(m.config.network.upload_kbps.is_some_and(|kbps| kbps > 0));
+        assert!(m.config.destinations.iter().all(|d| !d.enabled));
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn apply_changes_canvas_bitrate_and_encoder(cx: &mut TestAppContext) {
     let (main, wizard, mut cx) = open_wizard(cx);
     main.update(&mut cx, |m, _| {
@@ -2030,7 +2062,7 @@ fn apply_never_turns_dynamic_bitrate_off() {
 }
 
 /// Con una subida guardada que no da para 1080p60 a dos destinos, el directo
-/// sale a lo que cabe y el chat dice por qué y dónde se desactiva.
+/// sale a lo que cabe y el chat identifica el presupuesto y dónde revisarlo.
 #[gpui_kit::test]
 fn automatic_quality_streams_what_the_upload_holds(cx: &mut TestAppContext) {
     let mut config = test_config();
@@ -2051,12 +2083,13 @@ fn automatic_quality_streams_what_the_upload_holds(cx: &mut TestAppContext) {
     assert_eq!(size, Some((854, 480, 30)), "lo que cabe en ~3,5 Mbps para dos destinos");
     let notes: Vec<String> = main.read_with(cx, |m, cx| {
         m.chat.read(cx).lines().iter().filter_map(|l| match &l.line {
-            super::chat::Line::Notice(n) if n.contains("Calidad automática") => Some(n.clone()),
+            super::chat::Line::Notice(n) if n.to_lowercase().contains("calidad automática") => Some(n.clone()),
             _ => None,
         }).collect()
     });
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("480p30"), "{notes:?}");
+    assert!(notes[0].contains("presupuesto de 3.5 Mbps"), "{notes:?}");
     // El interruptor está en el grupo «Red» de la pestaña «Salida».
     assert!(notes[0].contains("Ajustes → Salida → Red"), "{notes:?}");
     main.update(cx, |m, _| {
@@ -2545,6 +2578,10 @@ fn a_stream_lowers_the_saved_upload_at_most_by_half() {
     assert_eq!(saved, Some(4500));
     // Un cambio de menos del 10 % no se guarda.
     assert_eq!(upload_to_save(LinkEstimate::Measured(4600), at_start, Some(4500)), None);
+    assert_eq!(upload_to_save(LinkEstimate::AtLeast(1218), Some(1744), Some(1744)), Some(1827));
+    assert_eq!(upload_to_save(LinkEstimate::AtLeast(1218), Some(1744), Some(1827)), None);
+    assert_eq!(upload_to_save(LinkEstimate::AtLeast(1218), Some(1744), Some(2400)), None);
+    assert_eq!(upload_to_save(LinkEstimate::Measured(120), at_start, Some(4500)), None);
 }
 
 /// «Subir calidad» y «Bajar calidad»: cuándo se ofrecen. Subir va un

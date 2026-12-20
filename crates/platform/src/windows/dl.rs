@@ -15,6 +15,15 @@ unsafe impl Send for Library {}
 unsafe impl Sync for Library {}
 
 impl Library {
+    /// Los controladores opcionales sólo se buscan en el directorio del sistema.
+    pub(crate) fn system(name: &str) -> Option<Self> {
+        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: cadena UTF-16 terminada en cero, sin archivo reservado.
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
     /// Abre la primera de `names` que exista.
     #[allow(dead_code)]
     pub(crate) fn open(names: &[&str]) -> Option<Self> {

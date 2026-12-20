@@ -319,7 +319,11 @@ impl ScreenCapture {
         let Some(open) = open else { return };
         platform::process::spawn_detached("midulive-screen", move || {
             let sink = slot.clone();
-            match screencast::ScreenCapture::open(open.clone(), cursor, fps, active, move |frame| sink.publish(frame)) {
+            let activity = active.map(|shown| screencast::Activity {
+                shown,
+                background_only: sink.background_only.clone(),
+            });
+            match screencast::ScreenCapture::open(open.clone(), cursor, fps, activity, move |frame| sink.publish(frame)) {
                 Ok(opened) if !cancelled.load(Ordering::Relaxed) => *capture.lock() = Some(opened),
                 Ok(_) => {}
                 Err(e) => log::warn!("No se pudo abrir la captura ({open:?}): {e}"),

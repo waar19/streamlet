@@ -9,6 +9,11 @@
 //! [--app NOMBRE] canal propio para el audio de una app («chrome», «pw-play»…).
 //! Con cualquiera de los dos no se mezcla el tono de prueba.
 //! [--video-full] el vídeo de --video llena el lienzo (ver scripts/bench-network.sh).
+//! [--window HWND --window-full] graba una sola ventana a lienzo completo en H.264.
+//! [--window HWND --window-phases --secs N] Windows, diagnóstico local 1080p60 o --720p60
+//!     por etapas de N segundos. Audio de salida opcional con --system-audio.
+//!     --ram-fallback fuerza el respaldo y --timing-tsv guarda tiempos por etapa junto al MP4.
+//!     --scaled-480p reproduce el plan de 1744 kbps en un lienzo 1080p30, sin red.
 //! [--twitch-test] emite a tu Twitch en modo prueba (`bandwidthtest`: no sale en
 //!     directo) con la clave guardada, para medir la red. [--kbps N] el bitrate.
 //! [--fixed-bitrate] sin bitrate dinámico, para comparar.
@@ -19,10 +24,17 @@ use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, S
 use crate::engine::Engine;
 use std::time::Duration;
 
+#[cfg(windows)]
+mod phases;
+#[cfg(windows)]
+pub use phases::window_phases;
+
 pub fn run(args: &[String]) -> i32 {
     let mut config = Config::default();
     let (width, height, fps, kbps) = if args.iter().any(|a| a == "--1080p60") {
         (1920, 1080, 60, 6000)
+    } else if args.iter().any(|a| a == "--720p60") {
+        (1280, 720, 60, 4500)
     } else if args.iter().any(|a| a == "--1080p30") {
         (1920, 1080, 30, 10_000)
     } else {
@@ -58,6 +70,7 @@ pub fn run(args: &[String]) -> i32 {
     let rtmp: Vec<&String> = args.iter().filter(|a| a.starts_with("rtmp")).collect();
 
     let canvas = (config.video.width, config.video.height);
+    let window_full = args.iter().any(|a| a == "--window-full");
     let mut scene = Scene::new("Selftest");
     scene.sources.push(Source::new("Fondo", SourceKind::Color { rgb: 0x1E3A8A }, canvas));
     let mut bar = Source::new("Barra", SourceKind::Color { rgb: 0xFF0000 }, canvas);
@@ -140,7 +153,12 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(id) = args.iter().position(|a| a == "--window").and_then(|i| args.get(i + 1)) {
         let window = SourceKind::Window { window_id: id.parse().unwrap_or(0), title: String::new() };
         let mut src = Source::new("Ventana", window, canvas);
-        (src.x, src.y, src.w, src.h) = (320.0, 240.0, 900.0, 440.0);
+        if window_full {
+            scene.sources.clear();
+            config.output.record_codec = crate::config::RecordCodec::H264;
+        } else {
+            (src.x, src.y, src.w, src.h) = (320.0, 240.0, 900.0, 440.0);
+        }
         scene.sources.push(src);
     }
     let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -209,6 +227,10 @@ pub fn run(args: &[String]) -> i32 {
         config.vertical.width = height;
         config.vertical.height = width;
         config.vertical.bitrate_kbps = kbps;
+    }
+    if window_full && !matches!(scene.sources.as_slice(), [Source { kind: SourceKind::Window { window_id, .. }, .. }] if *window_id != 0) {
+        eprintln!("FALLO: --window-full requiere un identificador de ventana válido y ninguna otra fuente de vídeo");
+        return 1;
     }
     config.active_scene = scene.id;
     config.scenes = vec![scene];
@@ -336,7 +358,7 @@ pub fn run(args: &[String]) -> i32 {
             println!("t={}s resincronización solicitada", i + 1);
         }
         // A mitad de prueba se cambia la escena para verificar la recomposición en vivo.
-        if i == secs / 2 {
+        if !window_full && i == secs / 2 {
             let mut scene = config.scenes[0].clone();
             scene.sources[0].kind = SourceKind::Color { rgb: 0x166534 };
             if transition {

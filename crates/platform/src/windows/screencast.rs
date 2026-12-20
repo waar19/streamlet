@@ -15,8 +15,9 @@ use super::cv::PixelBuffer;
 use super::gst_util;
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
@@ -213,7 +214,7 @@ impl ScreenCapture {
         target: Target,
         cursor: bool,
         fps: u32,
-        active: Option<Arc<AtomicBool>>,
+        active: Option<Activity>,
         on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         gst_util::init()?;
@@ -242,18 +243,33 @@ impl ScreenCapture {
             }
         };
         let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("falta el elemento {name} de GStreamer"));
-        let rate = gst::ElementFactory::make("videorate")
-            .property("drop-only", true)
-            .property("max-rate", fps.max(1) as i32)
-            .build()
-            .map_err(|_| "falta el elemento videorate de GStreamer".to_string())?;
+        // Un máximo en videorate deja que la fuente negocie 30/1 incluso
+        // con el perfil a 60. Fijar el ritmo en la propia fuente D3D11.
+        let rate = make("capsfilter")?;
+        rate.set_property("caps", capture_caps(fps));
+        let requested = fps;
+        src.static_pad("src").ok_or("captura sin salida")?
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(event) = info.event()
+                    && let gst::EventView::Caps(caps) = event.view()
+                    && let Some(actual) = caps.caps().structure(0)
+                        .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
+                {
+                    log::info!("Captura común D3D11: perfil={requested} negociado={actual}");
+                }
+                gst::PadProbeReturn::Ok
+            });
         let convert = gst::ElementFactory::make("videoconvert")
             .property("n-threads", 0u32)
             .build()
             .map_err(|_| "falta el elemento videoconvert de GStreamer".to_string())?;
-        let sink = gst_util::frame_sink(gst_util::Output::Bgra, active, on_frame);
-        // La captura sale en memoria de la GPU (D3D11): `d3d11download` la baja.
-        let chain = [src, make("d3d11download")?, make("queue")?, rate, convert, sink.upcast()];
+        let download = make("d3d11download")?;
+        if let Some(active) = active {
+            let pad = download.static_pad("sink").ok_or("d3d11download no tiene entrada")?;
+            limit_unseen_frames(&pad, active)?;
+        }
+        let sink = gst_util::frame_sink(gst_util::Output::Bgra, None, on_frame);
+        let chain = [src, rate, download, make("queue")?, convert, sink.upcast()];
         let pipeline = gst::Pipeline::new();
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain).map_err(|e| format!("no se pudo montar la captura: {e}"))?;
@@ -276,5 +292,140 @@ impl Drop for ScreenCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+pub struct Activity {
+    pub shown: Arc<AtomicBool>,
+    pub background_only: Arc<AtomicBool>,
+}
+
+fn capture_caps(fps: u32) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .features(["memory:D3D11Memory"])
+        .field("framerate", gst::Fraction::new(fps.clamp(1, i32::MAX as u32) as i32, 1))
+        .build()
+}
+
+/// Sin salida activa, una vista de juego en segundo plano sólo necesita
+/// cinco descargas por segundo. Una fuente oculta conserva una por segundo.
+fn limit_unseen_frames(pad: &gst::Pad, active: Activity) -> Result<(), String> {
+    let last = Mutex::new(None);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let shown = active.shown.load(Ordering::Relaxed);
+        if shown && !active.background_only.load(Ordering::Relaxed) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Ok(mut last) = last.lock() else { return gst::PadProbeReturn::Ok };
+        let now = Instant::now();
+        let due = if shown {
+            last.is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_millis(195))
+        } else {
+            gst_util::idle_passes(false, *last, now)
+        };
+        if due {
+            *last = Some(now);
+            gst::PadProbeReturn::Ok
+        } else {
+            gst::PadProbeReturn::Drop
+        }
+    }).map(|_| ()).ok_or_else(|| "no se pudo limitar la captura oculta".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[test]
+    fn windows_capture_requests_exact_profile_before_download() {
+        gst_util::init().unwrap();
+        for fps in [24, 30, 50, 60] {
+            let caps = capture_caps(fps);
+            assert!(caps.features(0).unwrap().contains("memory:D3D11Memory"));
+            assert_eq!(caps.structure(0).unwrap().get::<gst::Fraction>("framerate").unwrap(),
+                gst::Fraction::new(fps as i32, 1));
+        }
+    }
+
+    #[test]
+    fn windows_capture_resumes_immediately_after_being_hidden() {
+        gst_util::init().unwrap();
+        let pipeline = gst::parse::launch("videotestsrc is-live=true ! video/x-raw,framerate=30/1 ! identity name=gate ! fakesink")
+            .unwrap().downcast::<gst::Pipeline>().unwrap();
+        let active = Arc::new(AtomicBool::new(false));
+        let gate = pipeline.by_name("gate").unwrap();
+        let background_only = Arc::new(AtomicBool::new(false));
+        limit_unseen_frames(&gate.static_pad("sink").unwrap(), Activity {
+            shown: active.clone(), background_only: background_only.clone()
+        }).unwrap();
+        let passed = Arc::new(AtomicUsize::new(0));
+        let seen = passed.clone();
+        gate.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let started = Instant::now();
+        while passed.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let hidden = passed.load(Ordering::Relaxed);
+        background_only.store(true, Ordering::Relaxed);
+        active.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        let limited = passed.load(Ordering::Relaxed) - hidden;
+        background_only.store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(400));
+        let visible = passed.load(Ordering::Relaxed) - hidden - limited;
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert_eq!(hidden, 1);
+        assert!((1..=3).contains(&limited), "llegaron {limited} imágenes en segundo plano");
+        assert!(visible >= 6, "llegaron {visible} imágenes al reanudar");
+    }
+
+    #[test]
+    #[ignore = "requiere Direct3D11 en un equipo Windows"]
+    fn windows_capture_drops_surplus_d3d11_frames_before_downloading() {
+        gst_util::init().unwrap();
+        let run = |before_download: bool| {
+            let src = "videotestsrc num-buffers=120 ! video/x-raw,format=BGRA,width=1920,height=1080,framerate=120/1 ! d3d11upload ! video/x-raw(memory:D3D11Memory)";
+            let rate = "videorate name=rate drop-only=true max-rate=30";
+            let download = "d3d11download name=download ! video/x-raw,format=BGRA";
+            let filters = if before_download { format!("{rate} ! {download}") } else { format!("{download} ! {rate}") };
+            let pipeline = gst::parse::launch(&format!("{src} ! {filters} ! fakesink"))
+                .unwrap().downcast::<gst::Pipeline>().unwrap();
+            let downloaded = Arc::new(AtomicUsize::new(0));
+            let seen = downloaded.clone();
+            let gpu_memory = Arc::new(AtomicBool::new(true));
+            let in_gpu = gpu_memory.clone();
+            pipeline.by_name("download").unwrap().static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+                if !pad.current_caps().and_then(|caps| {
+                    caps.features(0).map(|f| f.contains("memory:D3D11Memory"))
+                }).unwrap_or(false) {
+                    in_gpu.store(false, Ordering::Relaxed);
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let message = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(15), &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            let out = pipeline.by_name("rate").unwrap().property::<u64>("out");
+            pipeline.set_state(gst::State::Null).unwrap();
+            assert!(matches!(message.as_ref().map(|m| m.view()), Some(gst::MessageView::Eos(_))), "{message:?}");
+            assert!(gpu_memory.load(Ordering::Relaxed), "la entrada de d3d11download debe seguir en la GPU");
+            (downloaded.load(Ordering::Relaxed), out)
+        };
+        let (old_downloads, old_output) = run(false);
+        let (new_downloads, new_output) = run(true);
+        println!("descargas {old_downloads} → {new_downloads}; salida {old_output} → {new_output}");
+        assert_eq!(old_downloads, 120);
+        assert_eq!(old_output, new_output);
+        assert_eq!(new_downloads as u64, new_output);
+        assert!(new_downloads <= 31);
     }
 }

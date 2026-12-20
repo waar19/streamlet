@@ -16,6 +16,45 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) const QUEUE_CAPACITY: usize = 320;
+
+/// Contadores locales del hilo de envío. Miden la espera de flush_pending
+/// (incluido TLS), no el tiempo de ida y vuelta hasta el servidor.
+#[derive(Default)]
+struct WriteStats {
+    count: u64,
+    bytes: u64,
+    total_us: u64,
+    max_us: u64,
+    over_50ms: u64,
+    over_250ms: u64,
+    max_pending: usize,
+}
+
+impl WriteStats {
+    fn observe(&mut self, elapsed: Duration, bytes: usize, pending: usize) {
+        let us = elapsed.as_micros() as u64;
+        self.count += 1;
+        self.bytes += bytes as u64;
+        self.total_us += us;
+        self.max_us = self.max_us.max(us);
+        self.over_50ms += u64::from(us >= 50_000);
+        self.over_250ms += u64::from(us >= 250_000);
+        self.max_pending = self.max_pending.max(pending);
+    }
+
+    fn report(&mut self, id: u64, elapsed: Duration, capacity: usize) {
+        if self.count == 0 {
+            return;
+        }
+        log::info!(
+            "Escrituras RTMP id={id} intervalo_ms={} n={} bytes={} media_us={} max_us={} >=50ms={} >=250ms={} pendientes_max={}/{}",
+            elapsed.as_millis(), self.count, self.bytes, self.total_us / self.count,
+            self.max_us, self.over_50ms, self.over_250ms, self.max_pending, capacity,
+        );
+        *self = Self::default();
+    }
+}
+
 /// Paquetes de audio que pueden esperar además del vídeo (unos 85 s).
 const AUDIO_BACKLOG_MAX: usize = 4096;
 
@@ -663,6 +702,8 @@ impl Worker {
         let mut recovery_check = Instant::now();
         let mut window_start = Instant::now();
         let mut window_bytes = 0u64;
+        let mut writes = WriteStats::default();
+        let mut write_window = window_start;
         let mut stopping_since = None;
         loop {
             if self.stopped() {
@@ -702,19 +743,26 @@ impl Worker {
                         }
                     }
                     let tracing = super::rtmp::tracing();
+                    let started = Instant::now();
                     if tracing {
-                        *self.status.write_started.lock() = Some(Instant::now());
+                        *self.status.write_started.lock() = Some(started);
                     }
                     let sent = client.flush_pending();
-                    if tracing && let Some(started) = self.status.write_started.lock().take() {
-                        self.status.last_write_us.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let elapsed = started.elapsed();
+                    if tracing {
+                        *self.status.write_started.lock() = None;
+                        self.status.last_write_us.store(elapsed.as_micros() as u64, Ordering::Relaxed);
                     }
+                    writes.observe(elapsed, sent.as_ref().copied().unwrap_or(0), self.rx.len());
                     match sent {
                         Ok(n) => {
                             window_bytes += n as u64;
                             self.status.video_bytes_sent.fetch_add(video_bytes, Ordering::Relaxed);
                         }
-                        Err(e) => return Exit::Error(friendly_io_error(&e)),
+                        Err(e) => {
+                            writes.report(self.status.id, write_window.elapsed(), self.capacity);
+                            return Exit::Error(friendly_io_error(&e));
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -724,6 +772,10 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
+            if now.duration_since(write_window) >= Duration::from_secs(10) {
+                writes.report(self.status.id, now.duration_since(write_window), self.capacity);
+                write_window = now;
+            }
             if now >= recovery_check {
                 recovery_check = now + Duration::from_millis(100);
                 if self.rx.len() <= self.capacity / 4 {
@@ -810,6 +862,19 @@ mod tests {
     use super::*;
     use crate::config::Platform;
     use crossbeam_channel::bounded;
+
+    #[test]
+    fn write_stats_count_short_and_long_stalls_once_per_window() {
+        let mut stats = WriteStats::default();
+        for us in [49_999, 50_000, 249_999, 250_000] {
+            stats.observe(Duration::from_micros(us), 100, 3);
+        }
+        assert_eq!((stats.count, stats.bytes, stats.total_us), (4, 400, 599_998));
+        assert_eq!((stats.over_50ms, stats.over_250ms, stats.max_us), (3, 1, 250_000));
+        assert_eq!(stats.max_pending, 3);
+        stats.report(1, Duration::from_secs(10), 320);
+        assert_eq!((stats.count, stats.bytes, stats.max_us, stats.max_pending), (0, 0, 0, 0));
+    }
 
     fn delay(next: Next) -> Duration {
         match next {

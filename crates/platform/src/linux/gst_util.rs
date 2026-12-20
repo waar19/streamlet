@@ -44,7 +44,7 @@ pub(crate) enum Output {
 const IDLE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Si una imagen pasa: siempre a la vista; si no, una por `IDLE_EVERY`.
-fn idle_passes(active: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+pub(crate) fn idle_passes(active: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     active || last.is_none_or(|last| now.saturating_duration_since(last) >= IDLE_EVERY)
 }
 
@@ -68,9 +68,11 @@ pub(crate) fn frame_sink(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                let now = std::time::Instant::now();
-                let shown = active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed));
-                if let Ok(mut last) = last.lock() {
+                if let Some(active) = &active
+                    && let Ok(mut last) = last.lock()
+                {
+                    let now = std::time::Instant::now();
+                    let shown = active.load(Ordering::Relaxed);
                     if !idle_passes(shown, *last, now) {
                         return Ok(gst::FlowSuccess::Ok);
                     }

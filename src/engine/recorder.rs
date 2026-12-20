@@ -23,6 +23,10 @@ const RECORD_QUEUE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Default)]
 struct RecorderDelivery {
+    /// Último cuadro que entró en la cola, en el reloj de la sesión.
+    last_video_ms: Option<u32>,
+    frame_ms: u32,
+    audio_tracks: usize,
     pending_headers: std::collections::VecDeque<MediaPacket>,
     /// Se perdió vídeo con la cola llena (disco atascado): los frames que
     /// dependen de él se descartan hasta el siguiente keyframe.
@@ -52,7 +56,49 @@ pub struct Recorder {
     byte_cap: u64,
 }
 
+/// Tras desconectar el vídeo sólo se aceptan los bloques AAC completos
+/// anteriores al corte. Cada pista puede llegar a ese punto en otro bloque.
+pub(super) struct AudioTail {
+    recorder: Recorder,
+    end_ms: u32,
+    finished: Vec<bool>,
+    done: Sender<()>,
+}
+
+impl AudioTail {
+    pub(super) fn push(&mut self, track: u8, pkt: &MediaPacket) {
+        let Some(finished) = self.finished.get_mut(usize::from(track)) else { return };
+        if *finished || pkt.header {
+            return;
+        }
+        // Los PTS están truncados a ms. El intervalo de un AAC a 48 kHz
+        // es de 21,33 ms. La resta con signo admite el reinicio de u32.
+        let remaining_ms = self.end_ms.wrapping_sub(pkt.ts_ms) as i32;
+        let samples = i64::from(remaining_ms) * i64::from(super::audio::SAMPLE_RATE) / 1000;
+        let block = super::audio::BLOCK_FRAMES as i64;
+        if samples >= block {
+            self.recorder.push_audio(track, pkt);
+        }
+        if samples < 2 * block {
+            // Otro bloque completo ya no cabe.
+            *finished = true;
+            if self.finished.iter().all(|&done| done) {
+                let _ = self.done.try_send(());
+            }
+        }
+    }
+}
+
 impl Recorder {
+    pub(super) fn into_audio_tail(self) -> Option<(AudioTail, crossbeam_channel::Receiver<()>)> {
+        let (end_ms, tracks) = {
+            let d = self.delivery.lock();
+            (d.last_video_ms?.wrapping_add(d.frame_ms), d.audio_tracks)
+        };
+        let (done, rx) = bounded(1);
+        Some((AudioTail { recorder: self, end_ms, finished: vec![false; tracks], done }, rx))
+    }
+
     pub fn start(
         dir: &str,
         info: StreamInfo,
@@ -81,7 +127,11 @@ impl Recorder {
         let (tx, rx) = bounded::<MediaPacket>(RECORD_QUEUE_CAPACITY);
         let bytes = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
-        let delivery = Arc::new(Mutex::new(RecorderDelivery::default()));
+        let delivery = Arc::new(Mutex::new(RecorderDelivery {
+            frame_ms: (VIDEO_TIMESCALE / info.fps.max(1)).max(1),
+            audio_tracks: audio_tracks.len().max(1),
+            ..Default::default()
+        }));
         let queued = Arc::new(AtomicU64::new(0));
         let (bytes2, error2, delivery2, queued2) = (bytes.clone(), error.clone(), delivery.clone(), queued.clone());
         let space_dir = PathBuf::from(dir);
@@ -96,9 +146,9 @@ impl Recorder {
                         state.feed(pkt, container.as_mut())?;
                     }
                     while let Ok(pkt) = rx.recv() {
-                        // Las cabeceras no se cuentan al entrar: nunca por debajo de cero.
-                        let len = pkt.data.len() as u64;
-                        let _ = queued2.try_update(Ordering::Relaxed, Ordering::Relaxed, |q| Some(q.saturating_sub(len)));
+                        if !pkt.header {
+                            queued2.fetch_sub(pkt.data.len() as u64, Ordering::Relaxed);
+                        }
                         state.feed(&pkt, container.as_mut())?;
                         bytes2.store(container.bytes_written(), Ordering::Relaxed);
                         let now = std::time::Instant::now();
@@ -123,11 +173,19 @@ impl Recorder {
                         }
                         if now >= next_space_check {
                             next_space_check = now + SPACE_CHECK_INTERVAL;
+                            #[cfg(windows)]
+                            let start = platform::video_encode::FrameTrace::mark();
                             check_free_space(&space_dir)?;
+                            #[cfg(windows)]
+                            platform::video_encode::FrameTrace::end(start, "space", "MP4");
                         }
                         if container.checkpoint_due(now.saturating_duration_since(last_checkpoint)) {
                             last_checkpoint = now;
+                            #[cfg(windows)]
+                            let start = platform::video_encode::FrameTrace::mark();
                             container.checkpoint()?;
+                            #[cfg(windows)]
+                            platform::video_encode::FrameTrace::end(start, "checkpoint", "MP4");
                         }
                     }
                     Ok(())
@@ -195,17 +253,22 @@ impl Recorder {
             return;
         }
         let size = pkt.data.len() as u64;
-        let sent = self.tx.try_send(pkt.clone());
-        if sent.is_ok() {
-            self.queued.fetch_add(size, Ordering::Relaxed);
-        }
-        match sent {
-            Ok(()) if video_frame && pkt.keyframe => {
-                delivery.awaiting_keyframe = false;
-                delivery.last_keyframe_req = None;
+        // El consumidor puede extraer el paquete antes de que vuelva try_send.
+        // Reservar primero y deshacer sólo si no se publicó.
+        self.queued.fetch_add(size, Ordering::Relaxed);
+        match self.tx.try_send(pkt.clone()) {
+            Ok(()) if video_frame => {
+                if pkt.keyframe {
+                    delivery.awaiting_keyframe = false;
+                    delivery.last_keyframe_req = None;
+                }
+                if pkt.keyframe || delivery.last_video_ms.is_some() {
+                    delivery.last_video_ms = Some(pkt.ts_ms);
+                }
             }
             Ok(()) => {}
             Err(_) => {
+                self.queued.fetch_sub(size, Ordering::Relaxed);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 if video_frame {
                     delivery.awaiting_keyframe = true;
@@ -490,6 +553,8 @@ struct Mp4Writer<W: Write + Seek> {
 }
 
 struct MovieIndex {
+    #[cfg(windows)]
+    cadence: platform::video_encode::Cadence,
     width: u32,
     height: u32,
     fps: u32,
@@ -559,6 +624,8 @@ impl<W: Write + Seek> Mp4Writer<W> {
             mdat_start,
             mdat_open: true,
             index: MovieIndex {
+                #[cfg(windows)]
+                cadence: Default::default(),
                 width: info.width,
                 height: info.height,
                 fps: info.fps.max(1),
@@ -658,6 +725,8 @@ impl<W: Write + Seek + Durable> Mp4Writer<W> {
 impl MovieIndex {
     // Completa la duración de la última muestra de cada pista una sola vez.
     fn finish_timing(&mut self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        self.cadence.report("MP4");
         if self.video.count != 0 {
             let last = (VIDEO_TIMESCALE / self.fps).max(1);
             self.video.timing.push(last)?;
@@ -950,6 +1019,8 @@ impl MovieIndex {
                 index.video_duration += u64::from(duration);
             }
             index.video.sample(offset, size)?;
+            #[cfg(windows)]
+            index.cadence.observe("MP4", u64::from(ts_ms), pkt.keyframe);
             if pkt.keyframe {
                 index.keyframes.append(&index.video.count.to_be_bytes())?;
                 index.keyframe_count += 1;
@@ -1393,6 +1464,31 @@ mod tests {
     }
 
     #[test]
+    fn audio_tail_limits_each_track_to_complete_packets_across_clock_wrap() {
+        let (tx, rx) = bounded(8);
+        let recorder = Recorder {
+            tx, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            dropped: AtomicU64::new(0), queued: Arc::default(), byte_cap: RECORD_QUEUE_BYTES,
+            delivery: Arc::new(Mutex::new(RecorderDelivery {
+                frame_ms: 33, audio_tracks: 2, ..Default::default()
+            })),
+        };
+        // El vídeo termina en 10 ms tras dar la vuelta al reloj de 32 bits.
+        recorder.push(&flv::video_frame(&[1; 10], true, u32::MAX - 22, 0, false));
+        assert!(rx.try_recv().unwrap().keyframe);
+        let (mut tail, done) = recorder.into_audio_tail().unwrap();
+        let packet = |before| flv::audio_frame(&[3; 8], 10u32.wrapping_sub(before));
+        tail.push(0, &packet(43));
+        tail.push(0, &packet(22));
+        tail.push(0, &packet(1));
+        assert!(done.try_recv().is_err());
+        tail.push(1, &packet(21));
+        assert!(done.try_recv().is_ok());
+        let saved: Vec<_> = rx.try_iter().map(|p| (p.track, 10u32.wrapping_sub(p.ts_ms))).collect();
+        assert_eq!(saved, [(0, 43), (0, 22)]);
+    }
+
+    #[test]
     fn audio_reaches_the_recording_only_through_push_audio() {
         let (tx, rx) = bounded(8);
         let recorder = Recorder {
@@ -1429,6 +1525,22 @@ mod tests {
         recorder.push(&frame(false, 132));
         assert_eq!(rx.try_recv().unwrap().ts_ms, 132);
         assert_eq!(recorder.dropped.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn failed_send_and_headers_do_not_reserve_recording_bytes() {
+        let (tx, rx) = bounded(1);
+        let recorder = Recorder {
+            tx, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            dropped: AtomicU64::new(0), delivery: Arc::default(), queued: Arc::default(), byte_cap: RECORD_QUEUE_BYTES,
+        };
+        recorder.push(&flv::video_sequence_header_track(&[1, 0x64, 0, 0x1f, 0xff], false, 0));
+        recorder.push_audio(0, &flv::audio_frame(&[1; 8], 10));
+        assert_eq!(recorder.queued.load(Ordering::Relaxed), 0);
+        assert!(rx.try_recv().unwrap().header);
+        let audio = flv::audio_frame(&[1; 8], 20);
+        recorder.push_audio(0, &audio);
+        assert_eq!(recorder.queued.load(Ordering::Relaxed), audio.data.len() as u64);
     }
 
     #[test]

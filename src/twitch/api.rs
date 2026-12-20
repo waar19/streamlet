@@ -12,6 +12,30 @@ use serde::{Deserialize, Serialize};
 const AUTH: &str = "https://id.twitch.tv/oauth2";
 const HELIX: &str = "https://api.twitch.tv/helix";
 
+fn validate_request(token: &str) -> Result<Response> {
+    let auth = format!("OAuth {token}");
+    http::request("GET", &format!("{AUTH}/validate"), &[("Authorization", &auth)], Body::None)
+}
+
+fn validated_client_id(response: &Response, expected_user: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Identity {
+        client_id: String,
+        user_id: String,
+    }
+    if !response.ok() || expected_user.is_empty() {
+        return None;
+    }
+    let id: Identity = response.json().ok()?;
+    (id.user_id == expected_user && !id.client_id.trim().is_empty()).then_some(id.client_id)
+}
+
+/// Una sesión aún válida identifica la aplicación pública que la creó.
+/// Sin su Client ID no se puede intentar una renovación.
+pub fn recover_client_id(token: &str, user_id: &str) -> Result<Option<String>> {
+    Ok(validated_client_id(&validate_request(token)?, user_id))
+}
+
 /// Permisos: clave de emisión, título/categoría/etiquetas, chat y los comandos
 /// de moderación del chat (Twitch los quitó del IRC y ahora van por la API).
 pub const SCOPES: &str = "channel:read:stream_key channel:manage:broadcast chat:read chat:edit \
@@ -294,10 +318,7 @@ impl Client {
             #[serde(default)]
             scopes: Vec<String>,
         }
-        let resp = self.authed(|token| {
-            let auth = format!("OAuth {token}");
-            http::request("GET", &format!("{AUTH}/validate"), &[("Authorization", &auth)], Body::None)
-        })?;
+        let resp = self.authed(validate_request)?;
         if !resp.ok() {
             bail!("{}", trf!("Twitch no validó la sesión ({}): {}", "Twitch did not validate the session ({}): {}", resp.status, resp.error_message()));
         }
@@ -594,6 +615,17 @@ pub fn parse_tags(text: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recover_client_id_requires_a_valid_session_for_the_saved_user() {
+        let reply = |status, body: &str| super::Response { status, body: body.as_bytes().to_vec() };
+        let valid = r#"{"client_id":"app123","user_id":"17","scopes":[]}"#;
+        assert_eq!(super::validated_client_id(&reply(200, valid), "17").as_deref(), Some("app123"));
+        assert_eq!(super::validated_client_id(&reply(200, valid), "18"), None);
+        assert_eq!(super::validated_client_id(&reply(401, valid), "17"), None);
+        assert_eq!(super::validated_client_id(&reply(200, r#"{"user_id":"17","client_id":""}"#), "17"), None);
+        assert_eq!(super::validated_client_id(&reply(200, r#"{"client_id":"app123"}"#), "17"), None);
+    }
+
     #[test]
     fn scopes_include_followers() {
         assert!(super::SCOPES.split_whitespace().any(|s| s == "moderator:read:followers"));

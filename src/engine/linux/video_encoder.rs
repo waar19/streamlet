@@ -149,10 +149,23 @@ struct Output {
     params: Mutex<ParamSets>,
     last_config: Mutex<Vec<u8>>,
     encoded: AtomicU64,
+    #[cfg(windows)]
+    last_direct_pts: AtomicU64,
+}
+
+#[cfg(windows)]
+enum VideoRoute {
+    Unselected,
+    Direct { window: u32, video: video_encode::DirectVideo },
+    Ram,
 }
 
 pub struct VideoEncoder {
     encoder: Mutex<video_encode::VideoEncoder>,
+    #[cfg(windows)]
+    route: Mutex<VideoRoute>,
+    #[cfg(windows)]
+    direct_keyframe: std::sync::atomic::AtomicBool,
     settings: Mutex<Settings>,
     out: Arc<Output>,
     cfg: VideoEncoderConfig,
@@ -208,10 +221,16 @@ impl VideoEncoder {
             params: Mutex::default(),
             last_config: Mutex::default(),
             encoded: AtomicU64::new(0),
+            #[cfg(windows)]
+            last_direct_pts: AtomicU64::new(0),
         });
         let encoder = open(&settings, &out)?;
         Ok(Self {
             encoder: Mutex::new(encoder),
+            #[cfg(windows)]
+            route: Mutex::new(VideoRoute::Unselected),
+            #[cfg(windows)]
+            direct_keyframe: std::sync::atomic::AtomicBool::new(false),
             settings: Mutex::new(settings),
             out,
             cfg: cfg.clone(),
@@ -226,6 +245,10 @@ impl VideoEncoder {
 
     /// ¿Codifica la GPU?
     pub fn hardware(&self) -> Option<bool> {
+        #[cfg(windows)]
+        if matches!(*self.route.lock(), VideoRoute::Direct { .. }) {
+            return Some(true);
+        }
         Some(self.encoder.lock().backend().is_hardware())
     }
 
@@ -237,6 +260,16 @@ impl VideoEncoder {
     pub fn set_bitrate(&self, kbps: u32) -> bool {
         let kbps = kbps.clamp(100, 500_000);
         let ok = self.encoder.lock().set_bitrate(kbps);
+        #[cfg(windows)]
+        let ok = {
+            let route = self.route.lock();
+            if let VideoRoute::Direct { video, .. } = &*route {
+                video.set_bitrate(kbps);
+                true
+            } else {
+                ok
+            }
+        };
         if ok {
             self.bitrate_kbps.store(kbps, Ordering::Relaxed);
             self.settings.lock().bitrate_kbps = kbps;
@@ -247,6 +280,81 @@ impl VideoEncoder {
     /// Pide un keyframe (a todo su grupo, si comparte reloj).
     pub fn request(&self, need: KeyframeNeed) {
         self.keyframes.request(need);
+        // El camino directo no pasa por KeyframeClock::decide. También debe
+        // recibir Recovery aunque la fuente entregue menos fps de los pedidos.
+        #[cfg(windows)]
+        self.direct_keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// El primer tick elige la ruta. Si la escena cambia o se pierde D3D11,
+    /// se termina el encoder directo antes de volver al pipeline común.
+    #[cfg(windows)]
+    pub fn drive_direct(&self, window: Option<u32>, started: Instant, handoff: Option<(u32, &super::capture::FrameSlot)>) -> bool {
+        let mut route = self.route.lock();
+        match &*route {
+            VideoRoute::Ram => return false,
+            VideoRoute::Direct { window: current, video } => {
+                if window == Some(*current) && !video.failed() {
+                    if self.direct_keyframe.swap(false, Ordering::Relaxed) {
+                        video.request_keyframe();
+                    }
+                    return true;
+                }
+                let reason = if window != Some(*current) { "cambió la escena o la salida" } else { "fallo o espera agotada de D3D11" };
+                if let Some((id, slot)) = handoff
+                    && id == *current && !video.failed()
+                {
+                    let start = Instant::now();
+                    let frame = video.finish_with_preview();
+                    log::info!("Relevo D3D11 a RAM: muestra_nueva={} espera_ms={:.2}", frame.is_some(), start.elapsed().as_secs_f64() * 1000.);
+                    if let Some(frame) = frame {
+                        slot.publish(frame);
+                    }
+                }
+                self.dropped_before.fetch_add(video.frames_dropped(), Ordering::Relaxed);
+                *route = VideoRoute::Ram;
+                *self.out.params.lock() = ParamSets::default();
+                self.out.last_config.lock().clear();
+                self.keyframes.request(KeyframeNeed::Now);
+                log::info!("Vídeo Windows: se pasa de D3D11 directo a la ruta por RAM ({reason})");
+                return false;
+            }
+            VideoRoute::Unselected => {}
+        }
+        if std::env::var_os("STREAMLET_DIRECT_VIDEO").is_some_and(|v| v == "0") {
+            log::info!("Vídeo Windows: ruta común solicitada con STREAMLET_DIRECT_VIDEO=0");
+        } else if let Some(window) = window {
+            let out = self.out.clone();
+            let settings = self.settings.lock().clone();
+            if settings.prefer_hardware && settings.codec == Codec::H264 {
+                let sink = Box::new(move |packet: Packet<'_>| {
+                    out.last_direct_pts.store(packet.pts_ms.saturating_add(1), Ordering::Relaxed);
+                    on_packet(&out, packet);
+                });
+                match video_encode::DirectVideo::start(window, settings, started, sink) {
+                    Ok(video) => {
+                        *route = VideoRoute::Direct { window, video };
+                        return true;
+                    }
+                    Err(error) => log::warn!("No se pudo arrancar el vídeo D3D11 directo: {error}"),
+                }
+            }
+        }
+        *route = VideoRoute::Ram;
+        false
+    }
+
+    /// Sólo el compositor publica en el slot compartido. Así, al pasar a RAM
+    /// ningún callback tardío de la rama D3D11 puede sobrescribir sus cuadros.
+    #[cfg(windows)]
+    pub fn share_preview(&self, slot: &super::capture::FrameSlot, due: bool) -> bool {
+        let route = self.route.lock();
+        let VideoRoute::Direct { video, .. } = &*route else { return false };
+        let ready = video.shared_ready();
+        if let Some(frame) = video.poll_preview(due || !ready) {
+            slot.publish(frame);
+        }
+        ready
     }
 
     #[cfg(test)]
@@ -262,6 +370,11 @@ impl VideoEncoder {
     }
 
     pub fn encode_at(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64, tick: FrameTick) -> bool {
+        #[cfg(windows)]
+        let pts_ms = {
+            let last = self.out.last_direct_pts.load(Ordering::Relaxed);
+            pts_ms.max(last)
+        };
         // La copia ya reducida en la GPU, si el compositor la hizo: así no
         // se escala en la CPU.
         let (w, h) = self.output_size();
@@ -324,7 +437,12 @@ impl VideoEncoder {
 
     /// Frames que el codificador no llegó a procesar a tiempo.
     pub fn frames_dropped(&self) -> u64 {
-        self.dropped_before.load(Ordering::Relaxed) + self.encoder.lock().frames_dropped()
+        let dropped = self.dropped_before.load(Ordering::Relaxed) + self.encoder.lock().frames_dropped();
+        #[cfg(windows)]
+        if let VideoRoute::Direct { video, .. } = &*self.route.lock() {
+            return dropped + video.frames_dropped();
+        }
+        dropped
     }
 
     pub fn frames_failed(&self) -> u64 {
@@ -579,6 +697,36 @@ mod tests {
             lock.plane_mut(1).unwrap().data.fill(128);
         }
         f.into_shared()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requiere una ventana abierta y NVIDIA; indicar HWND en STREAMLET_TEST_WGC_WINDOW"]
+    fn windows_direct_encoder_returns_to_ram_with_a_keyframe() {
+        let window = std::env::var("STREAMLET_TEST_WGC_WINDOW").unwrap().parse().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = VideoEncoderConfig {
+            width: 640, height: 360, fps: 30, bitrate_kbps: 1500, keyframe_sec: 2,
+            kind: EncoderKind::H264Hardware, profile: H264Profile::High, rate_control: RateControl::Cbr,
+            real_time: true, quality: None,
+        };
+        let encoder = VideoEncoder::new(&cfg, Box::new(move |p| { let _ = tx.send(p); })).unwrap();
+        let started = Instant::now();
+        assert!(encoder.drive_direct(Some(window), started, None));
+        assert!(rx.recv_timeout(Duration::from_secs(6)).unwrap().header);
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().keyframe);
+
+        assert!(!encoder.drive_direct(None, started, None));
+        let last_direct = rx.try_iter().map(|packet| packet.ts_ms).max().unwrap_or(0);
+        let pts = started.elapsed().as_millis() as u64;
+        assert!(encoder.encode(&test_frame(32), pts, 33));
+        assert!(encoder.encode(&test_frame(64), pts + 34, 33));
+        let header = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let keyframe = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(header.header && keyframe.keyframe && !keyframe.header);
+        assert!(header.ts_ms > last_direct);
+        assert_eq!(keyframe.ts_ms, header.ts_ms);
+        assert!(!encoder.drive_direct(Some(window), started, None));
     }
 
     /// De punta a punta con el codificador que haya: cabecera de secuencia

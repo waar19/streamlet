@@ -563,6 +563,21 @@ pub struct Layer {
 
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
+#[cfg(windows)]
+impl Layer {
+    /// Sólo después de validar la ventana a lienzo completo en direct_window.
+    /// La interfaz ajusta la imagen al lienzo con su aspecto nativo.
+    pub(super) fn window_preview(layers: &[Self], (w, h): (u32, u32)) -> Option<PixelBuffer> {
+        let [layer] = layers else { return None };
+        let LayerContent::Frame(frame) = &layer.content else { return None };
+        let (iw, ih) = frame.window_preview_size()?;
+        let (rect, _) = contain((0., 0., w as f32, h as f32), (iw as f32, ih as f32));
+        (layer.opacity == 1. && layer.region == FULL_REGION
+            && layer.fx.person.is_none() && layer.fx.shape.is_none() && layer.fx.shadow.is_none()
+            && (layer.x, layer.y, layer.w, layer.h) == rect).then(|| frame.clone())
+    }
+}
+
 /// Dónde se renderiza: la salida de programa o el preview (a su tamaño en pantalla).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -862,12 +877,17 @@ impl Compositor {
     }
 
     pub fn release_unused_pools(&mut self, program: bool, preview: bool) {
-        if program {
+        if !program {
             self.program_pool = None;
             self.rendition_pool = None;
         }
-        if preview {
+        if !preview {
             self.preview_pool = None;
+        }
+        if !program && !preview {
+            // Cada textura subida conserva también una referencia al frame de CPU.
+            self.uploads.clear();
+            self.twitch_layers.clear();
         }
         self.textures.clear();
         self.staging.clear();
@@ -993,7 +1013,8 @@ impl Compositor {
                 | SourceKind::Browser(_) => frame_for(index).map(|s| (s.frame, s.person)),
             };
             let Some((frame, person)) = frame else { continue };
-            let (iw, ih) = (frame.width() as f32, frame.height() as f32);
+            let (iw, ih) = frame.native_size();
+            let (iw, ih) = (iw as f32, ih as f32);
             if iw < 1.0 || ih < 1.0 {
                 continue;
             }
@@ -1763,6 +1784,24 @@ mod tests {
         let p = lock.plane(plane).unwrap();
         let bpp = if frame.pixel_format() == format::BGRA { 4 } else if plane == 0 { 1 } else { 2 };
         p.data[y * p.stride + x * bpp..y * p.stride + (x + 1) * bpp].to_vec()
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU"]
+    fn releases_inactive_pools_and_uploads() {
+        let mut comp = Compositor::new(MetalResources::prepare().expect("sin GPU"));
+        comp.set_canvas(1280, 720);
+        comp.set_rendition(Some((854, 480)));
+        let frame = solid_nv12(1280, 720, 63, 102, 240);
+        let layer = comp.full_layer(frame, 1.0);
+        let _ = comp.render_frame(&[layer], Target::Program, Some((640, 360))).expect("render");
+        assert!(comp.program_pool.is_some() && comp.rendition_pool.is_some() && comp.preview_pool.is_some());
+        assert!(!comp.uploads.is_empty());
+        comp.release_unused_pools(false, true);
+        assert!(comp.program_pool.is_none() && comp.rendition_pool.is_none());
+        assert!(comp.preview_pool.is_some());
+        comp.release_unused_pools(false, false);
+        assert!(comp.preview_pool.is_none() && comp.uploads.is_empty() && comp.staging.is_empty());
     }
 
     /// Una cámara roja en la mitad izquierda de un lienzo negro: el programa
