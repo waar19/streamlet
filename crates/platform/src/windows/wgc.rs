@@ -8,7 +8,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::{ffi::c_void, ptr, time::Instant};
+use std::{cell::Cell, ffi::c_void, ptr, time::Instant};
 use std::{sync::mpsc, time::Duration};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
 use windows::{
@@ -54,6 +54,52 @@ impl Drop for Apartment {
     }
 }
 
+const RESIZE_SETTLE: Duration = Duration::from_millis(300);
+type CaptureSizeChange = Option<((i32, i32), Instant)>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureSize {
+    Original,
+    Settling,
+    Changed,
+}
+
+fn capture_size_decision(
+    change: &mut CaptureSizeChange,
+    original: (i32, i32),
+    received: (i32, i32),
+    now: Instant,
+) -> CaptureSize {
+    if received == original {
+        *change = None;
+        return CaptureSize::Original;
+    }
+    if received.0 <= 0 || received.1 <= 0 {
+        *change = None;
+        return CaptureSize::Settling;
+    }
+    if let Some((size, since)) = *change && size == received {
+        return if now.duration_since(since) >= RESIZE_SETTLE {
+            CaptureSize::Changed
+        } else {
+            CaptureSize::Settling
+        };
+    }
+    *change = Some((received, now));
+    CaptureSize::Settling
+}
+
+#[derive(Debug)]
+pub(super) struct WindowSizeChanged;
+
+impl std::fmt::Display for WindowSizeChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cambió el tamaño de la ventana")
+    }
+}
+
+impl std::error::Error for WindowSizeChanged {}
+
 pub(super) struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
@@ -62,6 +108,7 @@ pub(super) struct Capture {
     overflow: Arc<AtomicU64>,
     native: ID3D11Device,
     size: (i32, i32),
+    resized: Cell<CaptureSizeChange>,
     _apartment: Apartment,
 }
 
@@ -189,6 +236,7 @@ impl Capture {
             overflow,
             native,
             size: (size.Width, size.Height),
+            resized: Cell::new(None),
             _apartment: apartment,
         })
     }
@@ -219,10 +267,21 @@ impl Capture {
         match self.rx.recv_timeout(timeout) {
             Ok((first, ns, pts, frame)) => {
                 let content = frame.0.ContentSize()?;
-                if (content.Width, content.Height) != self.size {
-                    return Err("cambió el tamaño de la ventana".into());
+                let mut resized = self.resized.get();
+                let decision = capture_size_decision(
+                    &mut resized,
+                    self.size,
+                    (content.Width, content.Height),
+                    Instant::now(),
+                );
+                self.resized.set(resized);
+                match decision {
+                    CaptureSize::Original => Ok(Some((first, ns, pts, frame))),
+                    // Windows puede entregar dimensiones intermedias al
+                    // restaurar. No alimentar el pipeline con esas texturas.
+                    CaptureSize::Settling => Ok(None),
+                    CaptureSize::Changed => Err(WindowSizeChanged.into()),
                 }
-                Ok(Some((first, ns, pts, frame)))
             }
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(_) => Err("se cerró la entrega de WGC".into()),
@@ -380,4 +439,25 @@ fn wgc_bgra_preserves_padded_rows_and_rejects_partial_buffers() {
     assert!(bgra_padding((642, 392), 2560 * 392).is_err());
     assert!(bgra_padding((642, 392), 2816 * 392 - 1).is_err());
     assert!(bgra_padding((642, 0), 0).is_err());
+}
+
+#[test]
+fn a_window_restore_ignores_temporary_sizes_and_resets_the_resize_timer() {
+    let now = Instant::now();
+    let size = (1920, 1200);
+    let mut change = None;
+    assert_eq!(capture_size_decision(&mut change, size, (640, 480), now), CaptureSize::Settling);
+    assert_eq!(capture_size_decision(&mut change, size, (0, 0), now + Duration::from_millis(200)), CaptureSize::Settling);
+    assert_eq!(capture_size_decision(&mut change, size, size, now + Duration::from_millis(450)), CaptureSize::Original);
+    assert_eq!(capture_size_decision(&mut change, size, (640, 480), now + Duration::from_millis(500)), CaptureSize::Settling);
+}
+
+#[test]
+fn a_stable_new_window_size_requests_a_new_native_pool() {
+    let now = Instant::now();
+    let size = (1920, 1200);
+    let mut change = None;
+    assert_eq!(capture_size_decision(&mut change, size, (1600, 900), now), CaptureSize::Settling);
+    assert_eq!(capture_size_decision(&mut change, size, (1600, 900), now + Duration::from_millis(299)), CaptureSize::Settling);
+    assert_eq!(capture_size_decision(&mut change, size, (1600, 900), now + Duration::from_millis(300)), CaptureSize::Changed);
 }

@@ -10,6 +10,7 @@
 //! Con cualquiera de los dos no se mezcla el tono de prueba.
 //! [--video-full] el vídeo de --video llena el lienzo (ver scripts/bench-network.sh).
 //! [--window HWND --window-full] graba una sola ventana a lienzo completo en H.264.
+//! [--switch-window HWND] con --window-full, cambia de ventana a mitad de la grabación local.
 //! [--window HWND --window-phases --secs N] Windows, diagnóstico local 1080p60 o --720p60
 //!     por etapas de N segundos. Audio de salida opcional con --system-audio.
 //!     --ram-fallback fuerza el respaldo y --timing-tsv guarda tiempos por etapa junto al MP4.
@@ -264,6 +265,20 @@ pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--fixed-bitrate") {
         config.output.dynamic_bitrate = false;
     }
+    let switch_window = if let Some(value) = value_of("--switch-window") {
+        let current = match config.scenes[0].sources.as_slice() {
+            [Source { kind: SourceKind::Window { window_id, .. }, .. }] => Some(*window_id),
+            _ => None,
+        };
+        let target = value.parse::<u32>().ok().filter(|&id| id != 0 && Some(id) != current);
+        if !cfg!(windows) || !window_full || !config.destinations.is_empty() || target.is_none() {
+            eprintln!("FALLO: --switch-window requiere otra ventana, --window-full y sólo grabación local en Windows");
+            return 1;
+        }
+        target
+    } else {
+        None
+    };
     let snapshot = value_of("--snapshot");
     let preview_canvas =
         if config.vertical.enabled && args.iter().any(|a| a == "--preview-vertical") { crate::config::Canvas::Vertical } else { crate::config::Canvas::Main };
@@ -358,6 +373,13 @@ pub fn run(args: &[String]) -> i32 {
             println!("t={}s resincronización solicitada", i + 1);
         }
         // A mitad de prueba se cambia la escena para verificar la recomposición en vivo.
+        if let Some(next) = switch_window && i == secs / 2
+            && let SourceKind::Window { window_id, .. } = &mut config.scenes[0].sources[0].kind
+        {
+            *window_id = next;
+            engine.set_scene(&config.scenes[0]);
+            println!("t={}s cambio de ventana local a {next}", i + 1);
+        }
         if !window_full && i == secs / 2 {
             let mut scene = config.scenes[0].clone();
             scene.sources[0].kind = SourceKind::Color { rgb: 0x166534 };

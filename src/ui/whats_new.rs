@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.8.9", items: release_0_8_9 },
     Release { version: "0.8.8", items: release_0_8_8 },
     Release { version: "0.8.7", items: release_0_8_7 },
     Release { version: "0.8.6", items: release_0_8_6 },
@@ -66,6 +67,30 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_8_9() -> Vec<Item> {
+    let mut items = vec![Item {
+        kind: Kind::Improved,
+        icon: || AppIcon::Radio.icon(),
+        title: ["Recuperación del bitrate", "Bitrate recovery"],
+        detail: [
+            "El bitrate adaptativo recupera la calidad antes cuando se vacía la cola y la conexión vuelve a sostener el envío.".into(),
+            "Adaptive bitrate restores quality sooner when the queue drains and the connection can sustain delivery again.".into(),
+        ],
+    }];
+    if cfg!(windows) {
+        items.push(Item {
+            kind: Kind::Fixed,
+            icon: || AppIcon::Monitor.icon(),
+            title: ["Recuperación de la captura de ventanas", "Window capture recovery"],
+            detail: [
+                "La captura nativa tolera pausas breves y cambios transitorios de tamaño. Al seleccionar una ventana nueva tras pasar al respaldo, Streamlet vuelve a intentar la ruta directa.".into(),
+                "Native capture tolerates brief pauses and transient size changes. Selecting a new window after a fallback lets Streamlet try the direct path again.".into(),
+            ],
+        });
+    }
+    items
+}
 
 fn release_0_8_8() -> Vec<Item> {
     let item = |kind, icon, title, es: &str, en: &str| Item { kind, icon, title, detail: [es.into(), en.into()] };
@@ -950,10 +975,19 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_8_tell_about_upload_measurement() {
-        assert_eq!(RELEASES[0].version, "0.8.8");
+    fn news_for_0_8_9_tell_about_recovery() {
+        assert_eq!(RELEASES[0].version, "0.8.9");
         assert_eq!(RELEASES[0].version, env!("CARGO_PKG_VERSION"));
         let items = (RELEASES[0].items)();
+        assert!(items.iter().any(|item| item.title[0] == "Recuperación del bitrate"));
+        if cfg!(windows) {
+            assert!(items.iter().any(|item| item.title[0] == "Recuperación de la captura de ventanas"));
+        }
+    }
+
+    #[test]
+    fn news_for_0_8_8_tell_about_upload_measurement() {
+        let items = (release("0.8.8").items)();
         assert!(items.iter().any(|item| item.title[0].contains("Medición de subida")));
     }
 

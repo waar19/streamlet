@@ -2494,6 +2494,9 @@ struct Governor {
     /// Se bajó en el arranque sin perder nada: TCP aún cogía ritmo, no es un
     /// fallo del enlace. En cuanto se vacía la cola se vuelve al objetivo.
     slow_start: bool,
+    /// Un destino vació su cola enviando cerca del último bitrate que falló.
+    /// Eso permite sondear hacia arriba con pasos más cortos entre sí.
+    fast_recovery: bool,
     /// Vídeo enviado y ocupación de cola por destino en los últimos `MEASURE`.
     history: HashMap<u64, VecDeque<(Instant, QueueSample)>>,
     /// Última vez que la app estuvo parada (ver `FREEZE`).
@@ -2531,6 +2534,12 @@ const WARMUP: Duration = Duration::from_secs(10);
 const CLIMB_CALM: Duration = Duration::from_secs(10);
 /// Calma antes de volver al objetivo tras un arranque lento (ver `slow_start`).
 const SLOW_START_CALM: Duration = Duration::from_secs(2);
+/// Medir el vaciado en varias muestras para no tomar una ráfaga por capacidad.
+const DRAIN_MEASURE: Duration = Duration::from_millis(500);
+/// Dejar que se observe el efecto de cada subida antes del siguiente sondeo.
+const RECOVERY_CALM: Duration = Duration::from_secs(2);
+/// Sin un vaciado medible, exigir más calma y sondear con incrementos menores.
+const RECOVERY_PROBE_CALM: Duration = Duration::from_secs(3);
 /// Lo que se espera justo por debajo del nivel que falló antes de probarlo.
 const HOLD_BELOW_FAILURE: Duration = Duration::from_secs(60);
 /// Primer episodio sin descartes: sondear la mitad del margen tras 15 s
@@ -2561,6 +2570,7 @@ impl Governor {
             started: None,
             quick_return: false,
             slow_start: false,
+            fast_recovery: false,
             history: HashMap::new(),
             frozen: None,
             seen: Seen::default(),
@@ -2588,6 +2598,7 @@ impl Governor {
         if samples.len() != self.previous.len() || samples.iter().any(|s| !self.previous.contains_key(&s.id)) {
             self.calm_since = None;
             self.probe_start = None;
+            self.fast_recovery = false;
         }
         self.previous.retain(|id, _| samples.iter().any(|s| s.id == *id));
         self.history.retain(|id, _| samples.iter().any(|s| s.id == *id));
@@ -2596,6 +2607,7 @@ impl Governor {
             self.history.clear();
             self.calm_since = None;
             self.probe_start = None;
+            self.fast_recovery = false;
         }
         // Hasta poder medir otra vez, sólo se baja si se pierden imágenes.
         let unmeasured = self.frozen.is_some_and(|t| now.saturating_duration_since(t) < MEASURE);
@@ -2618,6 +2630,14 @@ impl Governor {
             let throughput = history.front().filter(|(t, _)| *t < now)
                 .map(|(t, old)| rate(sample.video_bytes.saturating_sub(old.video_bytes), now.saturating_duration_since(*t)))
                 .or(instant);
+            if samples.len() == 1 && !warming && !unmeasured && !full && draining && sample.fill <= 0.05
+                && let Some(failed) = self.failed_at
+                && let Some((at, old)) = history.iter().rev().find(|(at, _)| now.saturating_duration_since(*at) >= DRAIN_MEASURE)
+                && old.fill >= 0.10 && old.overflows == sample.overflows
+            {
+                let delivered = rate(sample.video_bytes.saturating_sub(old.video_bytes), now.saturating_duration_since(*at));
+                self.fast_recovery |= delivered >= (failed * 85 / 100).max(current * 3 / 2);
+            }
             history.push_back((now, sample));
             // `throughput` ya lleva el 10 % de margen: aquí, lo que salió de verdad.
             let seen = Seen { fill: sample.fill, sent_kbps: throughput.map(|kbps| kbps * 10 / 9), lost: full };
@@ -2677,6 +2697,7 @@ impl Governor {
         }
         let mut next = next.unwrap_or(current);
         self.lost_since_cut |= lost;
+        self.fast_recovery &= !lost;
         if !calm {
             self.calm_since = None;
         } else {
@@ -2687,6 +2708,18 @@ impl Governor {
                     self.last_change = Some(now);
                     return (current < self.target).then_some(self.target);
                 }
+            } else if self.fast_recovery && current < self.target && next == current
+                && now.saturating_duration_since(since) >= RECOVERY_CALM && since_change >= RECOVERY_CALM
+                && self.seen.sent_kbps.is_some_and(|sent| sent >= current * 80 / 100)
+            {
+                next = (current + (self.target / 5).max(100)).min(self.target);
+            } else if samples.len() == 1 && !warming && !unmeasured && !self.lost_since_cut && self.repeats == 0
+                && self.last_cut.is_some_and(|at| now.saturating_duration_since(at) < HOLD_BELOW_FAILURE)
+                && current >= self.target / 2 && current < self.target && next == current
+                && now.saturating_duration_since(since) >= RECOVERY_PROBE_CALM && since_change >= RECOVERY_CALM
+                && self.seen.sent_kbps.is_some_and(|sent| sent >= current * 90 / 100)
+            {
+                next = (current + (self.target / 10).max(100)).min(self.target);
             } else if current < self.target && now.saturating_duration_since(since) >= CLIMB_CALM
                 && since_change >= Duration::from_secs(5) {
                 let ceiling = match self.failed_at {
@@ -2716,8 +2749,10 @@ impl Governor {
             self.slow_start = true;
         } else if next < current {
             self.slow_start = false;
+            self.fast_recovery = false;
             self.remember_cut(current, held >= STEADY_BEFORE_JAM, now);
         } else {
+            self.fast_recovery &= next < self.target;
             if self.failed_at.is_some_and(|failed| next > failed * 9 / 10) {
                 self.failed_at = None;
                 self.lost_since_cut = false;
@@ -4198,6 +4233,52 @@ mod governor_tests {
         // Se queda ahí un minuto y sigue.
         assert_eq!(raises[4], (349, 6000));
         assert_eq!(current, 6000);
+    }
+
+    #[test]
+    fn a_fast_drain_restores_the_target_even_after_repeated_cuts() {
+        let start = Instant::now() + WARMUP;
+        for (drain_kbps, delivers, expected) in [(2000, true, 1500), (5800, false, 1500), (5800, true, 5000)] {
+            let mut g = Governor::new(5000, 1);
+            g.started = Some(start - WARMUP);
+            g.failed_at = Some(5000);
+            g.repeats = 1;
+            g.last_change = Some(start);
+            let mut current = 1500;
+            let mut bytes = 0;
+            for tick in 0..=36 {
+                let (fill, sent) = match tick {
+                    0 => (0.40, 0),
+                    1 => (0.25, drain_kbps),
+                    2 => (0.00, drain_kbps),
+                    _ => (0.00, if delivers { current } else { 0 }),
+                };
+                bytes += u64::from(sent) * 250 / 8;
+                if let Some(next) = g.step(&[sample(fill, 0, bytes)], current, start + ADAPT_INTERVAL * tick) {
+                    current = next;
+                }
+            }
+            assert_eq!(current, expected, "drain at {drain_kbps} kbps, continued delivery: {delivers}");
+        }
+    }
+
+    #[test]
+    fn a_clear_queue_probes_in_small_steps_without_a_visible_drain() {
+        let start = Instant::now() + WARMUP;
+        let mut g = Governor::new(5000, 1);
+        g.started = Some(start - WARMUP);
+        g.remember_cut(5000, false, start);
+        g.last_change = Some(start);
+        let mut current = 2800;
+        let mut bytes = 0;
+        for tick in 0..=48 {
+            bytes += u64::from(current) * 250 / 8;
+            if let Some(next) = g.step(&[sample(0.0, 0, bytes)], current, start + ADAPT_INTERVAL * tick) {
+                assert!(next - current <= 500);
+                current = next;
+            }
+        }
+        assert_eq!(current, 5000);
     }
 
     /// Un atasco corto tras minutos estables (otro equipo sube algo un

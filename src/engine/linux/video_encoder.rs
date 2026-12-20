@@ -151,13 +151,62 @@ struct Output {
     encoded: AtomicU64,
     #[cfg(windows)]
     last_direct_pts: AtomicU64,
+    #[cfg(windows)]
+    delivery: Mutex<WindowsDelivery>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsDelivery {
+    direct: bool,
+    last_pts: Option<u64>,
+}
+
+#[cfg(windows)]
+impl WindowsDelivery {
+    fn accept(&mut self, direct: bool, pts: u64) -> Option<u64> {
+        if self.direct != direct {
+            return None;
+        }
+        let pts = pts.max(self.last_pts.map_or(0, |last| last.saturating_add(1)));
+        self.last_pts = Some(pts);
+        Some(pts)
+    }
+}
+
+#[cfg(windows)]
+fn retry_direct_window(previous: Option<u32>, selected: Option<u32>) -> bool {
+    previous.zip(selected).is_some_and(|(old, new)| old != new)
 }
 
 #[cfg(windows)]
 enum VideoRoute {
     Unselected,
     Direct { window: u32, video: video_encode::DirectVideo },
-    Ram,
+    Ram { last_window: Option<u32> },
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn ram_only_retries_direct_capture_when_a_different_window_is_selected() {
+    assert!(!retry_direct_window(Some(7), Some(7)));
+    assert!(!retry_direct_window(Some(7), None));
+    assert!(!retry_direct_window(None, Some(9)));
+    assert!(retry_direct_window(Some(7), Some(9)));
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn changing_the_windows_route_rejects_old_packets_and_preserves_the_timeline() {
+    let mut out = WindowsDelivery::default();
+    assert_eq!(out.accept(false, 3000), Some(3000));
+    out.direct = true;
+    assert_eq!(out.accept(false, 3060), None);
+    assert_eq!(out.accept(true, 2990), Some(3001));
+    assert_eq!(out.accept(true, 3017), Some(3017));
+    out.direct = false;
+    assert_eq!(out.accept(true, 3050), None);
+    assert_eq!(out.accept(false, 3017), Some(3018));
 }
 
 pub struct VideoEncoder {
@@ -223,6 +272,8 @@ impl VideoEncoder {
             encoded: AtomicU64::new(0),
             #[cfg(windows)]
             last_direct_pts: AtomicU64::new(0),
+            #[cfg(windows)]
+            delivery: Mutex::default(),
         });
         let encoder = open(&settings, &out)?;
         Ok(Self {
@@ -286,13 +337,13 @@ impl VideoEncoder {
         self.direct_keyframe.store(true, Ordering::Relaxed);
     }
 
-    /// El primer tick elige la ruta. Si la escena cambia o se pierde D3D11,
-    /// se termina el encoder directo antes de volver al pipeline común.
+    /// Al fallar D3D11 se vuelve al pipeline común. Si se elige otra ventana
+    /// apta, se puede abrir de nuevo la ruta directa una vez para ese HWND.
     #[cfg(windows)]
     pub fn drive_direct(&self, window: Option<u32>, started: Instant, handoff: Option<(u32, &super::capture::FrameSlot)>) -> bool {
         let mut route = self.route.lock();
         match &*route {
-            VideoRoute::Ram => return false,
+            VideoRoute::Ram { last_window } if !retry_direct_window(*last_window, window) => return false,
             VideoRoute::Direct { window: current, video } => {
                 if window == Some(*current) && !video.failed() {
                     if self.direct_keyframe.swap(false, Ordering::Relaxed) {
@@ -312,14 +363,13 @@ impl VideoEncoder {
                     }
                 }
                 self.dropped_before.fetch_add(video.frames_dropped(), Ordering::Relaxed);
-                *route = VideoRoute::Ram;
-                *self.out.params.lock() = ParamSets::default();
-                self.out.last_config.lock().clear();
+                *route = VideoRoute::Ram { last_window: Some(*current) };
+                self.out.select_windows_delivery(false);
                 self.keyframes.request(KeyframeNeed::Now);
                 log::info!("Vídeo Windows: se pasa de D3D11 directo a la ruta por RAM ({reason})");
                 return false;
             }
-            VideoRoute::Unselected => {}
+            VideoRoute::Unselected | VideoRoute::Ram { .. } => {}
         }
         if std::env::var_os("STREAMLET_DIRECT_VIDEO").is_some_and(|v| v == "0") {
             log::info!("Vídeo Windows: ruta común solicitada con STREAMLET_DIRECT_VIDEO=0");
@@ -328,19 +378,23 @@ impl VideoEncoder {
             let settings = self.settings.lock().clone();
             if settings.prefer_hardware && settings.codec == Codec::H264 {
                 let sink = Box::new(move |packet: Packet<'_>| {
-                    out.last_direct_pts.store(packet.pts_ms.saturating_add(1), Ordering::Relaxed);
-                    on_packet(&out, packet);
+                    deliver_windows_packet(&out, packet, true);
                 });
+                self.out.select_windows_delivery(true);
                 match video_encode::DirectVideo::start(window, settings, started, sink) {
                     Ok(video) => {
                         *route = VideoRoute::Direct { window, video };
                         return true;
                     }
-                    Err(error) => log::warn!("No se pudo arrancar el vídeo D3D11 directo: {error}"),
+                    Err(error) => {
+                        self.out.select_windows_delivery(false);
+                        self.keyframes.request(KeyframeNeed::Now);
+                        log::warn!("No se pudo arrancar el vídeo D3D11 directo: {error}");
+                    }
                 }
             }
         }
-        *route = VideoRoute::Ram;
+        *route = VideoRoute::Ram { last_window: window };
         false
     }
 
@@ -458,12 +512,41 @@ fn open(settings: &Settings, out: &Arc<Output>) -> Result<video_encode::VideoEnc
     let out = out.clone();
     // Un codificador nuevo vuelve a mandar la cabecera.
     out.last_config.lock().clear();
-    video_encode::VideoEncoder::new(settings, Box::new(move |packet| on_packet(&out, packet))).map_err(|e| {
+    let output = Box::new(move |packet: Packet<'_>| {
+        #[cfg(windows)]
+        deliver_windows_packet(&out, packet, false);
+        #[cfg(not(windows))]
+        on_packet(&out, packet);
+    });
+    video_encode::VideoEncoder::new(settings, output).map_err(|e| {
         anyhow!(crate::trf!(
             "No se pudo abrir el codificador de vídeo: {e}",
             "Could not open the video encoder: {e}"
         ))
     })
+}
+
+#[cfg(windows)]
+impl Output {
+    fn select_windows_delivery(&self, direct: bool) {
+        let mut delivery = self.delivery.lock();
+        delivery.direct = direct;
+        *self.params.lock() = ParamSets::default();
+        self.last_config.lock().clear();
+    }
+}
+
+#[cfg(windows)]
+fn deliver_windows_packet(out: &Output, mut packet: Packet<'_>, direct: bool) {
+    // El encoder por RAM puede conservar cuadros al empezar WGC. La misma
+    // exclusión cubre la selección de ruta, el PTS y la entrega del paquete.
+    let mut delivery = out.delivery.lock();
+    let Some(pts) = delivery.accept(direct, packet.pts_ms) else { return };
+    packet.pts_ms = pts;
+    if direct {
+        out.last_direct_pts.store(pts.saturating_add(1), Ordering::Relaxed);
+    }
+    on_packet(out, packet);
 }
 
 fn on_packet(out: &Output, packet: Packet<'_>) {

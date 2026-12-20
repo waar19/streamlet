@@ -154,6 +154,32 @@ impl SessionClock {
 const DEVICE_CONTEXT: &str = "gst.d3d11.device.handle";
 const GPU_MEMORY: &str = "memory:D3D11Memory";
 const STALL: Duration = Duration::from_secs(4);
+const NATIVE_STALL_MS: u64 = 2000;
+const NATIVE_SOURCE_IDLE_MS: u64 = 1000;
+const SOURCE_PAUSE_EXTENSION_MS: u64 = 6000;
+
+// La tolerancia corresponde al último paquete: si la ventana vuelve a
+// presentar cuadros, se mantiene hasta que NVENC confirme la salida.
+fn native_pause_packet(now_ms: u64, packet_ms: u64, arrival_ms: u64, paused_packet: u64) -> u64 {
+    if packet_ms != 0
+        && (paused_packet == packet_ms
+            || (arrival_ms != 0
+                && now_ms.saturating_sub(packet_ms) >= NATIVE_STALL_MS
+                && now_ms.saturating_sub(arrival_ms) >= NATIVE_SOURCE_IDLE_MS))
+    {
+        packet_ms
+    } else {
+        0
+    }
+}
+
+fn stall_limit_ms(packet_ms: u64, paused_packet: u64, normal_ms: u64) -> u64 {
+    normal_ms + if packet_ms != 0 && packet_ms == paused_packet {
+        SOURCE_PAUSE_EXTENSION_MS
+    } else {
+        0
+    }
+}
 
 #[derive(Default)]
 struct Preview {
@@ -189,6 +215,8 @@ struct Control {
     stop: AtomicBool,
     failed: AtomicBool,
     last_packet_ms: AtomicU64,
+    native_arrival_ms: AtomicU64,
+    native_pause_packet: AtomicU64,
     bitrate: AtomicU32,
     keyframe: AtomicBool,
     dropped: Arc<AtomicU64>,
@@ -215,6 +243,8 @@ impl DirectVideo {
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             last_packet_ms: AtomicU64::new(0),
+            native_arrival_ms: AtomicU64::new(0),
+            native_pause_packet: AtomicU64::new(0),
             bitrate: AtomicU32::new(settings.bitrate_kbps),
             keyframe: AtomicBool::new(false),
             dropped: Arc::default(),
@@ -240,11 +270,18 @@ impl DirectVideo {
                     }
                 };
                 if native {
-                    match run(&worker, window, &settings, started, on_packet.clone(), true) {
-                        Ok(()) => return,
-                        Err(reason) => log::warn!(
-                            "WGC nativa: {reason}. Reintentando con la captura D3D11 de GStreamer"
-                        ),
+                    let mut result = run(&worker, window, &settings, started, on_packet.clone(), true);
+                    if matches!(result, Ok(RunExit::WindowResized)) && !worker.stop.load(Relaxed) {
+                        log::info!("WGC nativa: reabriendo la captura con el nuevo tamaño de la ventana");
+                        result = run(&worker, window, &settings, started, on_packet.clone(), true);
+                    }
+                    let reason = match result {
+                        Ok(RunExit::Stopped) => return,
+                        Ok(RunExit::WindowResized) => "volvió a cambiar el tamaño de la ventana".into(),
+                        Err(reason) => reason,
+                    };
+                    if !worker.stop.load(Relaxed) {
+                        log::warn!("WGC nativa: {reason}. Reintentando con la captura D3D11 de GStreamer");
                     }
                 }
                 if worker.stop.load(Relaxed) {
@@ -260,10 +297,11 @@ impl DirectVideo {
     }
 
     pub fn failed(&self) -> bool {
+        let packet = self.0.last_packet_ms.load(Relaxed);
+        let paused = self.0.native_pause_packet.load(Relaxed);
         self.0.failed.load(Relaxed)
-            || (self.0.origin.elapsed().as_millis() as u64)
-                .saturating_sub(self.0.last_packet_ms.load(Relaxed))
-                >= STALL.as_millis() as u64
+            || (self.0.origin.elapsed().as_millis() as u64).saturating_sub(packet)
+                >= stall_limit_ms(packet, paused, STALL.as_millis() as u64)
     }
 
     pub fn set_bitrate(&self, kbps: u32) {
@@ -386,6 +424,11 @@ fn direct_encoder(request: Option<&str>) -> (Backend, &'static str, &'static str
     }
 }
 
+enum RunExit {
+    Stopped,
+    WindowResized,
+}
+
 fn run(
     state: &Arc<Control>,
     window: u32,
@@ -393,7 +436,7 @@ fn run(
     started: Instant,
     on_packet: Arc<OnPacket>,
     native: bool,
-) -> Result<(), String> {
+) -> Result<RunExit, String> {
     gst_util::init()?;
     let make = |name: &str| {
         gst::ElementFactory::make(name)
@@ -444,6 +487,7 @@ fn run(
     }));
     let capture = if native {
         let clock = cadence.clone();
+        let input = state.clone();
         let fps = s.fps;
         Some(
             wgc::Capture::new(
@@ -451,7 +495,10 @@ fn run(
                 adapter as u32,
                 4,
                 Some(0),
-                move |stamp, ns| clock.lock().ok()?.accept(stamp, ns, fps),
+                move |stamp, ns| {
+                    input.native_arrival_ms.store(input.origin.elapsed().as_millis() as u64, Relaxed);
+                    clock.lock().ok()?.accept(stamp, ns, fps)
+                },
             )
             .map_err(|e| e.to_string())?,
         )
@@ -770,7 +817,7 @@ fn run(
     split.link(&branch[0]).map_err(|e| e.to_string())?;
     let bus = pipeline.0.bus().ok_or("el pipeline D3D11 no tiene bus")?;
     if state.stop.load(Relaxed) {
-        return Ok(());
+        return Ok(RunExit::Stopped);
     }
     pipeline
         .0
@@ -845,10 +892,12 @@ fn run(
                     }
                 }
             }
-            if let Some((first, arrival_ns, offset, frame)) = capture
-                .receive(Duration::from_millis(30))
-                .map_err(|e| e.to_string())?
-            {
+            let frame = match capture.receive(Duration::from_millis(30)) {
+                Ok(frame) => frame,
+                Err(e) if e.is::<wgc::WindowSizeChanged>() => return Ok(RunExit::WindowResized),
+                Err(e) => return Err(e.to_string()),
+            };
+            if let Some((first, arrival_ns, offset, frame)) = frame {
                 if let Some(policy) = &mut adaptive
                     && policy.gap(offset)
                 {
@@ -878,12 +927,25 @@ fn run(
                     .push(frame, base.saturating_add(offset))
                     .map_err(|e| e.to_string())?;
             }
-            // Reservar tiempo para reabrir la fuente normal antes del
-            // watchdog de cuatro segundos que conmuta a la ruta por RAM.
-            let idle = (state.origin.elapsed().as_millis() as u64)
-                .saturating_sub(state.last_packet_ms.load(Relaxed));
-            if idle >= 2000 {
-                return Err("dos segundos sin salida de vídeo".into());
+            // Mantener la captura nativa en una pausa de la ventana. Si aún
+            // llegan cuadros y no sale vídeo, conservar el plazo corto.
+            let now_ms = state.origin.elapsed().as_millis() as u64;
+            let packet = state.last_packet_ms.load(Relaxed);
+            let previous_pause = state.native_pause_packet.load(Relaxed);
+            let pause = native_pause_packet(now_ms, packet, state.native_arrival_ms.load(Relaxed), previous_pause);
+            if pause != previous_pause {
+                state.native_pause_packet.store(pause, Relaxed);
+                if pause == 0 {
+                    log::info!("WGC nativa: volvió la salida de vídeo tras la pausa de la ventana");
+                } else {
+                    log::info!("WGC nativa: la ventana dejó de entregar cuadros; se conserva la captura durante la pausa");
+                }
+            }
+            // El vigilante exterior concede dos segundos adicionales para
+            // arrancar el respaldo tras agotar el plazo nativo.
+            let limit = stall_limit_ms(packet, pause, NATIVE_STALL_MS);
+            if now_ms.saturating_sub(packet) >= limit {
+                return Err(format!("{limit} ms sin salida de vídeo"));
             }
         }
         if let Some(message) = bus.timed_pop_filtered(
@@ -952,7 +1014,7 @@ fn run(
             }
         }
     }
-    Ok(())
+    Ok(RunExit::Stopped)
 }
 
 // Sólo para el perfil experimental de 60 fps. Dejar margen para la
@@ -1222,6 +1284,30 @@ mod tests {
         preview.delivered.store(1, Relaxed);
         assert!(preview.recent(1100));
         assert!(!preview.recent(100 + STALL.as_millis() as u64));
+    }
+
+    #[test]
+    fn an_idle_native_source_can_resume_without_abandoning_wgc() {
+        // Emitía hasta el segundo 5. Deja de presentar cuadros durante
+        // cuatro segundos, luego WGC vuelve antes que el codificador.
+        let packet = 5000;
+        assert_eq!(native_pause_packet(6999, packet, 5010, 0), 0);
+        let pause = native_pause_packet(7000, packet, 5010, 0);
+        assert_eq!(pause, packet);
+        assert_eq!(stall_limit_ms(packet, pause, NATIVE_STALL_MS), 8000);
+        assert_eq!(stall_limit_ms(packet, pause, 4000), 10000);
+        assert_eq!(native_pause_packet(9100, packet, 9090, pause), packet);
+        // Un paquete nuevo termina la pausa y devuelve los plazos normales.
+        assert_eq!(native_pause_packet(9120, 9120, 9090, pause), 0);
+        assert_eq!(stall_limit_ms(9120, pause, NATIVE_STALL_MS), 2000);
+    }
+
+    #[test]
+    fn a_missing_first_packet_or_a_stalled_encoder_still_uses_the_short_deadline() {
+        assert_eq!(native_pause_packet(2000, 0, 5, 0), 0);
+        assert_eq!(native_pause_packet(7000, 5000, 6990, 0), 0);
+        assert_eq!(stall_limit_ms(0, 0, NATIVE_STALL_MS), 2000);
+        assert_eq!(stall_limit_ms(5000, 0, 4000), 4000);
     }
 
     #[test]
