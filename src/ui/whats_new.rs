@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.9.1", items: release_0_9_1 },
     Release { version: "0.9.0", items: release_0_9_0 },
     Release { version: "0.8.9", items: release_0_8_9 },
     Release { version: "0.8.8", items: release_0_8_8 },
@@ -68,6 +69,18 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_9_1() -> Vec<Item> {
+    vec![Item {
+        kind: Kind::Improved,
+        icon: || AppIcon::Radio.icon(),
+        title: ["Recuperación del bitrate durante el directo", "Bitrate recovery while streaming"],
+        detail: [
+            "Si la conexión vuelve a fallar al subir la calidad, Streamlet puede recuperarla antes en pasos pequeños. Comprueba que todos los destinos reciban vídeo de forma continua y espera más si se repiten los atascos.".into(),
+            "If the connection struggles again as quality increases, Streamlet can restore it sooner in small steps. It checks that video is flowing steadily to every destination and waits longer if congestion keeps returning.".into(),
+        ],
+    }]
+}
 
 fn release_0_9_0() -> Vec<Item> {
     let mut items = vec![
@@ -1012,10 +1025,17 @@ mod tests {
 
     #[test]
     fn news_for_0_9_0_explain_automatic_quality() {
-        assert_eq!(RELEASES[0].version, "0.9.0");
+        let items = (release("0.9.0").items)();
+        assert!(items.iter().any(|item| item.title[0].contains("calidad automática")));
+        assert!(items.iter().all(|item| item.detail.iter().all(|s| !s.is_empty())));
+    }
+
+    #[test]
+    fn news_for_0_9_1_explain_bitrate_recovery() {
+        assert_eq!(RELEASES[0].version, "0.9.1");
         assert_eq!(RELEASES[0].version, env!("CARGO_PKG_VERSION"));
         let items = (RELEASES[0].items)();
-        assert!(items.iter().any(|item| item.title[0].contains("calidad automática")));
+        assert!(items.iter().any(|item| item.title[0].contains("bitrate")));
         assert!(items.iter().all(|item| item.detail.iter().all(|s| !s.is_empty())));
     }
 

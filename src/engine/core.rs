@@ -2486,7 +2486,7 @@ struct Governor {
     lost_since_cut: bool,
     /// Inicio y bytes de vídeo del tramo estable en el 90 % del objetivo.
     probe_start: Option<(Instant, u64)>,
-    /// Fallos tras subir de nuevo. Desactivan el sondeo anticipado.
+    /// Fallos tras subir de nuevo. Cada recaída exige más evidencia antes de sondear.
     repeats: u32,
     raised_since_cut: bool,
     last_cut: Option<Instant>,
@@ -2590,6 +2590,25 @@ impl Governor {
     fn limit(&mut self, max: u32) {
         self.target = self.target.min(max);
         self.minimum = self.minimum.min(self.target);
+    }
+
+    /// Todas las salidas ya sostienen al menos el 90 % del bitrate actual.
+    /// Tras una recaída, exigir además que el primer escalón gradual haya
+    /// funcionado y que el vídeo avance en cada muestra de los últimos MEASURE.
+    /// Una ráfaga al vaciar el búfer TCP puede dar la media sin sostener el envío.
+    fn can_probe_recovery(&self, current: u32, now: Instant, calm_for: Duration, since_change: Duration) -> bool {
+        if self.repeats == 0 {
+            return self.last_cut.is_some_and(|at| now.saturating_duration_since(at) < HOLD_BELOW_FAILURE)
+                && current >= self.target / 2 && calm_for >= RECOVERY_PROBE_CALM && since_change >= RECOVERY_CALM;
+        }
+        if !self.raised_since_cut { return false; }
+        // Si ya fallaron varios intentos, observar medio minuto antes de
+        // cruzar el margen de seguridad. Con pérdidas se mantiene el minuto.
+        let wait = if self.repeats == 1 { RECOVERY_PROBE_CALM } else { HOLD_BELOW_FAILURE / 2 };
+        calm_for >= CLIMB_CALM.max(wait) && since_change >= wait
+            && self.history.values().all(|history| {
+                history.iter().map(|(_, s)| s.video_bytes).is_sorted_by(|a, b| a < b)
+            })
     }
 
     /// Con varios destinos manda el más sano: si la subida no da abasto se
@@ -2738,11 +2757,9 @@ impl Governor {
                 && self.seen.sent_kbps.is_some_and(|sent| sent >= current * 80 / 100)
             {
                 next = (current + (self.target / 5).max(100)).min(self.target);
-            } else if !warming && !unmeasured && !self.lost_since_cut && self.repeats == 0
-                && self.last_cut.is_some_and(|at| now.saturating_duration_since(at) < HOLD_BELOW_FAILURE)
-                && current >= self.target / 2 && current < self.target && next == current
-                && now.saturating_duration_since(since) >= RECOVERY_PROBE_CALM && since_change >= RECOVERY_CALM
-                && all_delivering
+            } else if !warming && !unmeasured && !self.lost_since_cut && current < self.target
+                && next == current && all_delivering
+                && self.can_probe_recovery(current, now, now.saturating_duration_since(since), since_change)
             {
                 next = (current + (self.target / 10).max(100)).min(self.target);
             } else if current < self.target && now.saturating_duration_since(since) >= CLIMB_CALM
@@ -4089,6 +4106,97 @@ mod governor_tests {
             }
         }
         assert_eq!(up, Some((36, 3500)));
+    }
+
+    // En la prueba de Fortnite, el primer intento de recuperar calidad llegó
+    // a 3487 kbps antes de otro atasco. La última bajada dejó el vídeo en 1530.
+    fn after_failed_probe(start: Instant) -> Governor {
+        let mut g = Governor::new(4500, 1);
+        g.started = Some(start - WARMUP);
+        g.raised_since_cut = true;
+        g.remember_cut(3487, false, start);
+        g.last_change = Some(start);
+        g
+    }
+
+    #[test]
+    fn sustained_delivery_after_a_failed_probe_restores_quality_in_small_steps() {
+        for destinations in 1..=2 {
+            let start = Instant::now() + WARMUP;
+            let mut g = after_failed_probe(start);
+            let mut current = 1530u32;
+            let mut bytes = 0;
+            let mut last_raise = None;
+            for tick in 0..=140 {
+                bytes += u64::from(current) * 250 / 8;
+                let both = [sample(0.0, 0, bytes), QueueSample { id: 2, ..sample(0.0, 0, bytes) }];
+                if let Some(next) = g.step(&both[..destinations], current, start + ADAPT_INTERVAL * tick) {
+                    assert!(tick >= 40, "respeta la calma inicial tras el segundo atasco");
+                    assert!(last_raise.is_none_or(|last: u32| tick - last >= 12));
+                    assert!(next > current && next <= current + 450);
+                    last_raise = Some(tick);
+                    current = next;
+                }
+            }
+            assert_eq!(current, 4500, "tras 35 s con {destinations} destino(s) al día");
+        }
+    }
+
+    #[test]
+    fn repeated_setbacks_require_a_longer_stable_interval_before_another_probe() {
+        // Una sola salida a 1900 kbps volvió a atascarse a 1710. No conviene
+        // repetir el sondeo enseguida ni quedarse un minuto entero a 1539.
+        let start = Instant::now() + WARMUP;
+        let mut g = Governor::new(1900, 1);
+        g.started = Some(start - WARMUP);
+        g.repeats = 3;
+        g.raised_since_cut = true;
+        g.remember_cut(1710, false, start);
+        g.last_change = Some(start);
+        let mut current = 1282u32;
+        let mut bytes = 0;
+        let mut plateau = None;
+        for tick in 0..=220 {
+            bytes += u64::from(current) * 250 / 8;
+            if let Some(next) = g.step(&[sample(0.0, 0, bytes)], current, start + ADAPT_INTERVAL * tick) {
+                if next == 1539 { plateau = Some(tick); }
+                if next > 1539 {
+                    assert!(tick - plateau.expect("primero vuelve al margen seguro") >= 120);
+                }
+                current = next;
+            }
+        }
+        assert_eq!(current, 1900, "recupera la calidad tras un tramo estable");
+    }
+
+    #[test]
+    fn retry_keeps_the_safety_hold_without_continuous_delivery_to_every_destination() {
+        for case in ["slow", "bursts", "tcp", "loss", "reconnect"] {
+            let start = Instant::now() + WARMUP;
+            let mut g = after_failed_probe(start);
+            g.lost_since_cut = case == "loss";
+            let mut current = 2688u32;
+            let (mut bytes, mut other) = (0, 0);
+            for tick in 0..=160 {
+                let step = u64::from(current) * 250 / 8;
+                bytes += step;
+                let mut second = QueueSample { id: 2, ..Default::default() };
+                other += match case {
+                    "slow" if current == 3138 => step / 2,
+                    "bursts" if current == 3138 => if tick % 4 == 0 { 4 * step } else { 0 },
+                    "tcp" if current == 3138 => { second.tcp_pressure = tick % 12 == 0; step }
+                    "reconnect" if tick >= 44 => { second.id += u64::from(tick / 24); step }
+                    _ => step,
+                };
+                second.video_bytes = other;
+                let pair = [sample(0.0, 0, bytes), second];
+                if let Some(next) = g.step(&pair, current, start + ADAPT_INTERVAL * tick) {
+                    current = next;
+                }
+                assert!(current <= 3138, "{case} superó el margen tras {tick} muestras");
+            }
+            assert_eq!(current, 3138, "{case} llegó al 90 % del nivel que falló");
+        }
     }
 
     /// El registro dice por qué bajó: sin eso no se sabe si hacía falta.
