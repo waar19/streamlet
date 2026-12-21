@@ -168,14 +168,17 @@ pub struct Recommendation {
 }
 
 /// Peldaños de calidad, de mejor a peor: ancho, alto, fps, bitrate ideal y mínimo (kbps).
-const LADDER: [(u32, u32, u32, u32, u32); 5] = [
+const HD30: (u32, u32, u32, u32, u32) = (1280, 720, 30, 3000, 2000);
+const LADDER: [(u32, u32, u32, u32, u32); 6] = [
     // Con mucho movimiento, dejar más bits por píxel en 720p60 antes de
     // pasar a 1080p60. A 4,5 Mbps el perfil recomendado sigue siendo 720p60.
     (1920, 1080, 60, 6000, 5500),
     // Para juegos, 60 fps se nota más que la resolución: 720p60 antes que 1080p30.
     (1280, 720, 60, 4500, 3000),
     (1920, 1080, 30, 4500, 3500),
-    (1280, 720, 30, 3000, 2000),
+    // En juegos, reducir píxeles antes de sacrificar la mitad de los cuadros.
+    (960, 540, 60, 2900, 2500),
+    HD30,
     (854, 480, 30, 1500, 800),
 ];
 /// Escalones de la calidad automática con pantalla o código: el texto casi
@@ -240,9 +243,24 @@ fn headroom(speed: &Speed) -> f64 {
         HEADROOM
     };
     let st = speed.stability.as_ref();
-    let dips = st.is_some_and(|st| st.dips() > 0);
+    let dips = st.map_or(0, Stability::dips);
     let bloat = st.and_then(Stability::bloat_ms).is_some_and(|b| b > BLOAT_MS);
-    base - if dips { HEADROOM_PENALTY } else { 0.0 } - if bloat { HEADROOM_PENALTY } else { 0.0 }
+    let conservative = base - if dips > 0 { HEADROOM_PENALTY } else { 0.0 } - if bloat { HEADROOM_PENALTY } else { 0.0 };
+    let Some(st) = st else { return conservative };
+    // Un segundo flojo no invalida el resto de la prueba a ritmo de directo.
+    // Exigir que al menos el 90 % de las muestras sostengan el 90 % del ritmo.
+    let seconds = &st.per_second_mbps;
+    if conservative >= HEADROOM_WIFI || speed.up_mbps <= 0.0 || seconds.len() < 30
+        || dips > 1 || st.longest_stall_secs() != 0 || st.lost_pct != 0.0
+        || !st.bloat_ms().is_some_and(|ms| ms <= BLOAT_MS)
+        || seconds.iter().filter(|&&v| v >= st.pace_mbps * 0.9).count() * 10 < seconds.len() * 9
+    {
+        return conservative;
+    }
+    // En el sondeo se reserva un 20 % del ritmo sostenido y un 35 % de
+    // la prueba corta. El juego, el audio y RTMP se descuentan después.
+    let usable = st.median_mbps().min(st.pace_mbps) * 0.8;
+    conservative.max((usable / speed.up_mbps).min(HEADROOM_WIFI))
 }
 
 pub fn share_percent(speed: &Speed) -> u8 {
@@ -354,7 +372,7 @@ fn network_forecast(speed: &Speed, sustained: Option<f64>, out: &mut Vec<String>
 }
 /// Lo que ocupan RTMP y los paquetes además del audio y el vídeo.
 const OVERHEAD: f64 = 1.05;
-const GAME_UP_MBPS: f64 = 0.1;
+pub(crate) const GAME_UP_MBPS: f64 = 0.1;
 const GAME_DOWN_MBPS: f64 = 0.3;
 const MUSIC_DOWN_MBPS: f64 = 0.32;
 /// Bitrate de vídeo más bajo que se recomienda aunque no quepa.
@@ -389,7 +407,7 @@ pub fn recommend_for(
     }
     let top = match (hardware, content) {
         (false, Content::Game) if hw.cores >= 8 => LADDER[1],
-        (false, _) => LADDER[3],
+        (false, _) => HD30,
         (true, _) => ladder(content)[0],
     };
     let copies = destinations.len().max(1) as f64;
@@ -417,6 +435,13 @@ pub fn recommend_for(
     if let Some(s) = speed {
         let (up, lowered) = sustained_up(s);
         network_forecast(s, lowered.then_some(up), &mut forecast);
+        if let Some(n) = network.filter(|n| n.kbps < (up * 1000.0) as u32) {
+            forecast.push(trf!(
+                "La medición actual dio {:.1} Mbps. Por congestión reciente en estos destinos, Streamlet calcula el inicio con {:.1} Mbps antes de reservar margen.",
+                "The current test measured {:.1} Mbps. Because these destinations were recently congested, Streamlet starts with a {:.1} Mbps budget before reserving headroom.",
+                up, f64::from(n.kbps) / 1000.0
+            ));
+        }
     }
     if hw.on_battery {
         forecast.push(tr(
@@ -778,6 +803,47 @@ mod tests {
     }
 
     const HD60: (u32, u32, u32) = (1920, 1080, 60);
+
+    #[test]
+    fn a_sustained_upload_can_support_720p60_without_spending_the_full_speed_test() {
+        let mut seconds = [6.3; 40];
+        seconds[5] = 3.0;
+        let mut upload = steady(6.3, &seconds);
+        let profile = |st: &Stability, platforms: &[Platform]| {
+            let speed = Speed { asn: Some(14593), stability: Some(st.clone()), ..wired(7.868) };
+            recommend(&hw(), Some(&speed), platforms, 160, BOTH)
+        };
+        let r = profile(&upload, &[Twitch]);
+        assert_eq!((r.width, r.height, r.fps, r.video_kbps), (1280, 720, 60, 4500));
+        assert!(r.upload_used_mbps <= 6.3 * 0.8 && r.dynamic_bitrate);
+        let both = profile(&upload, &[Twitch, Kick]);
+        assert!(both.upload_used_mbps <= 6.3 * 0.8 && both.video_kbps < 3000);
+        // El pico de la prueba corta no justifica gastar más si hay pérdidas,
+        // pausas, latencia bajo carga, pocos datos o bajones continuados.
+        for issue in ["loss", "stall", "latency", "short", "dips"] {
+            let mut bad = upload.clone();
+            match issue {
+                "loss" => bad.lost_pct = 5.0,
+                "stall" => bad.per_second_mbps[5] = 0.0,
+                "latency" => bad.loaded_rtt_ms = Some(300.0),
+                "short" => bad.per_second_mbps.truncate(10),
+                _ => bad.per_second_mbps[..12].fill(3.0),
+            }
+            assert!(profile(&bad, &[Twitch]).video_kbps < 4500, "{issue}");
+        }
+        upload.per_second_mbps.fill(3.0);
+        assert!(profile(&upload, &[Twitch]).video_kbps < 2000);
+    }
+
+    #[test]
+    fn gaming_profiles_prefer_motion_at_the_next_lower_resolution() {
+        let p = auto_plan(HD60, 6000, Some(4000), &[Twitch], 160);
+        assert_eq!((p.width, p.height, p.fps, p.video_kbps), (960, 540, 60, 2600));
+        let p = auto_plan((1920, 1080, 30), 6000, Some(4000), &[Twitch], 160);
+        assert_eq!((p.height, p.fps), (720, 30));
+        let p = auto_plan(HD60, 6000, Some(3500), &[Twitch], 160);
+        assert_eq!((p.height, p.fps), (720, 30));
+    }
 
     #[test]
     fn gaming_profiles_prioritize_motion_and_budget_per_copy() {

@@ -1747,6 +1747,44 @@ fn wizard_content_selection_sets_the_next_stream_profile(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn wizard_current_upload_and_twitch_start_agree_after_old_congestion(cx: &mut TestAppContext) {
+    use crate::config::{UploadObservation, now_ms};
+    use crate::setup::recommend::{Link, Speed, Stability};
+    let (main, wizard, mut cx) = open_wizard(cx);
+    main.update(&mut cx, |m, _| {
+        let ids = m.config.upload_destinations();
+        assert_eq!(ids.len(), 1);
+        m.config.network.set_budget(ids, Some(3777)).congestion =
+            Some(UploadObservation { kbps: 2000, at_ms: now_ms() - 74 * 60_000 });
+    });
+    let mut seconds = vec![6.3; 40];
+    seconds[20] = 3.0;
+    let speed = Speed {
+        up_mbps: 7.868, link: Link::Wired, asn: Some(14593),
+        stability: Some(Stability {
+            pace_mbps: 6.3, per_second_mbps: seconds, idle_rtt_ms: Some(100.0),
+            loaded_rtt_ms: Some(112.0), lost_pct: 0.0, probe_host: "live.twitch.tv".into(),
+        }),
+        ..wizard_speed()
+    };
+    wizard.update(&mut cx, |w, cx| {
+        w.on_progress(crate::setup::speed::Progress::Done(speed), cx);
+        w.set_step(2, cx);
+    });
+    let rec = wizard.read_with(&cx, |w, cx| w.recommendation(cx));
+    assert_eq!((rec.width, rec.height, rec.fps, rec.video_kbps), (1280, 720, 60, 4500));
+    cx.update(|window, cx| frame(window, cx));
+    click(&mut cx, "setup-apply");
+    main.read_with(&cx, |m, _| {
+        let plan = m.config.stream_plan();
+        assert_eq!((plan.width, plan.height, plan.fps, plan.video_kbps), (1280, 720, 60, 4500));
+        assert!(m.config.output.dynamic_bitrate);
+        assert_eq!(m.config.saved_upload(), Some(7868));
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn apply_changes_canvas_bitrate_and_encoder(cx: &mut TestAppContext) {
     let (main, wizard, mut cx) = open_wizard(cx);
     main.update(&mut cx, |m, _| {

@@ -714,6 +714,9 @@ pub struct UploadRoute {
 }
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+// Una prueba general no recorre la misma ruta que la emisión.
+const CONGESTION_GUARD_MS: u64 = 5 * 60_000;
+const RETEST_AFTER_MS: u64 = 60 * 60_000;
 
 impl UploadRoute {
     /// La protección de media subida no se vuelve a dividir al reconectar
@@ -796,8 +799,8 @@ impl NetworkMemory {
         self.route(ids).map_or_else(|| self.test.map(|t| t.kbps), |r| r.budget)
     }
 
-    /// Mantiene aparte la evidencia de cada ruta y el test genérico. Una
-    /// medición nueva más lenta sí limita el plan antes de pulsar Aplicar.
+    /// El asistente y el arranque usan el mismo cálculo. Una prueba nueva
+    /// puede superar un límite antiguo sin borrar lo aprendido en la ruta.
     pub fn planned_upload(&self, ids: &[u64], fresh: Option<u32>) -> Option<u32> {
         let now = now_ms();
         let recent = self.route(ids).filter(|r| r.recent(now));
@@ -805,14 +808,20 @@ impl NetworkMemory {
         let Some(route) = recent else { return fresh.or(saved) };
         let Some(base) = saved else { return fresh };
         let trial = route.trial(base, now);
-        let limit = fresh.or_else(|| self.test.filter(|t| now.saturating_sub(t.at_ms) < DAY_MS).map(|t| {
-            // Una prueba general más lenta limita el siguiente arranque sin
-            // borrar lo aprendido. Las mediciones posteriores en la ruta
-            // sí pueden demostrar que se sostiene más.
-            let newer = [route.congestion, route.carried].into_iter().flatten().any(|p| p.at_ms > t.at_ms);
-            if newer { t.kbps.max(base) } else { t.kbps }
-        }));
-        Some(limit.map_or(trial, |kbps| trial.min(kbps)))
+        let measurement = fresh.map(|kbps| UploadObservation { kbps, at_ms: now })
+            .or_else(|| self.test.filter(|t| now.checked_sub(t.at_ms).is_some_and(|dt| dt < DAY_MS)));
+        let Some(test) = measurement else { return Some(trial) };
+        let newer = [route.congestion, route.carried].into_iter().flatten().any(|p| p.at_ms > test.at_ms);
+        let limit = if newer { test.kbps.max(base) } else { test.kbps };
+        // Usar el tiempo entre atasco y medición. Consultar el plan más
+        // tarde no hace que la misma medición autorice más bitrate.
+        let gap = route.congestion.map(|jam| test.at_ms.saturating_sub(jam.at_ms));
+        let allowance = match gap {
+            Some(ms) if ms < CONGESTION_GUARD_MS => base,
+            Some(ms) if ms < RETEST_AFTER_MS => base.saturating_mul(8) / 5,
+            _ => limit,
+        };
+        Some(trial.max(allowance).min(limit))
     }
 
     pub fn set_budget(&mut self, ids: Vec<u64>, budget: Option<u32>) -> &mut UploadRoute {
@@ -861,6 +870,41 @@ fn a_generic_speed_test_respects_recent_route_limits_and_expires_old_ones() {
     assert_eq!(n.budget(&[1, 2]), Some(35_000));
     let copy: NetworkMemory = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
     assert_eq!(copy, n);
+}
+
+#[test]
+fn a_new_upload_test_can_replace_an_old_limit_but_not_a_newer_jam() {
+    let mut n = NetworkMemory::default();
+    let now = now_ms();
+    let twitch = [1];
+    n.set_budget(twitch.to_vec(), Some(3777)).congestion =
+        Some(UploadObservation { kbps: 2100, at_ms: now - 74 * 60_000 });
+    assert_eq!(n.planned_upload(&twitch, None), Some(3777));
+    assert_eq!(n.planned_upload(&twitch, Some(7868)), Some(7868));
+    n.record_measurement(7868, 64);
+    assert_eq!(n.planned_upload(&twitch, None), Some(7868));
+    assert_eq!(n.budget(&twitch), Some(3777), "la prueba no reescribe el historial de Twitch");
+    n.set_budget(twitch.to_vec(), Some(3200)).observe_congestion(
+        UploadObservation { kbps: 2200, at_ms: now_ms() }, Some(7868),
+    );
+    assert_eq!(n.planned_upload(&twitch, None), Some(3200));
+    assert_eq!(n.planned_upload(&twitch, Some(50_000)), Some(3200));
+    assert_eq!(n.planned_upload(&twitch, Some(2200)), Some(2200));
+    assert_eq!(n.planned_upload(&[2], None), Some(7868));
+}
+
+#[test]
+fn an_upload_test_does_not_gain_weight_just_because_time_passes() {
+    let mut n = NetworkMemory::default();
+    let now = now_ms();
+    let measured = now - 90 * 60_000;
+    n.set_budget(vec![1], Some(4000)).congestion =
+        Some(UploadObservation { kbps: 3000, at_ms: measured - 10 * 60_000 });
+    n.test = Some(UploadObservation { kbps: 32_000, at_ms: measured });
+    assert_eq!(n.planned_upload(&[1], None), Some(6400));
+    assert_eq!(n.planned_upload(&[1], None), Some(6400));
+    n.test = Some(UploadObservation { kbps: 32_000, at_ms: now - DAY_MS });
+    assert_eq!(n.planned_upload(&[1], None), Some(4000));
 }
 
 #[test]

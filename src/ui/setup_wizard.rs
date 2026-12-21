@@ -624,7 +624,7 @@ impl SetupWizard {
                 "Usarás {:.1} de {:.1} Mbps de subida disponibles ({} destino(s), con margen).",
                 "You'll use {:.1} of {:.1} Mbps of available upload ({} destination(s), with headroom).",
                 rec.upload_used_mbps,
-                budget,
+                budget + if self.activities.game { recommend::GAME_UP_MBPS } else { 0.0 },
                 dests.max(1)
             ),
             None => trf!(

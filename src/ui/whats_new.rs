@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.9.2", items: release_0_9_2 },
     Release { version: "0.9.1", items: release_0_9_1 },
     Release { version: "0.9.0", items: release_0_9_0 },
     Release { version: "0.8.9", items: release_0_8_9 },
@@ -69,6 +70,18 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_9_2() -> Vec<Item> {
+    vec![Item {
+        kind: Kind::Improved,
+        icon: || AppIcon::Monitor.icon(),
+        title: ["Prioridad a los 60 fps en juegos", "Prioritizing 60 fps for games"],
+        detail: [
+            "El asistente da más peso a una medición nueva cuando la subida se mantiene estable. Si no alcanza para 720p60, puede elegir 540p60 antes de bajar a 30 fps. Los atascos recientes siguen limitando la calidad inicial.".into(),
+            "The assistant gives a new upload test more weight when the connection holds steady. When 720p60 is out of reach, it can choose 540p60 before dropping to 30 fps. Recent congestion still limits the starting quality.".into(),
+        ],
+    }]
+}
 
 fn release_0_9_1() -> Vec<Item> {
     vec![Item {
@@ -1032,10 +1045,17 @@ mod tests {
 
     #[test]
     fn news_for_0_9_1_explain_bitrate_recovery() {
-        assert_eq!(RELEASES[0].version, "0.9.1");
+        let items = (release("0.9.1").items)();
+        assert!(items.iter().any(|item| item.title[0].contains("bitrate")));
+        assert!(items.iter().all(|item| item.detail.iter().all(|s| !s.is_empty())));
+    }
+
+    #[test]
+    fn news_for_0_9_2_explain_game_quality() {
+        assert_eq!(RELEASES[0].version, "0.9.2");
         assert_eq!(RELEASES[0].version, env!("CARGO_PKG_VERSION"));
         let items = (RELEASES[0].items)();
-        assert!(items.iter().any(|item| item.title[0].contains("bitrate")));
+        assert!(items.iter().any(|item| item.title[0].contains("60 fps")));
         assert!(items.iter().all(|item| item.detail.iter().all(|s| !s.is_empty())));
     }
 
