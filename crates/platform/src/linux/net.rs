@@ -290,7 +290,30 @@ fn tcp_info(sock: &TcpStream) -> Option<windows_sys::Win32::Networking::WinSock:
             None,
         )
     };
-    (result == 0).then_some(info)
+    (result == 0 && returned as usize >= size_of::<TCP_INFO_v1>()).then_some(info)
+}
+
+/// Contadores de la conexión de emisión. No incluyen IP, clave ni URL.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpDelivery {
+    pub rtt_ms: u32,
+    pub min_rtt_ms: u32,
+    pub sent: u64,
+    pub retransmitted: u32,
+    pub in_flight: u32,
+}
+
+#[cfg(windows)]
+pub fn tcp_delivery(sock: &TcpStream) -> Option<TcpDelivery> {
+    let info = tcp_info(sock)?;
+    Some(TcpDelivery {
+        rtt_ms: info.RttUs / 1000,
+        min_rtt_ms: info.MinRttUs / 1000,
+        sent: info.BytesOut,
+        retransmitted: info.BytesRetrans,
+        in_flight: info.BytesInFlight,
+    })
 }
 
 /// Una línea por segundo para diagnosticar (`MIDULIVE_TCP_TRACE=1`). Los

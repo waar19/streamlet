@@ -1413,6 +1413,21 @@ impl SettingsView {
         let network = &m.config.network;
         let route = network.route(&m.config.upload_destinations());
         let mut notes = vec![upload_note(upload)];
+        if out.auto_quality {
+            let plan = m.config.stream_plan();
+            let copies = m.config.upload_destinations().len().max(1);
+            notes.push(trf!(
+                "Próximo inicio · {}p{} a {} kbps de vídeo por destino. {} envío(s), con un margen del {} % para la conexión.",
+                "Next start · {}p{} at {} kbps of video per destination. {} upload(s), with {}% network headroom.",
+                plan.height, plan.fps, plan.video_kbps, copies, 100 - network.share_percent()
+            ));
+            if upload > network.budget(&m.config.upload_destinations()) {
+                notes.push(tr(
+                    "Tras varios minutos estables se probará un poco más de calidad. El margen adicional aún no está comprobado.",
+                    "After several stable minutes a higher quality will be tried. The extra headroom is still unconfirmed.",
+                ).into());
+            }
+        }
         let now = crate::config::now_ms();
         for (name, sample) in [
             (tr("Última prueba de subida", "Last upload test"), network.test),
@@ -1539,8 +1554,8 @@ impl SettingsView {
                 [row(
                     tr("Calidad automática", "Automatic quality"),
                     Some(tr(
-                        "Activada: al arrancar el directo, ajusta resolución, fps y bitrate a la subida conocida y a los destinos activos. Desactivada: parte de los ajustes que elegiste, dentro de los límites de la plataforma.",
-                        "On: when the stream starts, adjusts resolution, frame rate, and bitrate to your known upload speed and active destinations. Off: starts with the settings you chose, within platform limits.",
+                        "Al empezar, elige resolución, fps y bitrate según el contenido, los destinos y la estabilidad de tus últimas emisiones. Si la desactivas, usa tus ajustes dentro de los límites de la plataforma. El bitrate dinámico se controla aparte.",
+                        "At startup, chooses resolution, frame rate and bitrate based on content, destinations and recent stability. Turn it off to use your settings within platform limits. Dynamic bitrate is controlled separately.",
                     )),
                     Switch::new("auto-quality").checked(out.auto_quality).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.output.auto_quality = *on;
@@ -1550,8 +1565,8 @@ impl SettingsView {
                 ), row(
                     tr("Modo", "Mode"),
                     Some(tr(
-                        "Ajusta Streamlet a lo que emites. Juego: si hay que rebajar la calidad se mantienen los 60 fps, y mientras juegas (Streamlet en segundo plano) la vista previa baja a 15 fps para dejar la gráfica al juego. Trabajo y charla: se mantiene la resolución a 30 fps, para que el texto y las caras se vean nítidos.",
-                        "Tunes Streamlet to what you stream. Gaming: if quality has to come down, 60 fps is kept, and while you play (Streamlet in the background) the preview drops to 15 fps to leave the graphics card to the game. Work and talk: resolution is kept at 30 fps, so text and faces stay sharp.",
+                        "Juego prioriza 60 fps y reduce el trabajo de la vista previa en segundo plano. Pantalla y charla priorizan la nitidez del texto y las caras. La conexión y tu equipo determinan el perfil disponible.",
+                        "Gaming prioritizes 60 fps and reduces background preview work. Screen and talk prioritize readable text and faces. Your connection and computer determine the available profile.",
                     )),
                     div().debug_selector(|| "stream-content".into()).child(choice(
                         "stream-content",

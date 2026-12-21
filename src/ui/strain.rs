@@ -121,7 +121,7 @@ mod tests {
             frames_encoded: encoded,
             frames_dropped: dropped,
             frames_lagged: lagged,
-            dests: vec![DestStats { id: 1, state: None, kbps: 0, dropped_frames: net.0, total_frames: net.1 }],
+            dests: vec![DestStats { id: 1, dropped_frames: net.0, total_frames: net.1, ..Default::default() }],
             ..Stats::default()
         }
     }

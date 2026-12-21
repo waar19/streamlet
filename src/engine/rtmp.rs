@@ -409,6 +409,8 @@ impl Outgoing {
 // ---------- Cliente ----------
 
 pub struct RtmpClient {
+    #[cfg(windows)]
+    auto_route: bool,
     io: Transport,
     reader: ChunkReader,
     outgoing: Outgoing,
@@ -418,6 +420,35 @@ pub struct RtmpClient {
     bytes_in: u64,
     bytes_acked: u64,
     pub bytes_sent: u64,
+}
+
+/// Ordena únicamente direcciones devueltas por DNS para el servidor elegido.
+/// No abre conexiones de prueba, cambia la URL ni envía claves a otros hosts.
+/// Las preferencias viven en memoria durante 15 minutos entre reconexiones.
+#[cfg(windows)]
+mod routes {
+    use parking_lot::Mutex;
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    pub(super) struct History(Vec<(SocketAddr, Instant, bool)>);
+    pub(super) static HISTORY: Mutex<History> = Mutex::new(History(Vec::new()));
+
+    impl History {
+        pub(super) fn remember(&mut self, addr: SocketAddr, poor: bool, now: Instant) {
+            self.0.retain(|(old, _, _)| *old != addr);
+            if self.0.len() == 32 { self.0.remove(0); }
+            self.0.push((addr, now, poor));
+        }
+
+        pub(super) fn order(&mut self, addrs: &mut [SocketAddr], now: Instant) {
+            self.0.retain(|(_, at, _)| now.saturating_duration_since(*at) < Duration::from_secs(900));
+            // Orden estable para candidatos desconocidos o equivalentes.
+            addrs.sort_by_key(|addr| self.0.iter().find(|(a, _, _)| a == addr)
+                .map_or(1, |(_, _, poor)| if *poor { 2 } else { 0 }));
+        }
+    }
 }
 
 /// Con `MIDULIVE_TCP_TRACE` se anota la red cada segundo y la cola de envío en
@@ -432,6 +463,15 @@ pub(super) fn tracing() -> bool {
 #[cfg(not(target_os = "macos"))]
 impl Drop for RtmpClient {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.auto_route && let Ok(addr) = self.io.socket().peer_addr()
+            && let Some(tcp) = self.tcp_delivery().filter(|s| s.sent >= 2 * 1024 * 1024)
+        {
+            // No premiar una conexión por un saludo rápido. Sólo se compara
+            // después de haber transportado suficiente contenido del directo.
+            let poor = u64::from(tcp.retransmitted) * 100 >= tcp.sent;
+            routes::HISTORY.lock().remember(addr, poor, std::time::Instant::now());
+        }
         if let Some(health) = platform::net::stream_health(self.io.socket()) {
             log::info!("Red de la emisión: {health}");
         }
@@ -439,8 +479,19 @@ impl Drop for RtmpClient {
 }
 
 impl RtmpClient {
+    #[cfg(windows)]
+    pub(super) fn tcp_delivery(&self) -> Option<platform::net::TcpDelivery> {
+        platform::net::tcp_delivery(self.io.socket())
+    }
+
     /// Conecta, hace el handshake y deja el stream en estado "publicando".
     pub fn connect(server: &str, key: &str, hevc: bool) -> Result<Self> {
+        Self::connect_with_route(server, key, hevc, false)
+    }
+
+    pub(super) fn connect_with_route(server: &str, key: &str, hevc: bool, auto_route: bool) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = auto_route;
         let url = parse_url(server)?;
         let key = key.trim();
         if key.is_empty() {
@@ -457,6 +508,14 @@ impl RtmpClient {
             Ok("6") => addrs.into_iter().filter(std::net::SocketAddr::is_ipv6).collect(),
             _ => addrs,
         };
+        #[cfg(windows)]
+        let addrs = {
+            let mut candidates = addrs;
+            if auto_route && candidates.len() > 1 {
+                routes::HISTORY.lock().order(&mut candidates, std::time::Instant::now());
+            }
+            candidates
+        };
         let mut sock = None;
         let mut last_err = None;
         let per_addr = if addrs.len() > 1 { Duration::from_secs(4) } else { IO_TIMEOUT };
@@ -471,7 +530,13 @@ impl RtmpClient {
                     sock = Some(s);
                     break;
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    #[cfg(windows)]
+                    if auto_route {
+                        routes::HISTORY.lock().remember(addr, true, std::time::Instant::now());
+                    }
+                    last_err = Some(e);
+                }
             }
         }
         let sock = sock.ok_or_else(|| {
@@ -511,6 +576,8 @@ impl RtmpClient {
         };
 
         let mut client = RtmpClient {
+            #[cfg(windows)]
+            auto_route,
             io,
             reader: ChunkReader::default(),
             outgoing: Outgoing::default(),
@@ -875,6 +942,28 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn automatic_route_preserves_dns_candidates_and_forgets_old_failures() {
+        use std::net::SocketAddr;
+        let start = std::time::Instant::now();
+        let mut history = routes::History::default();
+        let a: SocketAddr = "[::1]:1234".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let c: SocketAddr = "127.0.0.2:1234".parse().unwrap();
+        history.remember(a, true, start);
+        history.remember(c, false, start);
+        let mut candidates = [a, b];
+        history.order(&mut candidates, start);
+        assert_eq!(candidates, [b, a], "no se añade la dirección que ya no está en DNS");
+        let mut candidates = [a, b, c];
+        history.order(&mut candidates, start);
+        assert_eq!(candidates, [c, b, a]);
+        let mut candidates = [a, b, c];
+        history.order(&mut candidates, start + Duration::from_secs(900));
+        assert_eq!(candidates, [a, b, c]);
+    }
+
     #[test]
     fn a_refusal_is_recognised_but_a_timeout_is_not() {
         let no = refused(anyhow!("NetStream.Publish.BadName"), "rechazo");
@@ -894,6 +983,8 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let client = RtmpClient {
+            #[cfg(windows)]
+            auto_route: false,
             io: Transport::Plain(socket), reader: ChunkReader::default(), outgoing: Outgoing::default(),
             stream_id: 1, key: String::new(), window: u32::MAX, bytes_in: 0, bytes_acked: 0, bytes_sent: 0,
         };

@@ -115,7 +115,7 @@ impl LinkMeter {
                 log::warn!("Cola sostenida del destino id={} durante {SATURATED_SAMPLES} muestras", s.id);
             }
             all_full &= full;
-            all_calm &= s.fill <= 0.05 && s.overflows == p.overflows;
+            all_calm &= s.calm() && s.overflows == p.overflows;
         }
         let total = ((video + (audio_kbps as usize * samples.len()) as f64) * OVERHEAD) as u32;
         self.calm_run = if all_calm { self.calm_run + 1 } else { 0 };
@@ -172,7 +172,7 @@ mod tests {
     const TICK: Duration = Duration::from_millis(250);
 
     fn q(id: u64, fill: f32, video_bytes: u64) -> QueueSample {
-        QueueSample { id, fill, overflows: 0, video_bytes }
+        QueueSample { id, fill, overflows: 0, video_bytes, ..Default::default() }
     }
 
     #[test]

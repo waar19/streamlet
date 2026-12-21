@@ -689,6 +689,8 @@ pub struct NetworkMemory {
     /// Presupuesto más reciente, compatible con versiones anteriores.
     pub upload_kbps: Option<u32>,
     pub test: Option<UploadObservation>,
+    /// Margen observado por el asistente. Las configuraciones antiguas usan 75 %.
+    test_share: Option<u8>,
     routes: Vec<UploadRoute>,
 }
 
@@ -706,16 +708,81 @@ pub struct UploadRoute {
     pub budget: Option<u32>,
     pub congestion: Option<UploadObservation>,
     pub carried: Option<UploadObservation>,
+    /// Punto de partida del episodio, incluso si se reconecta varias veces.
+    pub incident: Option<UploadObservation>,
+    pub calm_since_ms: Option<u64>,
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+impl UploadRoute {
+    /// La protección de media subida no se vuelve a dividir al reconectar
+    /// enseguida. Tampoco se prolonga la ventana con cada nueva muestra.
+    pub fn incident_start(&self, now: u64) -> Option<u32> {
+        self.incident.filter(|p| now.checked_sub(p.at_ms).is_some_and(|dt| dt < 120_000)).map(|p| p.kbps)
+    }
+
+    pub fn observe_congestion(&mut self, sample: UploadObservation, start: Option<u32>) {
+        if self.incident_start(sample.at_ms).is_none() {
+            self.incident = start.map(|kbps| UploadObservation { kbps, at_ms: sample.at_ms });
+        }
+        self.congestion = Some(sample);
+        self.calm_since_ms = None;
+    }
+
+    pub fn observe_calm(&mut self, sample: UploadObservation) {
+        // El medidor sólo emite AtLeast tras un minuto sin congestión.
+        if self.carried.is_none_or(|p| sample.at_ms.checked_sub(p.at_ms).is_none_or(|dt| dt > 75_000)) {
+            self.calm_since_ms = None;
+        }
+        self.calm_since_ms.get_or_insert(sample.at_ms);
+        self.carried = Some(sample);
+    }
+
+    fn recent(&self, now: u64) -> bool {
+        [self.congestion, self.carried].into_iter().flatten()
+            .any(|p| now.checked_sub(p.at_ms).is_some_and(|dt| dt < DAY_MS))
+    }
+
+    /// El vídeo limitado por la fuente no satura el enlace. Tras cinco minutos
+    /// tranquilos, permitir un sondeo acotado en el PRÓXIMO inicio. Nunca se
+    /// guarda como capacidad medida ni se multiplica al consultar el plan.
+    fn trial(&self, base: u32, now: u64) -> u32 {
+        let (Some(since), Some(sent), Some(jam)) = (self.calm_since_ms, self.carried, self.congestion) else { return base };
+        if since <= jam.at_ms || sent.at_ms.saturating_sub(since) < 4 * 60_000
+            || now.checked_sub(sent.at_ms).is_none_or(|dt| dt > DAY_MS)
+        {
+            return base;
+        }
+        // Como máximo un 60 % sobre el presupuesto y 2,4 veces lo que pasó
+        // realmente. Una pantalla quieta no demuestra que quepa otro perfil.
+        base.max((base.saturating_mul(8) / 5).min(sent.kbps.saturating_mul(12) / 5))
+    }
 }
 
 impl NetworkMemory {
+    #[cfg(test)]
     pub fn record_test(&mut self, kbps: u32) {
+        self.record_measurement(kbps, 75);
+    }
+
+    pub fn record_measurement(&mut self, kbps: u32, share: u8) {
         if kbps == 0 { return; }
-        self.test = Some(UploadObservation { kbps, at_ms: now_ms() });
-        self.upload_kbps = Some(kbps);
+        let at_ms = now_ms();
+        self.test = Some(UploadObservation { kbps, at_ms });
+        self.test_share = Some(share.clamp(50, 75));
         for route in &mut self.routes {
-            route.budget = Some(kbps);
+            if !route.recent(at_ms) || route.budget.is_none() {
+                route.budget = Some(kbps);
+            }
         }
+        // El campo histórico sigue siendo el presupuesto de la última ruta
+        // seleccionada. Una prueba general tiene su propio campo (`test`).
+        self.upload_kbps = self.routes.last().and_then(|r| r.budget).or(Some(kbps));
+    }
+
+    pub fn share_percent(&self) -> u8 {
+        self.test_share.unwrap_or(75).clamp(50, 75)
     }
 
     pub fn route(&self, ids: &[u64]) -> Option<&UploadRoute> {
@@ -727,6 +794,25 @@ impl NetworkMemory {
             return self.upload_kbps;
         }
         self.route(ids).map_or_else(|| self.test.map(|t| t.kbps), |r| r.budget)
+    }
+
+    /// Mantiene aparte la evidencia de cada ruta y el test genérico. Una
+    /// medición nueva más lenta sí limita el plan antes de pulsar Aplicar.
+    pub fn planned_upload(&self, ids: &[u64], fresh: Option<u32>) -> Option<u32> {
+        let now = now_ms();
+        let recent = self.route(ids).filter(|r| r.recent(now));
+        let saved = self.budget(ids);
+        let Some(route) = recent else { return fresh.or(saved) };
+        let Some(base) = saved else { return fresh };
+        let trial = route.trial(base, now);
+        let limit = fresh.or_else(|| self.test.filter(|t| now.saturating_sub(t.at_ms) < DAY_MS).map(|t| {
+            // Una prueba general más lenta limita el siguiente arranque sin
+            // borrar lo aprendido. Las mediciones posteriores en la ruta
+            // sí pueden demostrar que se sostiene más.
+            let newer = [route.congestion, route.carried].into_iter().flatten().any(|p| p.at_ms > t.at_ms);
+            if newer { t.kbps.max(base) } else { t.kbps }
+        }));
+        Some(limit.map_or(trial, |kbps| trial.min(kbps)))
     }
 
     pub fn set_budget(&mut self, ids: Vec<u64>, budget: Option<u32>) -> &mut UploadRoute {
@@ -755,6 +841,55 @@ fn upload_evidence_is_scoped_and_compatible() {
     assert_eq!(n.budget(&[1]), Some(11000));
     assert_eq!(n.route(&[1]).unwrap().congestion.unwrap().kbps, 2000);
     assert_eq!(serde_json::from_str::<NetworkMemory>(&serde_json::to_string(&n).unwrap()).unwrap(), n);
+}
+
+#[test]
+fn a_generic_speed_test_respects_recent_route_limits_and_expires_old_ones() {
+    let mut n = NetworkMemory::default();
+    let now = now_ms();
+    n.set_budget(vec![1], Some(7555)).congestion = Some(UploadObservation { kbps: 3995, at_ms: now });
+    n.set_budget(vec![2], Some(3300)).congestion = Some(UploadObservation { kbps: 2000, at_ms: now - DAY_MS });
+    assert_eq!(n.planned_upload(&[1], Some(35_000)), Some(7555));
+    assert_eq!(n.planned_upload(&[1], Some(3100)), Some(3100));
+    n.record_measurement(3100, 65);
+    assert_eq!(n.planned_upload(&[1], None), Some(3100));
+    assert_eq!(n.budget(&[1]), Some(7555), "la medición temporal no borra la ruta");
+    n.record_measurement(35_000, 60);
+    assert_eq!(n.share_percent(), 60);
+    assert_eq!(n.budget(&[1]), Some(7555));
+    assert_eq!(n.budget(&[2]), Some(35_000));
+    assert_eq!(n.budget(&[1, 2]), Some(35_000));
+    let copy: NetworkMemory = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+    assert_eq!(copy, n);
+}
+
+#[test]
+fn quick_restarts_share_a_floor_and_a_stable_session_can_probe_once() {
+    let mut n = NetworkMemory::default();
+    let now = now_ms();
+    let jam = now - 600_000;
+    n.record_test(15_110);
+    let ids = vec![1, 2];
+    let route = n.set_budget(ids.clone(), Some(7555));
+    let observation = |kbps, at_ms| UploadObservation { kbps, at_ms };
+    route.observe_congestion(observation(3995, jam), Some(15_110));
+    route.observe_congestion(observation(1944, jam + 66_000), Some(7555));
+    assert_eq!(route.incident_start(jam + 67_000), Some(15_110));
+    assert_eq!(route.incident_start(jam + 120_000), None);
+    for minute in 0..4 {
+        route.observe_calm(observation(2731, now - 240_000 + minute * 60_000));
+    }
+    assert_eq!(route.trial(4096, now), 4096, "aún no hay cinco minutos de evidencia");
+    route.observe_calm(observation(2731, now));
+    assert_eq!(route.trial(4096, now + DAY_MS + 1), 4096);
+    n.set_budget(ids.clone(), Some(4096));
+    assert_eq!(n.planned_upload(&ids, None), Some(6553));
+    assert_eq!(n.planned_upload(&ids, None), Some(6553), "consultar el plan no sube el presupuesto");
+    assert_eq!(n.budget(&ids), Some(4096));
+    assert_eq!(n.planned_upload(&ids, Some(4200)), Some(4200));
+    let route = n.set_budget(ids, Some(4096));
+    route.observe_congestion(observation(2100, now), Some(6553));
+    assert_eq!(route.trial(4096, now), 4096);
 }
 
 pub const AUDIO_BITRATES: [u32; 5] = [96, 128, 160, 192, 256];
@@ -2671,11 +2806,18 @@ impl Config {
     /// ninguno de sus destinos activos (todos reciben el mismo vídeo y Kick, por
     /// ejemplo, puede cortar la emisión si lo supera).
     pub fn stream_bitrate(&self, canvas: Canvas) -> u32 {
-        self.destinations
+        let cap = self.destinations
             .iter()
             .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
             .map(|d| d.platform.max_bitrate_kbps())
-            .fold(self.canvas_bitrate(canvas), u32::min)
+            .fold(self.canvas_bitrate(canvas), u32::min);
+        if canvas == Canvas::Vertical && self.output.auto_quality && self.vertical.enabled {
+            // El vertical es otra copia del presupuesto compartido. Su límite
+            // temporal tampoco debe quedar escrito en la configuración.
+            cap.min(self.stream_plan().video_kbps)
+        } else {
+            cap
+        }
     }
 
     pub fn upload_destinations(&self) -> Vec<u64> {
@@ -2685,7 +2827,7 @@ impl Config {
     }
 
     pub fn saved_upload(&self) -> Option<u32> {
-        self.network.budget(&self.upload_destinations())
+        self.network.planned_upload(&self.upload_destinations(), None)
     }
 
     /// Con qué calidad sale el lienzo principal: la elegida con el tope de sus
@@ -2708,14 +2850,16 @@ impl Config {
             .map(|d| d.platform)
             .collect();
         let copies = self.destinations.iter().filter(active).count();
-        crate::setup::recommend::auto_plan_for(
+        let content = self.output.content;
+        crate::setup::recommend::plan_for(
             (self.video.width, self.video.height, self.video.fps),
             self.canvas_bitrate(Canvas::Main),
-            upload,
+            upload.map(|kbps| crate::setup::recommend::UploadBudget { kbps, share_percent: self.network.share_percent() }),
             &main,
             copies,
             self.output.audio_bitrate_kbps,
-            self.output.content,
+            content,
+            content == Content::Game,
         )
     }
 
@@ -3593,6 +3737,9 @@ mod light_mode_tests {
         config.destinations.iter_mut().filter(|d| d.platform == TikTok).for_each(|d| d.enabled = true);
         let shared = config.stream_plan();
         assert!(shared.video_kbps < alone.video_kbps || shared.height < alone.height, "{alone:?} {shared:?}");
+        let vertical = config.vertical.bitrate_kbps;
+        assert!(config.stream_bitrate(super::Canvas::Vertical) <= shared.video_kbps);
+        assert_eq!(config.vertical.bitrate_kbps, vertical);
     }
 }
 

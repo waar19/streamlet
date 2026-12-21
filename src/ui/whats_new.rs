@@ -52,6 +52,7 @@ struct Release {
 
 /// Las versiones con novedades, de la más nueva a la más antigua.
 const RELEASES: &[Release] = &[
+    Release { version: "0.9.0", items: release_0_9_0 },
     Release { version: "0.8.9", items: release_0_8_9 },
     Release { version: "0.8.8", items: release_0_8_8 },
     Release { version: "0.8.7", items: release_0_8_7 },
@@ -67,6 +68,41 @@ const RELEASES: &[Release] = &[
     Release { version: "0.5.0", items: release_0_5_0 },
     Release { version: "0.4.0", items: release_0_4_0 },
 ];
+
+fn release_0_9_0() -> Vec<Item> {
+    let mut items = vec![
+        Item {
+            kind: Kind::Improved,
+            icon: || AppIcon::Monitor.icon(),
+            title: ["Asistente de calidad automática", "Automatic quality assistant"],
+            detail: [
+                "Elige juego, pantalla o charla y los destinos. Verás la calidad de inicio y el bitrate durante el directo. Una conexión lenta ya no reduce permanentemente el lienzo al aplicar el asistente en modo automático.".into(),
+                "Choose gaming, screen or talk and your destinations. See the starting quality and live bitrate. A slow connection no longer permanently shrinks your canvas when applying automatic settings.".into(),
+            ],
+        },
+        Item {
+            kind: Kind::Fixed,
+            icon: || AppIcon::Radio.icon(),
+            title: ["Recuperación entre directos", "Recovery between streams"],
+            detail: [
+                "Los reinicios seguidos comparten la misma protección ante una caída de subida. Tras varios minutos estables, Streamlet puede probar más calidad en el siguiente directo. El bitrate dinámico espera a que se despejen todas las salidas antes de subir.".into(),
+                "Quick restarts share the same protection against upload drops. After several stable minutes, Streamlet can try higher quality next time. Dynamic bitrate waits for all outputs to clear before increasing.".into(),
+            ],
+        },
+    ];
+    if cfg!(windows) {
+        items.push(Item {
+            kind: Kind::Improved,
+            icon: || AppIcon::Radio.icon(),
+            title: ["Envío en Windows", "Streaming on Windows"],
+            detail: [
+                "Streamlet usa la demora del envío y las señales de red de Windows para detectar congestión. Al volver a conectar en modo automático, prioriza las direcciones recientes más fiables del mismo servidor.".into(),
+                "Streamlet uses send delay and Windows network signals to detect congestion. When reconnecting automatically, it favors recently reliable addresses for the same server.".into(),
+            ],
+        });
+    }
+    items
+}
 
 fn release_0_8_9() -> Vec<Item> {
     let mut items = vec![Item {
@@ -975,10 +1011,17 @@ mod tests {
     }
 
     #[test]
-    fn news_for_0_8_9_tell_about_recovery() {
-        assert_eq!(RELEASES[0].version, "0.8.9");
+    fn news_for_0_9_0_explain_automatic_quality() {
+        assert_eq!(RELEASES[0].version, "0.9.0");
         assert_eq!(RELEASES[0].version, env!("CARGO_PKG_VERSION"));
         let items = (RELEASES[0].items)();
+        assert!(items.iter().any(|item| item.title[0].contains("calidad automática")));
+        assert!(items.iter().all(|item| item.detail.iter().all(|s| !s.is_empty())));
+    }
+
+    #[test]
+    fn news_for_0_8_9_tell_about_recovery() {
+        let items = (release("0.8.9").items)();
         assert!(items.iter().any(|item| item.title[0] == "Recuperación del bitrate"));
         if cfg!(windows) {
             assert!(items.iter().any(|item| item.title[0] == "Recuperación de la captura de ventanas"));

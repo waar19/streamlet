@@ -12,6 +12,8 @@
 # Necesita el runtime y el devel de GStreamer (MSVC, x86_64) y su ruta en
 # GST_ROOT (la carpeta con bin\, lib\ y libexec\). Uso:
 #   $env:GST_ROOT = "C:\gstreamer\1.0\msvc_x86_64"; .\scripts\package-windows.ps1
+# -LocalTrial conserva la instalación estable y actualiza sólo Streamlet Prueba.
+param([switch]$LocalTrial)
 $ErrorActionPreference = "Stop"
 
 function Brand($key, $default) {
@@ -28,6 +30,14 @@ $appName = Brand "MIDULIVE_APP_NAME" "Midulive"
 $appId = Brand "MIDULIVE_APP_ID" "dev.midu.midulive"
 $appRepo = Brand "MIDULIVE_APP_REPO" "https://github.com/midudev/midulive"
 $exeName = $appName.ToLower()
+$icon = "packaging\windows\$appId.ico"
+if ($LocalTrial) {
+    if ($appName -ne 'Streamlet') { throw 'La instalación de prueba requiere la marca Streamlet' }
+    # La carpeta y el desinstalador van separados. El binario conserva el
+    # nombre y las escenas de Streamlet, como en las pruebas de la 0.8.8.
+    $appName = 'Streamlet Prueba'
+    $appId = 'io.github.waar19.streamlet.bitrate-test'
+}
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $env:GST_ROOT -or -not (Test-Path "$env:GST_ROOT\bin")) { throw "Falta GST_ROOT con el runtime de GStreamer" }
 
@@ -35,7 +45,17 @@ cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build falló" }
 
 $out = "dist\$appName"
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+if ([IO.Path]::GetFileName($appName) -ne $appName -or $appName -in '.', '..' -or !$appName.Trim()) {
+    throw 'Nombre de carpeta de distribución no válido'
+}
+if (Test-Path -LiteralPath $out) {
+    $existing = Get-Item -LiteralPath $out -Force
+    if (!$existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $existing.Parent.FullName -ne (Resolve-Path -LiteralPath 'dist').Path) {
+        throw 'La carpeta de distribución no es un directorio local de dist'
+    }
+    Remove-Item -LiteralPath $existing.FullName -Recurse -Force
+}
 New-Item -ItemType Directory -Force "$out\bin", "$out\lib" | Out-Null
 
 Copy-Item "target\release\midulive.exe" "$out\bin\$exeName.exe"
@@ -80,7 +100,6 @@ if (-not $iscc) {
     $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-$icon = "packaging\windows\$appId.ico"
 if (-not $iscc -or -not (Test-Path $icon)) {
     $why = if (-not $iscc) { "no está Inno Setup 6 (ISCC)" } else { "falta $icon" }
     if ($env:REQUIRE_INSTALLER) { throw "Sin instalador: $why" }

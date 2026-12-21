@@ -6,9 +6,9 @@
 use super::main_view::MainView;
 use super::twitch::status_box;
 use super::{AppIcon, palette};
-use crate::config::{Config, Platform, RecordQuality};
+use crate::config::{Config, Content, Platform, RecordQuality};
 use crate::i18n::tr;
-use crate::setup::recommend::{Activities, Hardware, Recommendation, Speed, recommend_with_saved_upload};
+use crate::setup::recommend::{self, Activities, Hardware, Recommendation, Speed, UploadBudget};
 use crate::setup::speed::Progress;
 use crate::setup::system::SystemInfo;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -38,6 +38,7 @@ pub struct SetupWizard {
     test: TestState,
     stop: Option<Arc<AtomicBool>>,
     activities: Activities,
+    content: Content,
     record_only: bool,
     selected_destinations: HashSet<u64>,
     /// Resultado de «Aplicar».
@@ -67,15 +68,24 @@ pub fn apply_recommendation(config: &mut Config, rec: &Recommendation, live: boo
         )
         .into());
     }
-    config.resize_main_canvas(rec.width, rec.height);
-    config.video.fps = rec.fps;
-    config.output.video_bitrate_kbps = rec.video_kbps;
+    // El plan de salida se vuelve a evaluar en cada arranque. Con el modo
+    // manual se aplica literalmente el perfil que el usuario acaba de aceptar.
+    let (width, height, fps, kbps) = if config.output.auto_quality {
+        let max = rec.ceiling;
+        (max.width, max.height, max.fps, max.video_kbps)
+    } else {
+        (rec.width, rec.height, rec.fps, rec.video_kbps)
+    };
+    config.resize_main_canvas(width, height);
+    config.video.fps = fps;
+    config.output.video_bitrate_kbps = kbps;
+    config.output.content = rec.content;
     // La recomendación cuenta cada destino como una copia del principal: el
     // vertical no puede pasar de ese bitrate sin salirse de la subida medida.
-    config.vertical.bitrate_kbps = config.vertical.bitrate_kbps.min(rec.video_kbps);
+    config.vertical.bitrate_kbps = config.vertical.bitrate_kbps.min(kbps);
     config.output.encoder = rec.encoder;
     if let Some(kbps) = rec.measured_upload_kbps {
-        config.network.record_test(kbps);
+        config.network.record_measurement(kbps, rec.share_percent);
     }
     // Se recomienda activarlo con poco margen, pero nunca se apaga: es la red
     // de seguridad si la conexión empeora.
@@ -87,6 +97,7 @@ pub fn apply_recommendation(config: &mut Config, rec: &Recommendation, live: boo
 
 impl SetupWizard {
     fn new(main: WeakEntity<MainView>, cx: &mut Context<Self>) -> Self {
+        let content = main.upgrade().map_or(Content::Game, |m| m.read(cx).config.output.content);
         let selected_destinations: HashSet<u64> = main.upgrade().map(|m| {
             m.read(cx).config.destinations.iter()
                 .filter(|d| d.enabled && d.is_configured())
@@ -107,7 +118,8 @@ impl SetupWizard {
             system: None,
             test: TestState::Idle,
             stop: None,
-            activities: Activities { game: true, music: true },
+            content,
+            activities: Activities { game: content == Content::Game, music: true },
             record_only: false,
             selected_destinations,
             applied: None,
@@ -223,8 +235,17 @@ impl SetupWizard {
         let audio = self.main.upgrade().map_or(160, |m| m.read(cx).config.output.audio_bitrate_kbps);
         let mut ids: Vec<_> = self.selected_destinations.iter().copied().collect();
         ids.sort_unstable();
-        let saved = self.main.upgrade().and_then(|m| m.read(cx).config.network.budget(&ids));
-        recommend_with_saved_upload(&self.hardware(), if self.record_only { None } else { self.speed() }, if self.record_only { None } else { saved }, &self.destinations(cx), audio, self.activities)
+        let speed = if self.record_only { None } else { self.speed() };
+        let budget = self.main.upgrade().and_then(|m| {
+            let network = &m.read(cx).config.network;
+            let kbps = network.planned_upload(&ids, speed.map(recommend::sustained_upload_kbps))?;
+            let share_percent = speed.map_or_else(|| network.share_percent(), recommend::share_percent);
+            Some(UploadBudget { kbps, share_percent })
+        });
+        if self.record_only {
+            return recommend::recommend(&self.hardware(), None, &[], audio, self.activities);
+        }
+        recommend::recommend_for(&self.hardware(), speed, budget, &self.destinations(cx), audio, self.activities, self.content)
     }
 
     pub fn start_test(&mut self, cx: &mut Context<Self>) {
@@ -506,8 +527,26 @@ impl SetupWizard {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(div().text_sm().font_medium().child(tr("Mientras emites, también…", "While streaming, you also…")))
-                    .child(activity("setup-game", tr("Juego en línea (Fortnite, Valorant…)", "Play online (Fortnite, Valorant…)"), self.activities.game, |a, on| a.game = on, cx))
+                    .child(div().text_sm().font_medium().child(tr("¿Qué vas a emitir?", "What will you stream?")))
+                    .child(h_flex().flex_wrap().gap_2().children([
+                        ("setup-game", Content::Game, tr("Juego", "Gaming")),
+                        ("setup-screen", Content::Screen, tr("Pantalla", "Screen")),
+                        ("setup-talk", Content::Talk, tr("Charla", "Talk")),
+                    ].into_iter().map(|(id, content, label)| {
+                        let button = Button::new(id).small().label(label);
+                        let button = if self.content == content { button.primary() } else { button.outline() };
+                        div().debug_selector(move || id.into()).child(button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.content = content;
+                            this.activities.game = content == Content::Game;
+                            this.applied = None;
+                            cx.notify();
+                        })))
+                    })))
+                    .child(div().text_xs().text_color(muted).child(match self.content {
+                        Content::Game => tr("Priorizamos la fluidez del movimiento y reservamos subida para el juego.", "We favor smooth motion and leave upload capacity for the game."),
+                        Content::Screen => tr("Priorizamos que el texto se lea bien, incluso con menos imágenes por segundo.", "We prioritize readable text, even at lower frame rates."),
+                        Content::Talk => tr("Priorizamos el detalle de los rostros a 30 fps.", "We prioritize facial detail at 30 fps."),
+                    }))
                     .child(activity("setup-music", tr("Escucho música (Spotify…)", "Listen to music (Spotify…)"), self.activities.music, |a, on| a.music = on, cx)),
             )
             .child(
@@ -557,6 +596,7 @@ impl SetupWizard {
             );
         }
         let rec = self.recommendation(cx);
+        let automatic = !self.record_only && self.main.upgrade().is_some_and(|m| m.read(cx).config.output.auto_quality);
         let (current, current_kbps, current_encoder, dynamic_bitrate, light_mode) = self.main.upgrade().map_or_else(Default::default, |m| {
             let c = &m.read(cx).config;
             (
@@ -607,6 +647,11 @@ impl SetupWizard {
             .when(pending.is_some(), |el| el.child(div().text_xs().text_color(muted).child(tr(
                 "Completa la conexión o añade la clave en Ajustes → Emisión antes de salir en directo.",
                 "Connect your account or add the stream key in Settings → Stream before going live.",
+            ))))
+            .when(automatic, |el| el.child(div().text_xs().text_color(muted).child(trf!(
+                "Inicio estimado para {}. Streamlet conserva un lienzo de {}p{} y un límite de {} kbps para recuperar calidad cuando mejore la conexión.",
+                "Estimated start for {}. A {}p{} canvas and a {} kbps limit leave room for recovery when the connection improves.",
+                rec.content.label(), rec.ceiling.height, rec.ceiling.fps, rec.ceiling.video_kbps
             ))))
             .child(explained_row(
                 tr("Resolución y fluidez", "Resolution and frame rate"),

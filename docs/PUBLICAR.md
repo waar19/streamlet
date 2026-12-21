@@ -141,6 +141,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 - `REQUIRE_INSTALLER=1` convierte en error que falte Inno Setup. Sin él, el script sólo avisa y no crea el instalador.
 - Las mismas variables sirven para `cargo test`. Sin `runtime\bin` en el `PATH`, las pruebas no encuentran las DLL.
 
+Para una prueba local de Windows, añade `-LocalTrial` al final de la orden de empaquetado. El instalador y el ZIP se llaman `Streamlet Prueba-X.Y.Z-windows-x86_64-setup.exe` y `Streamlet Prueba-X.Y.Z-windows-x86_64.zip`. El instalador actualiza la copia de prueba de la 0.8.8 si existe. La versión estable conserva su carpeta y su desinstalador. Ambas leen y guardan las mismas escenas y cuentas, así que hay que cerrar una antes de abrir la otra. Estos archivos son sólo para pruebas locales. Para publicar, empaqueta de nuevo sin el indicador.
+
 ### Comprobar
 
 Los `.sha256` tienen que dar `True`:

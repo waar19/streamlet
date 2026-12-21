@@ -206,6 +206,7 @@ pub struct MainView {
     /// Subida guardada al empezar el directo: lo aprendido en él la baja
     /// como mucho a la mitad de esta (ver `upload_to_save`).
     upload_at_start: Option<u32>,
+    upload_route_at_start: Vec<u64>,
     /// «Medir subida» en Ajustes → Salida → Red.
     upload_test: UploadTest,
     /// Para la medición en curso (al empezar a emitir o al pedir otra).
@@ -386,6 +387,7 @@ impl MainView {
             live_plan: None,
             link_hint: false,
             upload_at_start: None,
+            upload_route_at_start: Vec::new(),
             quality_offer: None,
             updater: super::updates::Updater::start(),
             upload_test: UploadTest::Idle,
@@ -2202,6 +2204,7 @@ impl MainView {
     /// Recuerda con qué calidad salió el directo y, si la calidad automática
     /// la bajó, lo dice en el chat.
     fn started_with_plan(&mut self, cx: &mut Context<Self>) {
+        self.upload_route_at_start = self.config.upload_destinations();
         self.upload_at_start = self.config.saved_upload();
         let plan = self.config.stream_plan();
         self.live_plan = Some(plan);
@@ -2323,7 +2326,9 @@ impl MainView {
         self.learn_link(cx);
         if let QualityChange::Up { upload, .. } = change {
             let ids = self.config.upload_destinations();
-            self.config.network.set_budget(ids, upload);
+            let route = self.config.network.set_budget(ids, upload);
+            route.calm_since_ms = None;
+            route.incident = None;
             self.dirty = true;
         }
         log::info!("Cambio de calidad en directo: {change:?}");
@@ -2405,7 +2410,7 @@ impl MainView {
             Progress::Done(speed) => {
                 let kbps = crate::setup::recommend::sustained_upload_kbps(&speed);
                 log::info!("Subida medida en Ajustes: {kbps} kbps");
-                self.config.network.record_test(kbps);
+                self.config.network.record_measurement(kbps, crate::setup::recommend::share_percent(&speed));
                 self.dirty = true;
                 self.upload_stop = None;
                 UploadTest::Done(kbps)
@@ -2436,21 +2441,29 @@ impl MainView {
         let ids = self.config.upload_destinations();
         let Some(estimate) = self.engine.link_for(&ids) else { return };
         let saved = self.config.network.budget(&ids);
-        let update = upload_to_save(estimate, self.upload_at_start, saved);
+        if self.upload_route_at_start != ids {
+            // Agregar o quitar destinos en directo cambia la ruta de subida.
+            self.upload_at_start = saved;
+            self.upload_route_at_start = ids.clone();
+            self.link_hint = false;
+        }
         let route = self.config.network.route(&ids);
+        let at_ms = crate::config::now_ms();
+        let start = route.and_then(|r| r.incident_start(at_ms)).or(self.upload_at_start);
+        let update = upload_to_save(estimate, start, saved);
         let (observed, previous) = match estimate {
             LinkEstimate::Measured(k) => (k, route.and_then(|r| r.congestion)),
             LinkEstimate::AtLeast(k) => (k, route.and_then(|r| r.carried)),
         };
-        let at_ms = crate::config::now_ms();
-        if observed < 300 || (update.is_none() && previous.is_some_and(|p| at_ms.saturating_sub(p.at_ms) < 60_000)) {
+        let interrupted = matches!(estimate, LinkEstimate::Measured(_)) && route.is_some_and(|r| r.calm_since_ms.is_some());
+        if observed < 300 || (!interrupted && update.is_none() && previous.is_some_and(|p| at_ms.saturating_sub(p.at_ms) < 60_000)) {
             return;
         }
         let route = self.config.network.set_budget(ids, update.or(saved));
-        let observation = Some(crate::config::UploadObservation { kbps: observed, at_ms });
+        let observation = crate::config::UploadObservation { kbps: observed, at_ms };
         match estimate {
-            LinkEstimate::Measured(_) => route.congestion = observation,
-            LinkEstimate::AtLeast(_) => route.carried = observation,
+            LinkEstimate::Measured(_) => route.observe_congestion(observation, self.upload_at_start),
+            LinkEstimate::AtLeast(_) => route.observe_calm(observation),
         }
         self.dirty = true;
         let Some(kbps) = update else { return };
@@ -5558,6 +5571,14 @@ impl Dock {
                             "Enhanced Broadcasting unavailable ({reason}). Twitch gets the regular stream."
                         )),
                     ),
+                    _ if s.delivery_age_ms >= 350 => (
+                        format!("{live} · {} ms", s.delivery_age_ms),
+                        palette::warn(),
+                        Some(tr(
+                            "El envío a este destino lleva retraso. Es el tiempo desde que el primer mensaje de este lote entró en la cola de Streamlet.",
+                            "Delivery to this destination is delayed. This is the time since the first message in this batch entered the Streamlet queue.",
+                        ).into()),
+                    ),
                     _ => (live, palette::ok(), None),
                 }
             }
@@ -5708,10 +5729,11 @@ impl Dock {
             .on_click(on(main, |m, _: &ClickEvent, window, cx| m.toggle_record(window, cx)));
         // En directo, lo que sale de verdad (la calidad automática puede rebajarlo).
         let codec = if m.config.output.encoder.is_hevc() { "HEVC" } else { "H.264" };
-        let summary = match m.live_plan().filter(|_| streaming) {
-            Some(p) => format!("{codec} · {}p{} · {} kbps · AAC {} kbps", p.height, p.fps, p.video_kbps, m.config.output.audio_bitrate_kbps),
-            None => format!("{codec} · {} kbps · AAC {} kbps", m.config.output.video_bitrate_kbps, m.config.output.audio_bitrate_kbps),
-        };
+        let plan = m.live_plan().filter(|_| streaming).unwrap_or_else(|| m.config.stream_plan());
+        let current = m.stats.bitrates.iter().find(|b| streaming && b.canvas == Canvas::Main)
+            .map_or(plan.video_kbps, |b| b.current);
+        let mode = if m.config.output.auto_quality { "Auto · " } else { "" };
+        let summary = format!("{mode}{codec} · {}p{} · {current} kbps · AAC {}", plan.height, plan.fps, m.config.output.audio_bitrate_kbps);
         let transition = m.config.transition;
         let transition_label = match transition.kind {
             TransitionKind::Cut => transition.kind.label().to_string(),

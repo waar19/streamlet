@@ -17,6 +17,19 @@ use std::time::{Duration, Instant};
 
 pub(super) const QUEUE_CAPACITY: usize = 320;
 
+/// Una RTT alta de por sí puede ser normal en una ruta lejana. Se busca
+/// crecimiento sobre su propio mínimo y retransmisiones *nuevas* o datos
+/// aún en vuelo. La señal adelanta una reacción sólo si también hay cola.
+#[cfg(windows)]
+fn tcp_pressure(prev: platform::net::TcpDelivery, current: platform::net::TcpDelivery) -> bool {
+    let sent = current.sent.saturating_sub(prev.sent);
+    let retransmitted = u64::from(current.retransmitted.saturating_sub(prev.retransmitted));
+    let excess = current.rtt_ms.saturating_sub(current.min_rtt_ms);
+    current.min_rtt_ms > 0 && sent > 0 && excess >= 100
+        && ((retransmitted >= 1200 && retransmitted * 100 >= sent)
+            || (excess >= 200 && current.in_flight > 0))
+}
+
 /// Contadores locales del hilo de envío. Miden la espera de flush_pending
 /// (incluido TLS), no el tiempo de ida y vuelta hasta el servidor.
 #[derive(Default)]
@@ -28,6 +41,7 @@ struct WriteStats {
     over_50ms: u64,
     over_250ms: u64,
     max_pending: usize,
+    oldest_ms: u64,
 }
 
 impl WriteStats {
@@ -47,9 +61,9 @@ impl WriteStats {
             return;
         }
         log::info!(
-            "Escrituras RTMP id={id} intervalo_ms={} n={} bytes={} media_us={} max_us={} >=50ms={} >=250ms={} pendientes_max={}/{}",
+            "Escrituras RTMP id={id} intervalo_ms={} n={} bytes={} media_us={} max_us={} >=50ms={} >=250ms={} pendientes_max={}/{} demora_max_ms={}",
             elapsed.as_millis(), self.count, self.bytes, self.total_us / self.count,
-            self.max_us, self.over_50ms, self.over_250ms, self.max_pending, capacity,
+            self.max_us, self.over_50ms, self.over_250ms, self.max_pending, capacity, self.oldest_ms,
         );
         *self = Self::default();
     }
@@ -75,6 +89,11 @@ pub struct DestStatus {
     /// Sólo en modo de traza: permite ver una escritura aún bloqueada.
     write_started: Mutex<Option<Instant>>,
     last_write_us: AtomicU64,
+    /// Antigüedad del mensaje más viejo del lote que se está escribiendo.
+    /// Sólo números en la ruta de datos, sin bloquear el hilo del codificador.
+    epoch: Instant,
+    batch_started_us: AtomicU64,
+    tcp_pressure: AtomicBool,
     pub dropped_frames: AtomicU64,
     /// Fotogramas de vídeo recibidos para este destino, enviados o descartados.
     pub total_frames: AtomicU64,
@@ -98,10 +117,10 @@ impl Delivery {
         // Una cabecera de códec puede emitirse una sola vez. Se reintenta antes
         // de admitir el siguiente paquete, aunque sólo quede un hueco en la cola.
         while let Some(header) = self.pending_headers.front() {
-            tx.try_send(Msg::Packet(header.clone()))?;
+            tx.try_send(Msg::Packet(header.clone(), Instant::now()))?;
             self.pending_headers.pop_front();
         }
-        tx.try_send(Msg::Packet(pkt.clone()))
+        tx.try_send(Msg::Packet(pkt.clone(), Instant::now()))
     }
 
     fn keyframes_due(&mut self, now: Instant) -> Vec<u8> {
@@ -115,12 +134,20 @@ impl Delivery {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct QueueSample {
     pub id: u64,
     pub fill: f32,
     pub overflows: u64,
     pub video_bytes: u64,
+    pub age_ms: u64,
+    pub tcp_pressure: bool,
+}
+
+impl QueueSample {
+    pub fn calm(self) -> bool {
+        self.fill <= 0.05 && self.age_ms < 150 && !self.tcp_pressure
+    }
 }
 
 impl DestStatus {
@@ -132,6 +159,9 @@ impl DestStatus {
             video_bytes_sent: AtomicU64::new(0),
             write_started: Mutex::new(None),
             last_write_us: AtomicU64::new(0),
+            epoch: Instant::now(),
+            batch_started_us: AtomicU64::new(0),
+            tcp_pressure: AtomicBool::new(false),
             dropped_frames: AtomicU64::new(0),
             total_frames: AtomicU64::new(0),
             kbps: AtomicU32::new(0),
@@ -146,7 +176,15 @@ impl DestStatus {
         (age_ms, self.last_write_us.load(Ordering::Relaxed))
     }
     fn set(&self, state: DestState) {
+        self.batch_started_us.store(0, Ordering::Relaxed);
+        self.tcp_pressure.store(false, Ordering::Relaxed);
         *self.delivery.lock() = Delivery::new(state);
+    }
+
+    pub fn delivery_age_ms(&self) -> u64 {
+        let started = self.batch_started_us.load(Ordering::Relaxed);
+        if started == 0 { return 0; }
+        (self.epoch.elapsed().as_micros() as u64).saturating_sub(started - 1) / 1000
     }
 }
 
@@ -177,7 +215,7 @@ impl Headers {
 }
 
 enum Msg {
-    Packet(MediaPacket),
+    Packet(MediaPacket, Instant),
     Resync(u32),
     Stop,
 }
@@ -195,6 +233,7 @@ struct Output {
 
 #[derive(Clone, Copy)]
 pub struct BroadcastOptions {
+    pub auto_route: bool,
     /// Anuncia HEVC al conectar (`fourCcList`).
     pub hevc: bool,
     pub auto_reconnect: bool,
@@ -318,6 +357,7 @@ impl Broadcaster {
             server: dest.server.clone(),
             key: dest.key.clone(),
             hevc: self.options.hevc,
+            auto_route: self.options.auto_route,
             auto_reconnect: self.options.auto_reconnect,
             max_attempts: self.options.max_reconnect_attempts,
             audio_rate: dest.platform.audio_rate(),
@@ -373,6 +413,8 @@ impl Broadcaster {
                 fill: out.tx.len() as f32 / out.capacity.max(1) as f32,
                 overflows: delivery.overflows,
                 video_bytes: out.status.video_bytes_sent.load(Ordering::Relaxed),
+                age_ms: out.status.delivery_age_ms(),
+                tcp_pressure: out.status.tcp_pressure.load(Ordering::Relaxed),
             })
         }).collect()
     }
@@ -515,6 +557,7 @@ impl Output {
 }
 
 struct Worker {
+    auto_route: bool,
     stop: Arc<AtomicBool>,
     server: String,
     key: String,
@@ -613,7 +656,7 @@ impl Worker {
     fn run(self) {
         let mut retries = Retries::default();
         while !self.stopped() {
-            let (error, refused, published) = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
+            let (error, refused, published) = match RtmpClient::connect_with_route(&self.server, &self.key, self.hevc, self.auto_route) {
                 Ok(client) => {
                     let since = Instant::now();
                     match self.publish(client) {
@@ -665,7 +708,7 @@ impl Worker {
             let msg = self.rx.recv_timeout(left);
             match msg {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
-                Ok(Msg::Packet(_) | Msg::Resync(_)) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Msg::Packet(..) | Msg::Resync(_)) | Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
@@ -704,6 +747,8 @@ impl Worker {
         let mut window_bytes = 0u64;
         let mut writes = WriteStats::default();
         let mut write_window = window_start;
+        #[cfg(windows)]
+        let mut last_tcp = client.tcp_delivery();
         let mut stopping_since = None;
         loop {
             if self.stopped() {
@@ -719,9 +764,13 @@ impl Worker {
                 Ok(first) => {
                     // Sólo se agrupan paquetes ya disponibles: el primero nunca espera al siguiente.
                     let mut video_bytes = 0u64;
+                    let mut oldest = None;
                     for msg in std::iter::once(first).chain(self.rx.try_iter()).take(16) {
                         let mut pkt = match msg {
-                            Msg::Packet(pkt) => flv::header_at_rate(pkt, self.audio_rate),
+                            Msg::Packet(pkt, queued) => {
+                                oldest.get_or_insert(queued);
+                                flv::header_at_rate(pkt, self.audio_rate)
+                            }
                             Msg::Resync(cutoff_ms) => {
                                 clock.resync(cutoff_ms);
                                 continue;
@@ -744,11 +793,16 @@ impl Worker {
                     }
                     let tracing = super::rtmp::tracing();
                     let started = Instant::now();
+                    let queued = oldest.unwrap_or(started);
+                    let stamp = queued.saturating_duration_since(self.status.epoch).as_micros() as u64 + 1;
+                    self.status.batch_started_us.store(stamp, Ordering::Relaxed);
                     if tracing {
                         *self.status.write_started.lock() = Some(started);
                     }
                     let sent = client.flush_pending();
+                    self.status.batch_started_us.store(0, Ordering::Relaxed);
                     let elapsed = started.elapsed();
+                    writes.oldest_ms = writes.oldest_ms.max(queued.elapsed().as_millis() as u64);
                     if tracing {
                         *self.status.write_started.lock() = None;
                         self.status.last_write_us.store(elapsed.as_micros() as u64, Ordering::Relaxed);
@@ -790,6 +844,21 @@ impl Worker {
                 let secs = elapsed.as_secs_f64();
                 let kbps = if secs > 0.0 { (window_bytes as f64 * 8.0 / 1000.0 / secs) as u32 } else { 0 };
                 self.status.kbps.store(kbps, Ordering::Relaxed);
+                #[cfg(windows)]
+                {
+                    let tcp = client.tcp_delivery();
+                    let pressure = tcp.zip(last_tcp).is_some_and(|(current, prev)| {
+                        let slow = tcp_pressure(prev, current);
+                        if slow || super::rtmp::tracing() {
+                            log::info!("TCP destino={} rtt_ms={} min_ms={} vuelo={} reenviado={} presión={slow}",
+                                self.status.id, current.rtt_ms, current.min_rtt_ms, current.in_flight,
+                                current.retransmitted.saturating_sub(prev.retransmitted));
+                        }
+                        slow
+                    });
+                    self.status.tcp_pressure.store(pressure, Ordering::Relaxed);
+                    last_tcp = tcp;
+                }
                 window_start = Instant::now();
                 window_bytes = 0;
                 if let Err(e) = client.poll_incoming() {
@@ -862,6 +931,21 @@ mod tests {
     use super::*;
     use crate::config::Platform;
     use crossbeam_channel::bounded;
+
+    #[cfg(windows)]
+    #[test]
+    fn tcp_pressure_needs_current_traffic_and_more_than_a_slow_baseline() {
+        use platform::net::TcpDelivery;
+        let prev = TcpDelivery { min_rtt_ms: 150, rtt_ms: 150, sent: 500_000, retransmitted: 50_000, in_flight: 0 };
+        let normal = TcpDelivery { sent: 750_000, rtt_ms: 165, ..prev };
+        assert!(!tcp_pressure(prev, normal));
+        let worse = TcpDelivery { rtt_ms: 270, ..normal };
+        assert!(!tcp_pressure(prev, worse), "una pérdida antigua no explica este segundo");
+        assert!(tcp_pressure(prev, TcpDelivery { retransmitted: 55_000, ..worse }));
+        assert!(tcp_pressure(prev, TcpDelivery { rtt_ms: 360, in_flight: 8_000, ..worse }));
+        assert!(!tcp_pressure(prev, TcpDelivery { sent: 0, retransmitted: 0, ..worse }));
+        assert!(!tcp_pressure(prev, TcpDelivery { min_rtt_ms: 0, retransmitted: 60_000, ..worse }));
+    }
 
     #[test]
     fn write_stats_count_short_and_long_stalls_once_per_window() {
@@ -964,7 +1048,7 @@ mod tests {
         let timeout = Duration::from_secs(3);
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
-            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            workers.clone(), &[dest], BroadcastOptions { auto_route: false, hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(move |_, _| {
                 ready.send(()).unwrap();
                 resume.recv_timeout(timeout).unwrap();
@@ -998,7 +1082,7 @@ mod tests {
             let mut headers = Headers::default();
             headers.update(&flv::metadata_packet(&info));
             let broadcaster = Broadcaster::start(
-                workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+                workers.clone(), &[dest], BroadcastOptions { auto_route: false, hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
                 headers, Arc::new(move |_, _| { ready.try_send(()).ok(); }),
             );
             live.recv_timeout(timeout).unwrap();
@@ -1034,7 +1118,7 @@ mod tests {
         dest.key = "local".into();
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
-            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            workers.clone(), &[dest], BroadcastOptions { auto_route: false, hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(|_, _| {}),
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -1068,7 +1152,7 @@ mod tests {
         let mut broadcaster = Broadcaster::start(
             OutputWorkers::default(),
             &[],
-            BroadcastOptions { hevc: false, auto_reconnect: true, max_reconnect_attempts: Some(1), video_tracks: 1 },
+            BroadcastOptions { auto_route: false, hevc: false, auto_reconnect: true, max_reconnect_attempts: Some(1), video_tracks: 1 },
             Headers::default(),
             Arc::new(|_, _| {}),
         );
@@ -1195,11 +1279,11 @@ mod tests {
         assert!(status.delivery.lock().keyframes_due(now + Duration::from_millis(100)).is_empty());
         rx.try_recv().unwrap();
         broadcaster.push(&key);
-        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p)) if p.header && p.track == 42));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p, _)) if p.header && p.track == 42));
         broadcaster.push(&MediaPacket { track: 31, keyframe: false, ..key.clone() });
-        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p)) if p.track == 31));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p, _)) if p.track == 31));
         broadcaster.push(&key);
-        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p)) if p.keyframe && !p.header && p.track == 42));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p, _)) if p.keyframe && !p.header && p.track == 42));
         assert!(status.delivery.lock().keyframes_due(now + Duration::from_secs(2)).is_empty());
     }
 }

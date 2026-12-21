@@ -326,6 +326,7 @@ impl Engine {
         }
         let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
         let options = BroadcastOptions {
+            auto_route: out.auto_quality,
             // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
             hevc: false,
             auto_reconnect: out.auto_reconnect,
@@ -424,6 +425,7 @@ impl Engine {
                     stats.total_kbps += kbps;
                     stats.dests.push(DestStats {
                         id: status.id,
+                        delivery_age_ms: status.delivery_age_ms(),
                         state: Some(status.state()),
                         kbps,
                         dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
@@ -435,6 +437,7 @@ impl Engine {
         if let Some(id) = *self.inner.enhanced.pending.lock() {
             stats.dests.push(DestStats {
                 id,
+                delivery_age_ms: 0,
                 state: Some(DestState::Connecting),
                 kbps: 0,
                 dropped_frames: 0,
@@ -851,7 +854,7 @@ pub(super) mod tests {
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
             workers.clone(), &[dest],
-            BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            BroadcastOptions { auto_route: false, hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(move |track, need| { let _ = request.send((track, need)); }),
         );
         let timeout = Duration::from_secs(5);

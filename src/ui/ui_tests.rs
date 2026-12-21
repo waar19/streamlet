@@ -1728,6 +1728,25 @@ fn wizard_measures_and_applies_on_an_empty_install(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn wizard_content_selection_sets_the_next_stream_profile(cx: &mut TestAppContext) {
+    let (main, wizard, mut cx) = open_wizard(cx);
+    click(&mut cx, "setup-next");
+    click(&mut cx, "setup-screen");
+    let screen = wizard.read_with(&cx, |w, cx| w.recommendation(cx));
+    assert_eq!((screen.content, screen.fps), (crate::config::Content::Screen, 30));
+    click(&mut cx, "setup-talk");
+    let talk = wizard.read_with(&cx, |w, cx| w.recommendation(cx));
+    assert_eq!((talk.content, talk.fps), (crate::config::Content::Talk, 30));
+    click(&mut cx, "setup-next");
+    click(&mut cx, "setup-apply");
+    main.read_with(&cx, |m, _| {
+        assert_eq!(m.config.output.content, crate::config::Content::Talk);
+        assert_eq!(m.config.stream_plan().fps, 30);
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn apply_changes_canvas_bitrate_and_encoder(cx: &mut TestAppContext) {
     let (main, wizard, mut cx) = open_wizard(cx);
     main.update(&mut cx, |m, _| {
@@ -1749,6 +1768,32 @@ fn apply_changes_canvas_bitrate_and_encoder(cx: &mut TestAppContext) {
     });
     assert!(cx.debug_bounds("setup-applied").is_some(), "dice que se aplicó");
     main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[test]
+fn automatic_setup_preserves_canvas_and_only_limits_the_live_output() {
+    use crate::setup::recommend::{Activities, Hardware, Link, recommend};
+    let speed = crate::setup::recommend::Speed { up_mbps: 4.1, link: Link::Wireless, ..wizard_speed() };
+    let hw = Hardware { hardware_encoder: Some("NVENC".into()), cores: 8, ram_gb: 16.0, ..Default::default() };
+    let rec = recommend(&hw, Some(&speed), &[Platform::Twitch, Platform::Kick], 160, Activities { game: true, music: false });
+    let mut cfg = Config::default();
+    for d in &mut cfg.destinations {
+        d.enabled = matches!(d.platform, Platform::Twitch | Platform::Kick);
+        d.server = "rtmp://127.0.0.1:9/live".into();
+        d.key = "test".into();
+    }
+    super::setup_wizard::apply_recommendation(&mut cfg, &rec, false).unwrap();
+    assert_eq!((cfg.video.height, cfg.video.fps, cfg.output.video_bitrate_kbps), (1080, 60, 6000));
+    assert_eq!(cfg.network.share_percent(), 65);
+    let p = cfg.stream_plan();
+    assert_eq!((p.height, p.fps, p.video_kbps), (rec.height, rec.fps, rec.video_kbps));
+    assert_eq!(p.height, 480);
+    cfg.network.record_measurement(35_000, 75);
+    assert_eq!(cfg.stream_plan().height, 1080);
+    cfg.output.auto_quality = false;
+    super::setup_wizard::apply_recommendation(&mut cfg, &rec, false).unwrap();
+    assert_eq!((cfg.video.height, cfg.video.fps, cfg.output.video_bitrate_kbps), (rec.height, rec.fps, rec.video_kbps));
+    assert!(!cfg.output.auto_quality);
 }
 
 #[test]

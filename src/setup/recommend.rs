@@ -143,6 +143,11 @@ pub struct Activities {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recommendation {
+    /// Límite que admite el equipo. Una conexión lenta sólo limita la salida
+    /// de esta sesión, no debe reducir definitivamente el lienzo del usuario.
+    pub ceiling: StreamPlan,
+    pub content: Content,
+    pub share_percent: u8,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -164,7 +169,9 @@ pub struct Recommendation {
 
 /// Peldaños de calidad, de mejor a peor: ancho, alto, fps, bitrate ideal y mínimo (kbps).
 const LADDER: [(u32, u32, u32, u32, u32); 5] = [
-    (1920, 1080, 60, 6000, 4500),
+    // Con mucho movimiento, dejar más bits por píxel en 720p60 antes de
+    // pasar a 1080p60. A 4,5 Mbps el perfil recomendado sigue siendo 720p60.
+    (1920, 1080, 60, 6000, 5500),
     // Para juegos, 60 fps se nota más que la resolución: 720p60 antes que 1080p30.
     (1280, 720, 60, 4500, 3000),
     (1920, 1080, 30, 4500, 3500),
@@ -236,6 +243,31 @@ fn headroom(speed: &Speed) -> f64 {
     let dips = st.is_some_and(|st| st.dips() > 0);
     let bloat = st.and_then(Stability::bloat_ms).is_some_and(|b| b > BLOAT_MS);
     base - if dips { HEADROOM_PENALTY } else { 0.0 } - if bloat { HEADROOM_PENALTY } else { 0.0 }
+}
+
+pub fn share_percent(speed: &Speed) -> u8 {
+    (headroom(speed) * 100.0).round() as u8
+}
+
+/// El asistente y el arranque reservan exactamente lo mismo. Descontar el
+/// juego una vez, y el transporte y el audio para cada copia por separado.
+#[derive(Clone, Copy, Debug)]
+pub struct UploadBudget {
+    pub kbps: u32,
+    pub share_percent: u8,
+}
+
+impl UploadBudget {
+    fn available(self, game: bool) -> u32 {
+        let share = self.share_percent.clamp(50, 75);
+        let usable = (u64::from(self.kbps) * u64::from(share) / 100) as u32;
+        usable.saturating_sub(if game { 100 } else { 0 })
+    }
+
+    fn video(self, game: bool, copies: usize, audio_kbps: u32) -> u32 {
+        let media = u64::from(self.available(game)) * 100 / 105 / copies.max(1) as u64;
+        (media as u32).saturating_sub(audio_kbps)
+    }
 }
 
 /// Lo que se espera de la conexión en directo.
@@ -335,12 +367,18 @@ pub fn recommend(hw: &Hardware, speed: Option<&Speed>, destinations: &[Platform]
 /// Usa una subida guardada cuando no se ha repetido la prueba. La cifra no
 /// sustituye una medición nueva ni aporta datos de latencia o estabilidad.
 pub fn recommend_with_saved_upload(hw: &Hardware, speed: Option<&Speed>, saved_upload_kbps: Option<u32>, destinations: &[Platform], audio_kbps: u32, act: Activities) -> Recommendation {
+    let network = speed.map(|s| UploadBudget { kbps: sustained_upload_kbps(s), share_percent: share_percent(s) })
+        .or_else(|| saved_upload_kbps.filter(|k| *k > 0).map(|kbps| UploadBudget { kbps, share_percent: 75 }));
+    recommend_for(hw, speed, network, destinations, audio_kbps, act, Content::Game)
+}
+
+pub fn recommend_for(
+    hw: &Hardware, speed: Option<&Speed>, network: Option<UploadBudget>, destinations: &[Platform],
+    audio_kbps: u32, act: Activities, content: Content,
+) -> Recommendation {
     let mut warnings = Vec::new();
     let hardware = hw.hardware_encoder.is_some();
-    // Sin GPU que codifique, el procesador no da para más.
-    let best = if hardware {
-        0
-    } else {
+    if !hardware {
         warnings.push(
             tr(
                 "No hay codificador por hardware: se codificará con el procesador y por eso se limita la calidad. Instalar el driver de la tarjeta gráfica lo mejora.",
@@ -348,18 +386,19 @@ pub fn recommend_with_saved_upload(hw: &Hardware, speed: Option<&Speed>, saved_u
             )
             .to_string(),
         );
-        if hw.cores >= 8 { 1 } else { 3 }
+    }
+    let top = match (hardware, content) {
+        (false, Content::Game) if hw.cores >= 8 => LADDER[1],
+        (false, _) => LADDER[3],
+        (true, _) => ladder(content)[0],
     };
     let copies = destinations.len().max(1) as f64;
-    let cap = destinations.iter().map(|p| p.max_bitrate_kbps()).min().unwrap_or(u32::MAX);
+    let canvas = (top.0, top.1, top.2);
+    let ceiling = plan_for(canvas, top.3, None, destinations, destinations.len(), audio_kbps, content, act.game);
+    let plan = plan_for(canvas, top.3, network, destinations, destinations.len(), audio_kbps, content, act.game);
     let game_up = if act.game { GAME_UP_MBPS } else { 0.0 };
-    let budget = speed.map(|s| (sustained_up(s).0.max(0.0) * headroom(s) - game_up).max(0.0))
-        .or_else(|| saved_upload_kbps.filter(|kbps| *kbps > 0).map(|kbps| (kbps as f64 / 1000.0 * HEADROOM - game_up).max(0.0)));
-    // Vídeo que cabe en cada copia del directo.
-    let per_copy = budget.map(|b| (b * 1000.0 / copies / OVERHEAD - audio_kbps as f64).max(0.0) as u32);
-    let fits = |min: u32| per_copy.is_none_or(|room| min <= room) && min <= cap;
-    let step = LADDER[best..].iter().find(|step| fits(step.4)).copied();
-    let (width, height, fps, ideal, _) = step.unwrap_or_else(|| {
+    let budget = network.map(|n| f64::from(n.available(act.game)) / 1000.0);
+    if network.is_some_and(|n| n.video(act.game, destinations.len(), audio_kbps) < ladder(content).last().unwrap().4) {
         warnings.push(
             tr(
                 "Tu subida no alcanza para emitir bien ni a 480p: emite a menos destinos o usa una conexión por cable.",
@@ -367,10 +406,8 @@ pub fn recommend_with_saved_upload(hw: &Hardware, speed: Option<&Speed>, saved_u
             )
             .to_string(),
         );
-        LADDER[LADDER.len() - 1]
-    });
-    let room = per_copy.unwrap_or(u32::MAX).max(FLOOR_KBPS);
-    let video_kbps = ideal.min(cap).min(room) / 100 * 100;
+    }
+    let StreamPlan { width, height, fps, video_kbps, .. } = plan;
     let stream_mbps = (video_kbps + audio_kbps) as f64 * OVERHEAD * copies / 1000.0;
     // Una conexión que cambia (wifi, satélite, bajones en la prueba) lo pide siempre.
     let unsteady = speed.is_some_and(|s| headroom(s) < HEADROOM);
@@ -403,7 +440,7 @@ pub fn recommend_with_saved_upload(hw: &Hardware, speed: Option<&Speed>, saved_u
 
     match speed {
         None if destinations.is_empty() => {},
-        None => warnings.push(if saved_upload_kbps.is_some_and(|kbps| kbps > 0) {
+        None => warnings.push(if network.is_some() {
             tr("Se usa la subida guardada de una prueba anterior; mídela de nuevo si cambió tu conexión.", "Using upload speed saved from an earlier test; measure again if your connection changed.")
         } else {
             tr("No se midió tu conexión: la recomendación sólo tiene en cuenta tu equipo.", "Your connection wasn't measured: the recommendation only considers your computer.")
@@ -429,6 +466,9 @@ pub fn recommend_with_saved_upload(hw: &Hardware, speed: Option<&Speed>, saved_u
     }
 
     Recommendation {
+        ceiling,
+        content,
+        share_percent: network.map_or(75, |n| n.share_percent),
         width,
         height,
         fps,
@@ -486,12 +526,19 @@ pub fn auto_plan_for(
     audio_kbps: u32,
     content: Content,
 ) -> StreamPlan {
+    let upload = upload_kbps.map(|kbps| UploadBudget { kbps, share_percent: 75 });
+    plan_for(canvas, wanted_kbps, upload, destinations, copies, audio_kbps, content, content == Content::Game)
+}
+
+pub fn plan_for(
+    canvas: (u32, u32, u32), wanted_kbps: u32, upload: Option<UploadBudget>, destinations: &[Platform],
+    copies: usize, audio_kbps: u32, content: Content, game: bool,
+) -> StreamPlan {
     let (cw, ch, cfps) = canvas;
     let cap = destinations.iter().map(|p| p.max_bitrate_kbps()).fold(wanted_kbps, u32::min);
     let full = StreamPlan { width: cw, height: ch, fps: cfps, video_kbps: cap, lowered: false };
-    let Some(upload) = upload_kbps else { return full };
-    let copies = copies.max(1) as f64;
-    let room = (upload as f64 * HEADROOM / copies / OVERHEAD - audio_kbps as f64).max(0.0) as u32;
+    let Some(upload) = upload else { return full };
+    let room = upload.video(game, copies, audio_kbps);
     if cap <= room {
         return full;
     }
@@ -731,6 +778,39 @@ mod tests {
     }
 
     const HD60: (u32, u32, u32) = (1920, 1080, 60);
+
+    #[test]
+    fn gaming_profiles_prioritize_motion_and_budget_per_copy() {
+        let profile = |upload| {
+            let p = auto_plan(HD60, 6000, Some(upload), &[Twitch, Kick], 160);
+            (p.height, p.fps, p.video_kbps)
+        };
+        assert_eq!(profile(18_000), (1080, 60, 6000));
+        assert_eq!(profile(15_110), (720, 60, 4500));
+        assert_eq!(profile(7555), (720, 30, 2400));
+        assert_eq!(profile(3777), (480, 30, 1100));
+        assert_eq!(profile(6553), (720, 30, 2100));
+    }
+
+    #[test]
+    fn wizard_and_start_share_the_same_policy_for_every_kind_of_content() {
+        for content in Content::ALL {
+            for share_percent in [50, 60, 65, 75] {
+                for kbps in [300, 3500, 4096, 6553, 9000, 15110, 35_000] {
+                    let upload = Some(UploadBudget { kbps, share_percent });
+                    let act = Activities { game: content == Content::Game, music: false };
+                    let destinations = [Twitch, Kick];
+                    let rec = recommend_for(&hw(), None, upload, &destinations, 160, act, content);
+                    let top = rec.ceiling;
+                    let plan = plan_for((top.width, top.height, top.fps), top.video_kbps, upload,
+                        &destinations, 2, 160, content, act.game);
+                    assert_eq!((rec.width, rec.height, rec.fps, rec.video_kbps),
+                        (plan.width, plan.height, plan.fps, plan.video_kbps));
+                    assert!(plan.width <= top.width && plan.height <= top.height && plan.fps <= top.fps);
+                }
+            }
+        }
+    }
 
     /// El caso que lo pidió: ~3,5 Mbps de subida a Twitch y Kick a la vez con
     /// un lienzo 1080p60 a 5600 kbps no caben; cada copia baja a lo que entra.

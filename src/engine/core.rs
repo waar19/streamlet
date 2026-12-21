@@ -288,6 +288,8 @@ struct Transition {
 #[derive(Clone, Debug, Default)]
 pub struct DestStats {
     pub id: u64,
+    /// Tiempo desde que el mensaje más antiguo de la escritura entró en cola.
+    pub delivery_age_ms: u64,
     pub state: Option<DestState>,
     pub kbps: u32,
     pub dropped_frames: u64,
@@ -1951,6 +1953,7 @@ impl Engine {
             .and_then(|s| s.pipelines[ix(canvas)].as_ref())
             .is_some_and(|p| p.info.hevc);
         BroadcastOptions {
+            auto_route: config.output.auto_quality,
             hevc,
             auto_reconnect: config.output.auto_reconnect,
             // Un directo no se da por perdido: si la red o el servidor vuelven
@@ -2386,6 +2389,7 @@ impl Engine {
                         stats.total_kbps += kbps;
                         stats.dests.push(DestStats {
                             id: status.id,
+                            delivery_age_ms: status.delivery_age_ms(),
                             state: Some(status.state()),
                             kbps,
                             dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
@@ -2509,6 +2513,8 @@ struct Governor {
 #[derive(Clone, Copy, Default)]
 struct Seen {
     fill: f32,
+    age_ms: u64,
+    tcp_pressure: bool,
     /// Vídeo que salió, en kbps. Sin muestra anterior no se sabe.
     sent_kbps: Option<u32>,
     lost: bool,
@@ -2517,7 +2523,10 @@ struct Seen {
 impl Seen {
     fn why(&self) -> String {
         let sent = self.sent_kbps.map_or("sin medida".to_string(), |kbps| format!("salían {kbps} kbps"));
-        format!("cola {:.0} %, {sent}{}", self.fill * 100.0, if self.lost { ", con descartes" } else { "" })
+        let mut reason = format!("cola {:.0} %, {sent}{}", self.fill * 100.0, if self.lost { ", con descartes" } else { "" });
+        if self.age_ms > 0 { reason.push_str(&format!(", demora {} ms", self.age_ms)); }
+        if self.tcp_pressure { reason.push_str(", presión TCP"); }
+        reason
     }
 }
 
@@ -2592,7 +2601,11 @@ impl Governor {
         let held = now.saturating_duration_since(self.last_change.or(self.started).unwrap_or(now));
         let warming = now.saturating_duration_since(*self.started.get_or_insert(now)) < WARMUP;
         let mut next: Option<u32> = None;
-        let mut calm = false;
+        // Bajar sólo con presión compartida, subir sólo cuando TODOS puedan
+        // seguir el ritmo. Una cola vacía sin vídeo tampoco prueba capacidad.
+        let mut calm = !samples.is_empty();
+        let mut all_delivering = !samples.is_empty();
+        let mut all_active = !samples.is_empty();
         let mut can_probe = false;
         let mut lost = false;
         if samples.len() != self.previous.len() || samples.iter().any(|s| !self.previous.contains_key(&s.id)) {
@@ -2615,7 +2628,7 @@ impl Governor {
             let previous = self.previous.insert(sample.id, sample);
             let full = previous.map_or(sample.overflows > 0, |p| sample.overflows > p.overflows);
             lost |= full;
-            calm |= !full && sample.fill <= 0.05;
+            calm &= !full && sample.calm();
             let draining = previous.is_some_and(|p| sample.fill + 0.02 < p.fill);
             let rate = |bytes: u64, dt: Duration| (bytes as f64 * 8.0 * 0.90 / (1000.0 * dt.as_secs_f64())) as u32;
             // Lo último que salió: sirve para ver un parón, no para medir la subida.
@@ -2625,12 +2638,14 @@ impl Governor {
             history.retain(|(t, _)| now.saturating_duration_since(*t) <= MEASURE);
             // Un pico pequeño aislado puede ser un GOP grande. Pedir una
             // tercera muestra reciente sólo si la cola aún tiene margen.
+            let delayed = sample.fill >= 0.05 && previous.is_some_and(|p| p.age_ms >= 125 && sample.age_ms >= p.age_ms)
+                && (sample.age_ms >= 350 || (sample.tcp_pressure && sample.age_ms >= 200));
             let sustained = sample.fill >= 0.16 && previous.is_some_and(|p| p.fill >= 0.10)
                 && (sample.fill >= 0.25 || history.iter().rev().skip(1).any(|(_, s)| s.fill >= 0.10));
             let throughput = history.front().filter(|(t, _)| *t < now)
                 .map(|(t, old)| rate(sample.video_bytes.saturating_sub(old.video_bytes), now.saturating_duration_since(*t)))
                 .or(instant);
-            if samples.len() == 1 && !warming && !unmeasured && !full && draining && sample.fill <= 0.05
+            if samples.len() == 1 && !warming && !unmeasured && !full && draining && sample.calm()
                 && let Some(failed) = self.failed_at
                 && let Some((at, old)) = history.iter().rev().find(|(at, _)| now.saturating_duration_since(*at) >= DRAIN_MEASURE)
                 && old.fill >= 0.10 && old.overflows == sample.overflows
@@ -2640,10 +2655,15 @@ impl Governor {
             }
             history.push_back((now, sample));
             // `throughput` ya lleva el 10 % de margen: aquí, lo que salió de verdad.
-            let seen = Seen { fill: sample.fill, sent_kbps: throughput.map(|kbps| kbps * 10 / 9), lost: full };
+            let seen = Seen {
+                fill: sample.fill, age_ms: sample.age_ms, tcp_pressure: sample.tcp_pressure,
+                sent_kbps: throughput.map(|kbps| kbps.saturating_mul(10) / 9), lost: full,
+            };
+            all_delivering &= seen.sent_kbps.is_some_and(|sent| sent >= current * 90 / 100);
+            all_active &= seen.sent_kbps.is_some_and(|sent| sent > 0);
             // Conservar la espera normal con varios destinos, sin caudal o
             // durante una pausa de la aplicación.
-            if samples.len() == 1 && !unmeasured && !full && sample.fill <= 0.05
+            if samples.len() == 1 && !unmeasured && !full && sample.calm()
                 && self.failed_at == Some(self.target) && current >= self.target * 9 / 10
                 && self.repeats == 0 && !self.lost_since_cut
                 && seen.sent_kbps.is_some_and(|sent| sent > 0)
@@ -2665,7 +2685,7 @@ impl Governor {
             }
             let surge = previous.is_some_and(|p| sample.fill - p.fill > 0.10)
                 && instant.is_some_and(|kbps| kbps < current / 3);
-            let urgent = full || surge || sample.fill >= 0.55;
+            let urgent = full || surge || delayed || sample.fill >= 0.55;
             let proposal = 'proposal: {
                 if !full && (unmeasured || draining || !(sustained || urgent)) {
                     break 'proposal current;
@@ -2698,12 +2718,17 @@ impl Governor {
         let mut next = next.unwrap_or(current);
         self.lost_since_cut |= lost;
         self.fast_recovery &= !lost;
-        if !calm {
+        if !calm || (samples.len() > 1 && (!all_active || unmeasured)) {
             self.calm_since = None;
         } else {
             let since = *self.calm_since.get_or_insert(now);
+            if self.slow_start && samples.len() > 1 && !all_delivering && now.saturating_duration_since(since) >= CLIMB_CALM {
+                // Una escena casi estática puede no producir todo el bitrate
+                // pedido. Salir del arranque lento y volver de forma gradual.
+                self.slow_start = false;
+            }
             if self.slow_start {
-                if now.saturating_duration_since(since) >= SLOW_START_CALM {
+                if now.saturating_duration_since(since) >= SLOW_START_CALM && (samples.len() == 1 || all_delivering) {
                     self.slow_start = false;
                     self.last_change = Some(now);
                     return (current < self.target).then_some(self.target);
@@ -2713,11 +2738,11 @@ impl Governor {
                 && self.seen.sent_kbps.is_some_and(|sent| sent >= current * 80 / 100)
             {
                 next = (current + (self.target / 5).max(100)).min(self.target);
-            } else if samples.len() == 1 && !warming && !unmeasured && !self.lost_since_cut && self.repeats == 0
+            } else if !warming && !unmeasured && !self.lost_since_cut && self.repeats == 0
                 && self.last_cut.is_some_and(|at| now.saturating_duration_since(at) < HOLD_BELOW_FAILURE)
                 && current >= self.target / 2 && current < self.target && next == current
                 && now.saturating_duration_since(since) >= RECOVERY_PROBE_CALM && since_change >= RECOVERY_CALM
-                && self.seen.sent_kbps.is_some_and(|sent| sent >= current * 90 / 100)
+                && all_delivering
             {
                 next = (current + (self.target / 10).max(100)).min(self.target);
             } else if current < self.target && now.saturating_duration_since(since) >= CLIMB_CALM
@@ -2798,8 +2823,8 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
                     let (write_age_ms, last_write_us) = statuses.iter().find(|status| status.id == s.id)
                         .map_or((0, 0), |status| status.write_trace());
                     log::info!(
-                        "COLA {:.3} {} {} id={} escritura_en_curso_ms={} ultima_escritura_us={}",
-                        s.fill, s.overflows, s.video_bytes, s.id, write_age_ms, last_write_us,
+                        "COLA {:.3} {} {} id={} escritura_en_curso_ms={} ultima_escritura_us={} demora_ms={} presion_tcp={}",
+                        s.fill, s.overflows, s.video_bytes, s.id, write_age_ms, last_write_us, s.age_ms, s.tcp_pressure,
                     );
                 }
             }
@@ -4026,7 +4051,44 @@ mod governor_tests {
     use std::time::{Duration, Instant};
 
     fn sample(fill: f32, overflows: u64, video_bytes: u64) -> QueueSample {
-        QueueSample { id: 1, fill, overflows, video_bytes }
+        QueueSample { id: 1, fill, overflows, video_bytes, ..Default::default() }
+    }
+
+    #[test]
+    fn delayed_writes_only_cut_with_a_growing_queue_on_both_destinations() {
+        let start = Instant::now();
+        let at = |tick| start + ADAPT_INTERVAL * tick;
+        let slow = |id, age_ms, fill| QueueSample { id, age_ms, fill, tcp_pressure: true, ..Default::default() };
+        let mut g = Governor::new(4500, 1);
+        assert_eq!(g.step(&[slow(1, 150, 0.0), slow(2, 150, 0.0)], 4500, start), None);
+        assert_eq!(g.step(&[slow(1, 500, 0.0), slow(2, 500, 0.0)], 4500, at(1)), None);
+        assert_eq!(g.step(&[slow(1, 150, 0.06), QueueSample { id: 2, ..sample(0.0, 0, 50_000) }], 4500, at(2)), None);
+        assert_eq!(g.step(&[slow(1, 225, 0.08), slow(2, 150, 0.06)], 4500, at(3)), None);
+        let next = g.step(&[slow(1, 260, 0.09), slow(2, 225, 0.08)], 4500, at(4));
+        assert!(next.is_some_and(|value| value < 4500));
+        assert!(g.seen.why().contains("presión TCP"));
+    }
+
+    #[test]
+    fn multi_stream_probes_only_when_both_destinations_can_keep_up() {
+        let start = Instant::now();
+        let mut g = Governor::new(5000, 1);
+        g.started = Some(start);
+        g.last_cut = Some(start + WARMUP);
+        g.last_change = g.last_cut;
+        g.failed_at = Some(5000);
+        let mut up = None;
+        for i in 0..=52u32 {
+            let bytes = u64::from(i) * 100_000;
+            let first = sample(0.0, 0, bytes);
+            let other = QueueSample { id: 2, video_bytes: if i < 16 { 0 } else { bytes - 1_500_000 },
+                fill: if (16..24).contains(&i) { 0.1 } else { 0.0 }, ..Default::default() };
+            if let Some(next) = g.step(&[first, other], 3000, start + WARMUP + ADAPT_INTERVAL * i) {
+                up = Some((i, next));
+                break;
+            }
+        }
+        assert_eq!(up, Some((36, 3500)));
     }
 
     /// El registro dice por qué bajó: sin eso no se sabe si hacía falta.
@@ -4430,8 +4492,8 @@ mod governor_tests {
         let start = Instant::now();
         let mut g = Governor::new(10_000, 1);
         let at = |tick| start + ADAPT_INTERVAL * tick;
-        let slow = |fill, overflows| QueueSample { id: 1, fill, overflows, video_bytes: 0 };
-        let healthy = |bytes| QueueSample { id: 2, fill: 0.0, overflows: 0, video_bytes: bytes };
+        let slow = |fill, overflows| sample(fill, overflows, 0);
+        let healthy = |bytes| QueueSample { id: 2, video_bytes: bytes, ..Default::default() };
         let mut current = 10_000;
         for tick in 0..120u32 {
             let fill = (0.2 + tick as f32 * 0.05).min(1.0);
@@ -4441,7 +4503,7 @@ mod governor_tests {
         }
         assert_eq!(current, 10_000, "un servidor lento no debe rebajar al resto");
         // Si todos se saturan (la subida no da abasto), sí baja.
-        let both = |tick: u32| [slow(0.6, u64::from(tick)), QueueSample { id: 2, fill: 0.6, overflows: u64::from(tick), video_bytes: 0 }];
+        let both = |tick: u32| [slow(0.6, u64::from(tick)), QueueSample { id: 2, ..slow(0.6, u64::from(tick)) }];
         let lowered = (120..130).find_map(|tick| g.step(&both(tick), current, at(tick)));
         assert!(lowered.is_some_and(|kbps| kbps < 10_000));
     }
