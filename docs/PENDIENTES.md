@@ -1,30 +1,70 @@
-# Pendientes de Streamlet 0.7.0
+# Pendientes de Streamlet
 
-La revisión de la ruta de captura, composición, codificación, audio y RTMP en
-Windows, junto con las medidas y el experimento pendiente, está en
-[WINDOWS-PERFORMANCE.md](WINDOWS-PERFORMANCE.md).
+Estado al 22 de diciembre de 2026. La última versión publicada es la 0.9.2
+(20-12-2026), para Windows y Ubuntu. Las rondas 0.6.0 y 0.7.0 de más abajo se
+conservan como historial de pruebas y medidas.
 
-**Windows · 19 de diciembre de 2026.** Probada la compilación local con
-Fortnite, DLSS Calidad y NVENC P4. El MP4 mantuvo 60 FPS durante 59,4 s
-con un máximo de 17 ms entre cuadros. La RTX promedió 88,13 °C y llegó
-a 89 °C. En la comparación de dos minutos, limitar el juego a 60 FPS
-dio 81,24 °C sin captura y 86,67 °C al grabar. Desactivar sombras y
-reflejos dio 86,19 °C de media y 59,891 FPS grabados. Sigue pendiente
-sostener menos de 85 °C durante la grabación. Se restauró el límite
-original de 120 FPS, que dio 60 FPS de vídeo sin intervalos de más de
-25 ms en esta serie.
-Conservar el intervalo de WGC en 0 ms. Los ensayos con 4 y 8 ms aumentaron
-la variación entre entregas.
+Las medidas de captura, composición, codificación, audio y RTMP en Windows
+están en [WINDOWS-PERFORMANCE.md](WINDOWS-PERFORMANCE.md).
 
-Revisar las pruebas de escalado, memoria y estimaciones de subida.
-Comparar GPU y RAM con `--scaled-480p`, comprobar el relevo con
-`--ram-fallback` y repetir en 1080p60. Validar también las categorías
-de Twitch en la nueva portátil sin abrir dos copias con la misma sesión.
+## 0. Lo primero
 
-Lo que falta para dar el producto por terminado, en orden de prioridad.
-Estado al 12 de diciembre de 2026. 0.6.0 está en commit (16589fd).
-**Lo de 0.7.0 (páginas web y quitar el fondo en Linux y Windows) no está
-en commit todavía** (rama `linux-port-phase0`).
+- [ ] **FPS por debajo de 60 en directo.** En los dos directos con la 0.9.2 a
+  720p60, NVENC recibió 52,8 y 35,4 FPS de media (tabla siguiente). WGC
+  entregó la misma media en ambos y no hubo descartes de cola: las imágenes ya
+  faltaban al llegar de la captura. Falta saber si
+  el juego dibujaba menos o si las perdía la captura: repetir anotando los FPS
+  del juego.
+- [ ] **CI de Windows.** Falla desde la 0.8.9 antes de compilar porque
+  gstreamer.freedesktop.org no responde, así que GitHub no ha comprobado ni la
+  0.8.9 ni la 0.9.2. El arreglo (`scripts/ci-gstreamer.ps1`, con reintentos y
+  caché) está en la rama `ci/gstreamer-cache`. Falta integrarlo y verlo pasar
+  cuando vuelva el sitio.
+- [ ] **Pruebas que fallan en Windows.** Con la 0.9.2 pasaron 653 de la
+  aplicación y 54 de la plataforma. Estas cuatro fallan desde la 0.9.0 por lo
+  menos, y la CI no las ve porque sólo pasa las de `midulive-platform`:
+  - `config::canvas_tests::browser_urls_are_normalized`
+  - `engine::browser::tests::an_animated_page_reaches_the_source_fps`
+  - `engine::compositor::cards::tests::weights_snap_like_css`
+  - `ui::ui_tests::a_window_source_can_pick_another_window`
+
+  `engine::browser::tests::a_page_that_moves_to_another_site_keeps_drawing`
+  falló una vez y pasó al repetir las del navegador en serie.
+- [ ] **Temperatura.** Sostener menos de 85 °C en la RTX al grabar o emitir. El
+  19-12, grabando Fortnite, promedió 88,13 °C (86,67 °C con el juego a 60 FPS).
+  En los directos con la 0.9.2 llegó a 89 y 87 °C.
+
+### Directos reales en Windows, 20 y 21 de diciembre
+
+Sacado del registro de la app. El bitrate medio es el objetivo pedido al
+codificador, ponderado por tiempo. No mide lo que vio el espectador.
+
+| Versión | Destinos | Inicio | Duración | Medio / mínimo (kbps) | Bajadas | Por debajo de 1500 kbps | FPS de NVENC |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0.8.9 | Twitch y Kick | 480p30 a 1100 | 5 h 49 min | 1095 / 300 | 10 | todo (inicio a 1100) | 30,0 |
+| 0.9.0 | Twitch | 720p30 a 1900 | 37 min | 1631 / 475 | 57 | 23 % | 30,0 |
+| 0.9.1 | Twitch | 480p30 a 1500 | 10 min | 1487 / 843 | 2 | 3 % | 29,4 |
+| 0.9.2 | Twitch | 720p60 a 3800 | 24 min | 2384 / 335 | 86 | 18 % | 52,8 |
+| 0.9.2 | Twitch | 720p60 a 4500 | 19 min | 3780 / 1192 | 26 | 4 % | 35,4 |
+
+La conexión y el juego cambiaron entre directos: la tabla no permite atribuir
+las diferencias a la versión. No incluye los arranques de menos de dos minutos.
+
+- [ ] En el banco local, la 0.9.1 y la 0.9.2 vuelven a 4500 kbps en 27–30 s y la
+  0.9.0 en 102 s. En directo, los recortes seguidos continúan (86 bajadas en 24
+  minutos). Comparar versiones en la misma conexión, alternando el orden.
+- [ ] La ruta directa D3D11 pasó al respaldo por RAM el 20-12 en un directo con la
+  0.8.8 y en otro con la 0.9.1. Buscar la causa.
+- [ ] Repetir Twitch y Kick a la vez con la 0.9.x: sólo se ha hecho hasta la 0.8.9.
+
+### Otras comprobaciones en Windows
+
+- Conservar el intervalo de WGC en 0 ms: con 4 y 8 ms aumentó la variación entre
+  entregas.
+- [ ] Comparar GPU y RAM con `--scaled-480p`, comprobar el relevo con
+  `--ram-fallback` y repetir en 1080p60.
+- [ ] Validar las categorías de Twitch en la nueva portátil sin abrir dos copias
+  con la misma sesión.
 
 ## 1. Cuentas sin crear apps (lo hace quien publica Streamlet)
 
@@ -34,31 +74,31 @@ Objetivo: quien instale Streamlet sólo pulsa «Conectar». Diseño en
 ### Kick
 - [x] Servidor de canje desplegado en `https://streamlet-kick.brk718.com/token`
   (Cloudflare Worker `streamlet-kick-token`, cuenta brk718, código en
-  `server/kick-token/`). Responde 503 «server not configured» hasta tener
-  los secretos.
-- [ ] Crear la app «Streamlet» en kick.com → Ajustes → Desarrollador:
+  `server/kick-token/`). Ya tiene los secretos: el 22-12-2026
+  dejó de responder 503 «server not configured».
+- [x] Crear la app «Streamlet» en kick.com → Ajustes → Desarrollador:
   - Dirección de vuelta: `http://localhost:51847/callback`
   - Permisos: `user:read channel:read channel:write chat:write`
-- [ ] Poner sus secretos en el servidor (cada comando pide el valor; se
+- [x] Poner sus secretos en el servidor (cada comando pide el valor; se
   escribe en la terminal, nunca en el chat ni en un archivo del repo):
   ```bash
   cd server/kick-token
   npx wrangler secret put KICK_CLIENT_ID
   npx wrangler secret put KICK_CLIENT_SECRET
   ```
-- [ ] Rellenar `MIDULIVE_KICK_CLIENT_ID` en `.env.local` (la dirección del
-  servidor ya está puesta).
+- [x] Rellenar `MIDULIVE_KICK_CLIENT_ID` y la dirección del servidor en
+  `.env.local`.
 - [ ] Probar el inicio de sesión real: conectar, escribir en el chat,
-  cambiar título y categoría, desconectar. Nunca se ha probado contra Kick
-  de verdad (ni con app propia ni a través del servidor).
+  cambiar título y categoría, desconectar. No consta ninguna prueba. Emitir a
+  Kick por RTMP y leer su chat sí funciona en directos reales.
 - Para cambiar el secreto más adelante: se cambia en Kick y se repite
   `npx wrangler secret put KICK_CLIENT_SECRET`. No hace falta otra build.
 
 ### Twitch
-- [ ] Crear la app «Streamlet» en https://dev.twitch.tv/console/apps:
+- [x] Crear la app «Streamlet» en https://dev.twitch.tv/console/apps:
   tipo de cliente **Público**, categoría «Broadcasting Suite», dirección
   `http://localhost`.
-- [ ] Rellenar `MIDULIVE_TWITCH_CLIENT_ID` en `.env.local`.
+- [x] Rellenar `MIDULIVE_TWITCH_CLIENT_ID` en `.env.local`.
 - [ ] Probar seguidores en directo (alerta «¡Nuevo seguidor!»): hace falta
   volver a conectar Twitch para el permiso `moderator:read:followers`.
 
@@ -69,16 +109,15 @@ Objetivo: quien instale Streamlet sólo pulsa «Conectar». Diseño en
 - [ ] Verificación de Google. Hasta entonces sale el aviso de «app no
   verificada» y sólo admite 100 usuarios en total. Pide política de
   privacidad, página de inicio en un dominio propio y un vídeo de demostración.
-- [ ] Cambiar el chat de YouTube a `liveChatMessages.streamList` (una
-  conexión continua). Hoy pregunta cada 4–12 s a 5 unidades cada vez, y la
+- Cuota del chat: pregunta cada 4–12 s a 5 unidades cada vez, y la
   cuota de 10 000 unidades al día es **compartida entre todos los usuarios**
   del proyecto: da para unas 2–6 horas de directo en total.
+  `liveChatMessages.streamList` se descartó porque no ahorra (ronda 0.6.0).
 - [ ] Cuando haya usuarios: pedir más cuota (auditoría de YouTube API).
 - Mientras tanto YouTube funciona sin iniciar sesión, sólo con la clave fija.
 
-### Después de rellenar `.env.local`
-- [ ] `touch build.rs` y rehacer el paquete: `./scripts/package-deb.sh`,
-  luego `sha256sum -c` en `dist/`.
+### Si cambia `.env.local`
+- `touch build.rs` y rehacer los paquetes como dice [PUBLICAR.md](PUBLICAR.md).
 
 ## 2. Instagram, TikTok, X y Facebook
 
@@ -122,9 +161,9 @@ La app ya emite a los cuatro por RTMP; falta la clave de cada cuenta y
 - Coste por repintado medido en Linux (release): frame del preview 0,28 ms,
   vúmetros 0,26 ms, tick de 1 s en directo 1,2 ms, repintado completo
   2,2 ms (≈1 vez por segundo). Sin cuellos de botella en la interfaz.
-- Windows: compila sin avisos; clippy da 61 avisos de estilo (ninguno de
-  corrección; casi todos en pruebas de interfaz y tipos largos). **Nunca se ha ejecutado en un Windows real**: falta probarlo
-  en un equipo con Windows (captura, audio por aplicación, codificador).
+- Windows: en uso en un equipo real, con captura de ventana, NVENC y directos a
+  Twitch y Kick (sección 0). Sólo se ha medido en un portátil con Radeon 780M y
+  RTX 4060. Falta probarlo en equipos con sólo AMD o Intel.
 - Linux: falta medir el motor con captura de pantalla real (el selftest
   pide permiso al portal), en una sesión preparada para ello.
 
@@ -152,14 +191,14 @@ La app ya emite a los cuatro por RTMP; falta la clave de cada cuenta y
     sin carga.
   - macOS: no detecta cable / wifi ni batería (sale «No se sabe»).
   - Probar en Windows real la detección (GetBestInterface + GetIfEntry2 y
-    GetSystemPowerStatus); sólo está compilada en cruzado.
+    GetSystemPowerStatus). No consta esa comprobación.
 - La cámara se elige por la altura del lienzo y se decodifica MJPEG en la
   CPU; el compositor espera a la GPU (`poll(Wait)`) en cada frame.
 - ~~La captura de pantalla no se pausa cuando su fuente no se ve~~: hecho
   (1 imagen por segundo mientras su escena no sale). Falta medirlo con una
   captura real (pide permiso al portal).
-- Windows: no se limita el búfer de envío (se ajusta solo al retardo);
-  probar en un Windows real con un juego abierto.
+- Windows: no se limita el búfer de envío (se ajusta solo al retardo). Ya se ha
+  usado en directos con un juego abierto.
 
 ### Pruebas
 - Una prueba de interfaz que abre la ventana principal y termina enseguida,
@@ -168,9 +207,14 @@ La app ya emite a los cuatro por RTMP; falta la clave de cada cuenta y
 
 ## 5. Publicar
 
-- [ ] Commit de todo 0.5.0 (sólo cuando se pida).
-- [ ] No publicar ni subir etiquetas hasta dar el OK.
-- [ ] `prueba.flv` no va al repo.
+- [x] 0.9.2 publicada el 20-12-2026: instalador y ZIP de Windows y `.deb`.
+- No publicar ni subir etiquetas hasta dar el OK. Los pasos están en
+  [PUBLICAR.md](PUBLICAR.md).
+- [ ] `C:\src\streamlet-gstreamer` no está en el equipo donde se revisó esto el
+  22-12-2026. PUBLICAR.md la usa para compilar: recuperarla o rehacerla antes
+  de la próxima versión.
+- [ ] El instalador de Windows se distribuye sin firma Authenticode.
+- `prueba.flv` no va al repo.
 
 ## 6. Detalles menores apuntados (no bloquean)
 
@@ -352,7 +396,7 @@ visibles; atajo del micrófono y retraso del micrófono.
   captura por app tiene un doble `free` real.
 - **Shorts en equipos modestos**: con el directo por software (x264) o en
   modo equipo modesto, el búfer de shorts verticales sólo se prepara si el
-  vertical también se emite (`vertical_shorts_wanted`); si no, el botón lo
+  vertical también se emite (`shorts_mode`); si no, el botón lo
   explica. Antes era un segundo 1080p60 en el procesador.
   - Diagnóstico que lo motivó: la voz «robótica» y Kick sin imagen eran la
     subida (~3,5 Mbps) con 1080p60 a 5600 kbps; Kick aceptaba la conexión pero
