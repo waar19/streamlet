@@ -21,8 +21,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: GStreamer (runtime y devel, MSVC) e Inno Setup
-        run: choco install gstreamer gstreamer-devel pkgconfiglite innosetup --no-progress -y
+      - name: pkg-config e Inno Setup
+        run: choco install pkgconfiglite innosetup --no-progress -y
+
+      # Los MSI se guardan en caché: así una caída de gstreamer.freedesktop.org
+      # no tumba la CI. Se guardan nada más bajarlos, aunque luego falle algo.
+      - name: Caché de GStreamer
+        id: gst-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: gst-msi/*.msi
+          key: gstreamer-msi-${{ hashFiles('scripts/ci-gstreamer.ps1') }}
+
+      - name: Descargar GStreamer (runtime y devel, MSVC)
+        shell: pwsh
+        run: ./scripts/ci-gstreamer.ps1 -Dir gst-msi
+
+      - name: Guardar GStreamer en caché
+        if: steps.gst-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: gst-msi/*.msi
+          key: gstreamer-msi-${{ hashFiles('scripts/ci-gstreamer.ps1') }}
+
+      - name: Instalar GStreamer
+        shell: pwsh
+        run: ./scripts/ci-gstreamer.ps1 -Dir gst-msi -Install
 
       - name: Localizar GStreamer
         shell: pwsh

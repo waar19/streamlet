@@ -268,7 +268,7 @@ Sólo se publica el `.deb`. En otras (Fedora, Arch…) habría que instalar los 
 
 **No publica nada.** Crear la etiqueta tampoco la lanza. Si se lanza **a mano sobre una etiqueta**, sustituye los archivos de Windows de esa release por los suyos, que no son los que se probaron: no lo hagas.
 
-Usa el GStreamer de Chocolatey sin fijar la versión, así que puede no ser la de los paquetes publicados.
+Usa GStreamer 1.26.9 (runtime y devel), fijado en `scripts/ci-gstreamer.ps1` con su SHA-256 y guardado en la caché de GitHub. Si la caché está vacía y gstreamer.freedesktop.org no responde, falla en «Descargar GStreamer»: basta con repetirla cuando vuelva.
 
 ## Si algo falla
 
